@@ -1,0 +1,44 @@
+{
+  "name": "cherry-studio-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cherry Studio Web - 模型服务、API 网关与 MCP 服务器管理",
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c magenta,cyan \"tsx watch --clear-screen=false server/index.ts\" \"vite\"",
+    "dev:server": "tsx watch --clear-screen=false server/index.ts",
+    "dev:web": "vite",
+    "build": "vite build",
+    "start": "cross-env NODE_ENV=production tsx server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@cherrystudio/provider-registry": "^0.11.3",
+    "@hono/node-server": "^1.19.20",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@napi-rs/canvas": "^1.2.1",
+    "@tesseract.js-data/chi_sim": "^1.0.0",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "hono": "^4.13.28",
+    "lucide-react": "^1.96.0",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tesseract.js": "^7.0.0",
+    "tsx": "^4.23.16",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6"
+  }
+}

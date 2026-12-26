@@ -1,0 +1,709 @@
+export type Protocol = 'openai' | 'anthropic' | 'gemini'
+
+export interface SuggestedModel {
+  id: string
+  name: string
+  capabilities?: string[]
+  contextWindow?: number
+}
+
+export interface ProviderPreset {
+  id: string
+  name: string
+  protocol: Protocol
+  baseUrl: string
+  website?: string
+  docsUrl?: string
+  apiKeyUrl?: string
+  color: string
+  description?: string
+  local?: boolean
+  suggestedModels: SuggestedModel[]
+}
+
+export interface ModelConfig {
+  id: string
+  name: string
+  enabled: boolean
+  capabilities?: string[]
+  contextWindow?: number
+  source?: 'preset' | 'manual' | 'fetched'
+}
+
+export interface ProviderConfig {
+  id: string
+  presetId?: string
+  name: string
+  protocol: Protocol
+  baseUrl: string
+  apiKey: string
+  enabled: boolean
+  website?: string
+  docsUrl?: string
+  apiKeyUrl?: string
+  color?: string
+  local?: boolean
+  models: ModelConfig[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ProviderStats {
+  modelCount: number
+  enabledModelCount: number
+}
+
+/** MCP gateway access scope granted to a gateway key. An empty array is treated as `none`. */
+export type McpKeyAccess = 'all' | 'none' | string[]
+
+/** Per-key token / request quotas; absent or 0 means unlimited. */
+export interface KeyLimits {
+  dailyRequests?: number
+  monthlyTokens?: number
+}
+
+export interface KeyQuotaUsage {
+  day: string
+  month: string
+  dayRequests: number
+  monthTokens: number
+}
+
+export interface GatewayKeyInfo {
+  id: string
+  name: string
+  prefix: string
+  enabled: boolean
+  createdAt: string
+  lastUsedAt?: string | null
+  requestCount: number
+  /** MCP gateway scope: which servers this key may access through `/mcp`. */
+  mcpAccess: McpKeyAccess
+  /** Optional MCP tool allowlist: null/undefined = all tools of allowed servers; array = only these exposed tool names ([] = none). */
+  mcpTools?: string[] | null
+  /** Optional quotas for `/v1` requests. */
+  limits?: KeyLimits
+  /** Current quota counters (local day / month). */
+  quotaUsage?: KeyQuotaUsage
+  mcpRequestCount?: number
+  mcpLastUsedAt?: string | null
+}
+
+export interface GatewayLog {
+  id: string
+  ts: string
+  /** Wire API used by the caller; absent means OpenAI-compatible (/v1/chat/completions or Playground). */
+  api?: 'openai' | 'anthropic' | 'responses'
+  /** Number of upstream attempts (retries / fallbacks included); absent means 1. */
+  attempts?: number
+  /** True when the final successful attempt used a fallback model instead of the requested / primary model. */
+  fallbackUsed?: boolean
+  /** Model alias that rewrote the requested model, when one was used. */
+  alias?: string
+  keyId?: string
+  keyName: string
+  modelRequested: string
+  modelResolved?: string
+  providerId?: string
+  providerName?: string
+  protocol?: Protocol
+  status: 'success' | 'error'
+  httpStatus: number
+  durationMs: number
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  stream: boolean
+  error?: string
+  preview?: string
+}
+
+export interface GatewayModel {
+  /** Model id as exposed by the gateway (plain model id). */
+  id: string
+  /** Fully-qualified id that avoids collisions: `providerId:modelId`. */
+  qualified: string
+  providerId: string
+  providerName: string
+  providerColor?: string
+  name: string
+  capabilities?: string[]
+  contextWindow?: number
+  shared?: boolean
+}
+
+export interface GatewayState {
+  enabled: boolean
+  endpoint: string
+  keys: GatewayKeyInfo[]
+  logs: GatewayLog[]
+  models: GatewayModel[]
+  stats: {
+    totalRequests: number
+    successRequests: number
+    totalTokens: number
+  }
+}
+
+export type McpTransport = 'stdio' | 'sse' | 'http'
+export type McpStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
+
+export interface McpToolInfo {
+  name: string
+  description?: string
+  inputSchema?: Record<string, any>
+  title?: string
+  outputSchema?: Record<string, any>
+  annotations?: Record<string, any>
+}
+
+export interface McpResourceInfo {
+  uri: string
+  name?: string
+  description?: string
+  mimeType?: string
+}
+
+export interface McpPromptArgument {
+  name: string
+  description?: string
+  required?: boolean
+}
+
+export interface McpPromptInfo {
+  name: string
+  description?: string
+  arguments?: McpPromptArgument[]
+}
+
+export interface McpServerConfig {
+  id: string
+  name: string
+  transport: McpTransport
+  command?: string
+  args: string[]
+  cwd?: string
+  env: Record<string, string>
+  url?: string
+  headers: Record<string, string>
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface McpServerView extends McpServerConfig {
+  status: McpStatus
+  error?: string
+  stderrTail?: string
+  serverInfo?: { name?: string; version?: string; title?: string }
+  tools: McpToolInfo[]
+  resources: McpResourceInfo[]
+  prompts: McpPromptInfo[]
+}
+
+export interface McpServerInput {
+  name?: string
+  transport: McpTransport
+  command?: string
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  url?: string
+  headers?: Record<string, string>
+  enabled?: boolean
+}
+
+export interface McpTemplate {
+  key: string
+  name: string
+  description: string
+  transport: McpTransport
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  headers?: Record<string, string>
+  badge?: string
+}
+
+export interface McpToolCallResult {
+  content: Array<{ type: string; text?: string; data?: string; mimeType?: string; [key: string]: any }>
+  isError?: boolean
+  structuredContent?: any
+  raw?: any
+}
+
+/** One call (tool / resource / prompt) routed through the aggregated MCP gateway. */
+export interface McpGatewayLog {
+  id: string
+  ts: string
+  keyId?: string
+  keyName: string
+  action: 'tool' | 'resource' | 'prompt'
+  serverId: string
+  serverName: string
+  /** Namespaced tool or prompt name, or the exposed gateway resource URI. */
+  target: string
+  status: 'success' | 'error'
+  durationMs: number
+  error?: string
+  preview?: string
+}
+
+export interface McpGatewayServerInfo {
+  id: string
+  name: string
+  /** Namespace prefix used in exposed tool / prompt names and resource URIs. */
+  slug: string
+  enabled: boolean
+  status: McpStatus
+  tools: number
+  resources: number
+  prompts: number
+  error?: string
+}
+
+export interface McpGatewayState {
+  enabled: boolean
+  /** Full URL of the aggregated Streamable HTTP MCP endpoint, e.g. http://127.0.0.1:8787/mcp */
+  endpoint: string
+  keys: GatewayKeyInfo[]
+  servers: McpGatewayServerInfo[]
+  /** Tool names of the built-in web tools currently exposed (web_search / web_fetch). */
+  builtinTools: string[]
+  logs: McpGatewayLog[]
+  stats: {
+    totalRequests: number
+    successRequests: number
+    /** Tools / resources / prompts currently exposed (enabled + connected servers, plus built-in tools). */
+    totalTools: number
+    totalResources: number
+    totalPrompts: number
+  }
+}
+
+export interface KnowledgeBase {
+  id: string
+  name: string
+  description?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface KnowledgeDocument {
+  id: string
+  baseId: string
+  title: string
+  sourceName?: string
+  chars: number
+  chunkCount: number
+  createdAt: string
+}
+
+/** Stored chunk with its embedding vector. */
+export interface KnowledgeChunk {
+  id: string
+  baseId: string
+  docId: string
+  index: number
+  text: string
+  embedding: number[]
+}
+
+export interface KnowledgeBaseView extends KnowledgeBase {
+  documentCount: number
+  chunkCount: number
+}
+
+export interface KnowledgeSearchHit {
+  baseId: string
+  baseName: string
+  documentId: string
+  title: string
+  chunkIndex: number
+  score: number
+  text: string
+}
+
+export interface KnowledgeSearchResult {
+  query: string
+  baseId?: string
+  topK: number
+  hits: KnowledgeSearchHit[]
+}
+
+export interface EmbeddingModelOption {
+  id: string
+  qualified: string
+  name: string
+  providerId: string
+  providerName: string
+  protocol: Protocol
+}
+
+export interface KnowledgeAdminState {
+  enabled: boolean
+  /** Effective embedding model (explicit setting, or auto-detected from enabled gateway models). */
+  embeddingModel: string
+  embeddingModelAvailable: boolean
+  bases: KnowledgeBaseView[]
+  documents: KnowledgeDocument[]
+  embeddingModels: EmbeddingModelOption[]
+  totalChunks: number
+}
+
+export interface MemoryRecord {
+  id: string
+  namespace: string
+  content: string
+  tags: string[]
+  embedding: number[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MemoryRecordView {
+  id: string
+  namespace: string
+  content: string
+  tags: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MemorySearchHit {
+  id: string
+  namespace: string
+  content: string
+  tags: string[]
+  score: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MemorySearchResult {
+  query: string
+  namespace?: string
+  topK: number
+  hits: MemorySearchHit[]
+}
+
+export interface MemoryAdminState {
+  enabled: boolean
+  total: number
+  namespaces: Array<{ namespace: string; count: number; lastUpdatedAt: string }>
+  records: MemoryRecordView[]
+  /** Shares the knowledge base embedding model. */
+  embeddingModel: string
+  embeddingModelAvailable: boolean
+  toolsExposed: boolean
+}
+
+export interface ModelAlias {
+  id: string
+  /** Requested model name, e.g. `claude-sonnet-4-5-20250929`. */
+  alias: string
+  /** Target model reference (model id or `providerId:modelId`). Must resolve to a real model, not another alias. */
+  target: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ModelPricing {
+  id: string
+  /** Model reference (qualified `providerId:modelId` or plain model id). */
+  model: string
+  /** Price per 1M input tokens. */
+  inputPer1M: number
+  /** Price per 1M output tokens. */
+  outputPer1M: number
+}
+
+export interface RoutingSettings {
+  retries: number
+  fallbackEnabled: boolean
+  fallbackModels: string[]
+  pricingCurrency: string
+  pricing: ModelPricing[]
+}
+
+export interface RoutingState {
+  aliases: ModelAlias[]
+  settings: RoutingSettings
+}
+
+export interface UsageBucket {
+  requests: number
+  successRequests: number
+  promptTokens: number
+  completionTokens: number
+}
+
+export interface UsageByModel extends UsageBucket {
+  model: string
+  providerId?: string
+  modelId?: string
+  cost: number
+}
+
+export interface UsageDashboard {
+  totals: UsageBucket
+  cost: number
+  currency: string
+  byModel: UsageByModel[]
+  byDay: Array<{ day: string } & UsageBucket>
+}
+
+export interface ApiKeyLimits {
+  /** Max metered /v1 requests per local day (0/undefined = unlimited). */
+  dailyRequests?: number
+  /** Max monthly tokens (0/undefined = unlimited). */
+  monthlyTokens?: number
+}
+
+export interface ApiKeyQuotaUsage {
+  day: string
+  month: string
+  dayRequests: number
+  monthTokens: number
+}
+
+export interface AuditLogEntry {
+  id: string
+  ts: string
+  method: string
+  path: string
+  status: number
+  ok: boolean
+  /** `admin-token`, `admin-token-invalid`, `open` (auth disabled) or `public`. */
+  actor: string
+  summary?: string
+}
+
+export interface SkillRecord {
+  id: string
+  name: string
+  slug: string
+  description?: string
+  tags: string[]
+  /** Full SKILL.md-style instruction text. */
+  content: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SkillsState {
+  enabled: boolean
+  skills: SkillRecord[]
+}
+
+export interface OverviewCounts {
+  providers: number
+  enabledModels: number
+  gatewayEnabled: boolean
+  mcpGatewayEnabled: boolean
+  mcpServers: number
+  mcpConnected: number
+  knowledgeBases: number
+  knowledgeDocuments: number
+  knowledgeChunks: number
+  memoryRecords: number
+  tasks: number
+  tasksEnabled: number
+  promptTemplates: number
+  skills: number
+  aliases: number
+  channels: number
+  channelsEnabled: number
+  miniApps: number
+  miniAppsEnabled: number
+}
+
+export interface OverviewState {
+  counts: OverviewCounts
+  usage: UsageDashboard
+  audit: AuditLogEntry[]
+}
+
+export type ChannelType = 'telegram' | 'webhook'
+
+export interface ChannelRecord {
+  id: string
+  name: string
+  type: ChannelType
+  enabled: boolean
+  /** Gateway model reference (alias-aware). */
+  model: string
+  systemPrompt?: string
+  /** Telegram bot token + optional API base override (default https://api.telegram.org). */
+  telegram?: { botToken: string; apiBaseUrl: string }
+  /** Inbound generic webhook token: POST /channels/<webhookToken>/message */
+  webhookToken: string
+  createdAt: string
+  updatedAt: string
+  messageCount: number
+  lastMessageAt?: string | null
+  lastError?: string
+  lastReply?: string
+  /** Runtime polling status (not persisted). */
+  status?: 'idle' | 'polling' | 'error'
+}
+
+export interface ChannelsState {
+  channels: ChannelRecord[]
+}
+
+export interface MiniAppRecord {
+  id: string
+  name: string
+  slug: string
+  description?: string
+  /** Complete HTML document served at GET /apps/<slug> with a CSP sandbox (opaque origin). */
+  html: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MiniAppsState {
+  enabled: boolean
+  apps: MiniAppRecord[]
+}
+
+export interface BackupState {
+  webdav: {
+    configured: boolean
+    url: string
+    username: string
+    filename: string
+    hasPassword: boolean
+  }
+  lastBackupAt?: string | null
+  lastRestoreAt?: string | null
+  lastBackupResult?: { ok: boolean; message: string; status?: number; at: string } | null
+}
+
+export type TaskTrigger = 'schedule' | 'manual' | 'webhook'
+
+export interface TaskDeliveryResult {
+  ok: boolean
+  status?: number
+  error?: string
+}
+
+export interface TaskRun {
+  id: string
+  taskId: string
+  taskName: string
+  trigger: TaskTrigger
+  startedAt: string
+  durationMs: number
+  status: 'success' | 'error'
+  model?: string
+  output?: string
+  error?: string
+  promptTokens?: number
+  completionTokens?: number
+  delivery?: TaskDeliveryResult
+}
+
+export type TaskWebhookFormat = 'json' | 'dingtalk' | 'wecom' | 'feishu'
+
+export interface ScheduledTask {
+  id: string
+  name: string
+  /** 5-field (minute hour day month weekday) or 6-field (second minute hour day month weekday) cron expression. */
+  schedule: string
+  enabled: boolean
+  /** Gateway model reference (model id or providerId:modelId). */
+  model: string
+  systemPrompt?: string
+  userPrompt: string
+  maxTokens: number
+  /** Optional outbound webhook that receives the run result. */
+  webhookUrl?: string
+  /** Payload format for the outbound webhook: generic JSON event, or IM group-robot text message formats. */
+  webhookFormat?: TaskWebhookFormat
+  /** When true, the task can be triggered by POST /hooks/:hookToken. */
+  webhookEnabled: boolean
+  hookToken: string
+  createdAt: string
+  updatedAt: string
+  lastRunAt?: string | null
+  lastStatus?: 'success' | 'error' | null
+  lastError?: string
+  lastOutput?: string
+  lastDurationMs?: number
+  runCount: number
+  nextRunAt?: string | null
+}
+
+export interface TasksState {
+  tasks: ScheduledTask[]
+  logs: TaskRun[]
+  tickMs: number
+  now: string
+}
+
+export interface PromptTemplate {
+  id: string
+  name: string
+  description?: string
+  content: string
+  tags: string[]
+  /** Placeholder names found in content, e.g. {{audience}} → "audience". */
+  variables: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface PromptLibraryState {
+  enabled: boolean
+  prompts: PromptTemplate[]
+}
+
+export type WebSearchProvider = 'tavily' | 'exa' | 'bocha' | 'brave' | 'searxng'
+
+export interface WebToolsConfig {
+  enabled: boolean
+  search: {
+    provider: WebSearchProvider
+    apiKey: string
+    /** Optional endpoint base override (required for searxng, optional for proxies/compatible services). Empty = official default. */
+    baseUrl: string
+  }
+}
+
+export interface WebToolTestResult {
+  ok: boolean
+  message: string
+  latencyMs: number
+  resultCount?: number
+  sample?: Array<{ title: string; url: string; snippet: string }>
+}
+
+export interface FetchModelsResult {
+  models: Array<{ id: string; name?: string; ownedBy?: string; created?: number }>
+  total: number
+  triedEndpoint?: string
+}
+
+export interface TestResult {
+  ok: boolean
+  message: string
+  latencyMs: number
+  modelCount?: number
+  endpoint?: string
+}
+
+export interface ApiErrorBody {
+  error: string
+  message: string
+}
+
+export interface AppInfo {
+  version: string
+  catalogVersion?: string
+  providerCount: number
+  dataDir: string
+}

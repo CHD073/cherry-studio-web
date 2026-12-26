@@ -1,0 +1,3355 @@
+#!/usr/bin/env node
+/**
+ * End-to-end smoke test for Cherry Studio Web.
+ *
+ * Usage: start the backend first (`pnpm dev:server` or `pnpm start`), then run `pnpm smoke`.
+ * The script spins up a tiny local mock upstream that speaks OpenAI, Anthropic and
+ * Gemini protocols, creates temporary providers/keys/MCP servers, verifies the whole
+ * flow and removes everything it created.
+ *
+ *   SMOKE_BASE=http://127.0.0.1:8787 pnpm smoke
+ */
+import { createCanvas, PDFDocument } from '@napi-rs/canvas'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import http from 'node:http'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
+const PROJECT_ROOT = resolve(SCRIPT_DIR, '..')
+
+/**
+ * By default the script boots its own backend on a random port with an isolated
+ * data directory, so it never touches your real providers/keys. Set SMOKE_BASE to
+ * test an already running instance instead.
+ */
+let BASE = (process.env.SMOKE_BASE || '').replace(/\/+$/, '')
+const SUFFIX = Date.now().toString(36)
+let ADMIN_TOKEN = process.env.SMOKE_ADMIN_TOKEN || ''
+const created = { providers: [], keys: [], mcp: [], knowledgeBases: [], knowledge: { prevEmbeddingModel: null }, memory: { ids: [] }, tasks: [], prompts: [], skills: [], aliasIds: [], channels: [], apps: [] }
+const mockWebhookCalls = []
+const mockUpstreamCalls = []
+const mockTelegram = { updates: [], sent: [] }
+let mockWebdavFile = ''
+
+let passed = 0
+let failed = 0
+const failures = []
+
+function check(name, condition, detail = '') {
+  if (condition) {
+    passed++
+    console.log(`  [PASS] ${name}`)
+  } else {
+    failed++
+    failures.push(name)
+    console.log(`  [FAIL] ${name}${detail ? ` -- ${detail}` : ''}`)
+  }
+}
+
+function section(title) {
+  console.log(`\n== ${title} ==`)
+}
+
+async function api(method, path, body, headers = {}, opts = {}) {
+  const init = { method, headers: { ...headers } }
+  // The smoke script's own server always enables admin auth; management calls auto-attach the token.
+  if (
+    ADMIN_TOKEN &&
+    path.startsWith('/api/') &&
+    !opts.noAdmin &&
+    !init.headers.Authorization &&
+    !init.headers.authorization &&
+    !init.headers['x-admin-token']
+  ) {
+    init.headers.Authorization = `Bearer ${ADMIN_TOKEN}`
+  }
+  if (body !== undefined) {
+    init.headers['Content-Type'] = 'application/json'
+    init.body = typeof body === 'string' ? body : JSON.stringify(body)
+  }
+  const res = await fetch(`${BASE}${path}`, init)
+  const text = await res.text()
+  let json
+  try {
+    json = text ? JSON.parse(text) : undefined
+  } catch {
+    json = undefined
+  }
+  return { status: res.status, json, text, headers: res.headers }
+}
+
+// ---------------------------------------------------------------------------
+// Mock upstream
+// ---------------------------------------------------------------------------
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', () => resolve(raw))
+  })
+}
+
+/** Deterministic toy embedding: hashed bag of (ascii words | single CJK chars), L2-normalized. */
+function mockEmbedding(text) {
+  const dims = 128
+  const vec = new Array(dims).fill(0)
+  const tokens = String(text || '').toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]/g) || []
+  for (const token of tokens) {
+    let hash = 2166136261
+    for (let i = 0; i < token.length; i++) {
+      hash ^= token.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    vec[Math.abs(hash) % dims] += 1
+  }
+  if (tokens.length === 0) vec[0] = 1
+  const norm = Math.sqrt(vec.reduce((sum, value) => sum + value * value, 0)) || 1
+  return vec.map((value) => Math.round((value / norm) * 10000) / 10000)
+}
+
+/** CRC-32 for generated ZIP fixtures. */
+function crc32(buffer) {
+  let crc = 0xffffffff
+  for (const byte of buffer) {
+    crc ^= byte
+    for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/** Build a minimal uncompressed (stored) ZIP buffer from { name: text } entries. */
+function makeZip(entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const [name, data] of Object.entries(entries)) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8')
+    const crc = crc32(dataBuf)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(dataBuf.length, 18)
+    local.writeUInt32LE(dataBuf.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    locals.push(local, nameBuf, dataBuf)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(dataBuf.length, 20)
+    central.writeUInt32LE(dataBuf.length, 24)
+    central.writeUInt16LE(nameBuf.length, 28)
+    central.writeUInt32LE(offset, 42)
+    centrals.push(central, nameBuf)
+    offset += 30 + nameBuf.length + dataBuf.length
+  }
+  const centralBuf = Buffer.concat(centrals)
+  const localBuf = Buffer.concat(locals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries && Object.keys(entries).length, 8)
+  eocd.writeUInt16LE(Object.keys(entries).length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(localBuf.length, 16)
+  return Buffer.concat([localBuf, centralBuf, eocd])
+}
+
+/** Build a minimal single-page PDF (with a Helvetica text layer) for extraction tests. */
+function makePdf(text) {
+  const escaped = String(text).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
+  const stream = `BT /F1 18 Tf 20 120 Td (${escaped}) Tj ET`
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets = [0]
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pdf.length)
+    pdf += `${i + 1} 0 obj\n${objects[i]}\nendobj\n`
+  }
+  const xrefPos = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`
+  return Buffer.from(pdf, 'latin1')
+}
+
+/** Render text onto a PNG for OCR tests. */
+function makeOcrPng(text, font = '42px sans-serif') {
+  const canvas = createCanvas(760, 180)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.fillStyle = '#111111'
+  ctx.font = font
+  ctx.fillText(text, 24, 110)
+  return canvas.toBuffer('image/png')
+}
+
+/** Build a one-page image-only PDF (no text layer) so OCR fallback gets exercised. */
+function makeScannedPdf(text) {
+  const source = createCanvas(760, 180)
+  const sourceCtx = source.getContext('2d')
+  sourceCtx.fillStyle = '#ffffff'
+  sourceCtx.fillRect(0, 0, source.width, source.height)
+  sourceCtx.fillStyle = '#111111'
+  sourceCtx.font = '42px sans-serif'
+  sourceCtx.fillText(text, 24, 110)
+  const pdf = new PDFDocument()
+  const page = pdf.beginPage(source.width, source.height)
+  page.drawImage(source, 0, 0)
+  pdf.endPage()
+  return pdf.close()
+}
+
+function mockUpstream() {
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost')
+    const raw = await readBody(req)
+    let body = {}
+    try {
+      body = raw ? JSON.parse(raw) : {}
+    } catch {
+      body = {}
+    }
+    const json = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(payload))
+    }
+
+    // ---- OpenAI-compatible ----
+    if (url.pathname === '/v1/models' && req.method === 'GET') {
+      if (req.headers['anthropic-version'] || req.headers['x-api-key']) {
+        return json(200, { data: [{ id: 'claude-mock', display_name: 'Claude Mock', type: 'model' }], has_more: false })
+      }
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      return json(200, { object: 'list', data: [{ id: 'mock-chat' }, { id: 'mock-chat-2' }, { id: 'mock-reasoner' }] })
+    }
+
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      // Routing tests: record attempts and allow deterministic upstream 500 failures.
+      const failProbe = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
+      const failText = failProbe && typeof failProbe.content === 'string' ? failProbe.content : ''
+      mockUpstreamCalls.push({ path: '/v1/chat/completions', model: body.model, text: failText.slice(0, 40) })
+      if (failText.includes('trigger-500')) return json(500, { error: { message: 'mock upstream 500' } })
+      // Deterministic tool-call reply used by the Anthropic Messages compatibility tests.
+      const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
+      const lastUserText = lastUser && typeof lastUser.content === 'string' ? lastUser.content : ''
+      const wantsTool = Array.isArray(body.tools) && body.tools.some((t) => t?.function?.name === 'get_weather') && lastUserText === 'use-tool'
+      if (wantsTool) {
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+          const chunk = (delta, finish) =>
+            `data: ${JSON.stringify({ id: 'chatcmpl-mock-tool', object: 'chat.completion.chunk', created: 1700000000, model: body.model, choices: [{ index: 0, delta, finish_reason: finish ?? null }] })}\n\n`
+          res.write(
+            chunk({
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ index: 0, id: 'call_mock_1', type: 'function', function: { name: 'get_weather', arguments: '' } }]
+            })
+          )
+          res.write(chunk({ tool_calls: [{ index: 0, function: { arguments: '{"city":' } }] }))
+          res.write(chunk({ tool_calls: [{ index: 0, function: { arguments: '"上海"}' } }] }))
+          res.write(chunk({}, 'tool_calls'))
+          res.write(
+            `data: ${JSON.stringify({ id: 'chatcmpl-mock-tool', object: 'chat.completion.chunk', created: 1700000000, model: body.model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`
+          )
+          res.write('data: [DONE]\n\n')
+          return res.end()
+        }
+        return json(200, {
+          id: 'chatcmpl-mock-tool',
+          object: 'chat.completion',
+          created: 1700000000,
+          model: body.model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'call_mock_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"上海"}' } }]
+              },
+              finish_reason: 'tool_calls'
+            }
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+        })
+      }
+      const reply = `Mock 回复：${(body.messages || []).map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join(' | ').slice(0, 80)}`
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        const chunk = (delta, finish, usage) =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-mock',
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: body.model,
+            choices: finish === 'usage' ? [] : [{ index: 0, delta, finish_reason: finish ?? null }],
+            ...(usage ? { usage } : {})
+          })}\n\n`
+        res.write(chunk({ role: 'assistant', content: '' }))
+        res.write(chunk({ content: 'Mock ' }))
+        res.write(chunk({ content: '流式回复' }))
+        res.write(chunk({}, 'stop'))
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-mock',
+            object: 'chat.completion.chunk',
+            choices: [],
+            usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9 }
+          })}\n\n`
+        )
+        res.write('data: [DONE]\n\n')
+        return res.end()
+      }
+      return json(200, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion',
+        created: 1700000000,
+        model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 }
+      })
+    }
+
+    // ---- OpenAI-compatible embeddings ----
+    if (url.pathname === '/v1/embeddings' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      const inputs = typeof body.input === 'string' ? [body.input] : Array.isArray(body.input) ? body.input : []
+      if (inputs.length === 0) return json(400, { error: { message: 'input is required' } })
+      if (inputs.some((item) => String(item).includes('embed-fail'))) return json(500, { error: { message: 'mock embedding failure' } })
+      const tokens = inputs.reduce((sum, item) => sum + Math.max(1, Math.ceil(String(item).length / 4)), 0)
+      return json(200, {
+        object: 'list',
+        data: inputs.map((text, index) => ({ object: 'embedding', index, embedding: mockEmbedding(text) })),
+        model: body.model,
+        usage: { prompt_tokens: tokens, total_tokens: tokens }
+      })
+    }
+
+    // ---- Scheduled task outbound webhook receiver ----
+    if ((url.pathname === '/webhook/task' || url.pathname === '/webhook/task-fail' || url.pathname === '/webhook/im') && req.method === 'POST') {
+      mockWebhookCalls.push({ path: url.pathname, body, headers: req.headers })
+      if (url.pathname === '/webhook/task-fail') return json(500, { error: { message: 'mock webhook failure' } })
+      return json(200, { ok: true })
+    }
+
+    // ---- OpenAI-compatible images / speech / transcription / rerank mocks ----
+    if (url.pathname === '/v1/images/generations' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      if (!body.prompt) return json(400, { error: { message: 'prompt required' } })
+      if (String(body.prompt).includes('fail-image')) return json(400, { error: { message: 'mock image failure' } })
+      return json(200, {
+        created: 1700000000,
+        data: Array.from({ length: Number(body.n) || 1 }, (_, index) => ({ url: `https://example.com/mock/image-${index + 1}.png` })),
+        model: body.model
+      })
+    }
+    if (url.pathname === '/v1/audio/speech' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      if (!body.input || !body.voice) return json(400, { error: { message: 'input and voice required' } })
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' })
+      return res.end(Buffer.from(`ID3-mock-audio:${String(body.input).slice(0, 30)}`))
+    }
+    if (url.pathname === '/v1/audio/transcriptions' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      if (!raw.includes('name="file"') || !raw.includes('name="model"') || !raw.includes('whisper-mock')) {
+        return json(400, { error: { message: 'multipart fields missing' } })
+      }
+      return json(200, { text: 'Mock 转写结果' })
+    }
+    // ---- Telegram Bot API mock ----
+    if (url.pathname.startsWith('/telegram/') && req.method === 'GET' && url.pathname.endsWith('/getUpdates')) {
+      if (!url.pathname.includes('test-bot')) return json(401, { ok: false, description: 'Unauthorized' })
+      const updates = mockTelegram.updates.splice(0, mockTelegram.updates.length)
+      return json(200, { ok: true, result: updates })
+    }
+    if (url.pathname.startsWith('/telegram/') && req.method === 'POST' && url.pathname.endsWith('/sendMessage')) {
+      if (!url.pathname.includes('test-bot')) return json(401, { ok: false, description: 'Unauthorized' })
+      mockTelegram.sent.push(body)
+      return json(200, { ok: true, result: { message_id: mockTelegram.sent.length, chat: { id: body.chat_id }, text: body.text } })
+    }
+    // ---- WebDAV mock ----
+    if (url.pathname === '/webdav/cherry-studio-web-backup.json') {
+      if (req.headers.authorization !== `Basic ${Buffer.from('dav-user:dav-pass').toString('base64')}`) return json(401, { error: 'unauthorized' })
+      if (req.method === 'PUT') {
+        mockWebdavFile = raw
+        res.writeHead(201, { 'Content-Type': 'application/json' })
+        return res.end('{"ok":true}')
+      }
+      if (req.method === 'GET') {
+        res.writeHead(mockWebdavFile ? 200 : 404, { 'Content-Type': 'application/json' })
+        return res.end(mockWebdavFile || '{}')
+      }
+    }
+    if (url.pathname === '/v1/rerank' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      const docs = Array.isArray(body.documents) ? body.documents : []
+      const scores = docs.map((_, index) => ({ index, relevance_score: index === 1 ? 0.93 : 0.31 })).reverse()
+      return json(200, { id: 'rerank-mock', results: scores, usage: { prompt_tokens: 12, total_tokens: 12 } })
+    }
+
+    // ---- Built-in web tools mock (Tavily-compatible search + fetch pages) ----
+    if (url.pathname === '/tavily/search' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-search-key') return json(401, { error: { message: 'invalid search api key' } })
+      const q = String(body.query || '')
+      if (q === 'empty-result') return json(200, { results: [] })
+      if (q === 'boom') return json(500, { error: { message: 'mock search failure' } })
+      return json(200, {
+        results: [
+          { title: `Tavily 结果 1：${q}`, url: 'https://example.com/a', content: '第一段摘要 snippet A' },
+          { title: 'Tavily 结果 2', url: 'https://example.com/b', content: '第二段摘要 snippet B' }
+        ]
+      })
+    }
+    if (url.pathname === '/fetch/page' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      return res.end(
+        '<!doctype html><html><head><title>抓取测试页</title><script>alert("ignore-script")</script><style>.a{color:red}</style></head>' +
+          '<body><nav>导航栏内容</nav><article><h1>Hello Cherry</h1><p>这是第一段正文 &amp; 内容。</p><p>这是第二段正文，用来验证正文提取与实体解码是否正常工作。</p><p>第三段补充内容，让 article 的长度超过二百个字符，从而触发正文区域优先提取逻辑，而不再使用整页文本。</p></article><footer>页脚内容</footer></body></html>'
+      )
+    }
+    if (url.pathname === '/fetch/redirect' && req.method === 'GET') {
+      res.writeHead(302, { Location: '/fetch/page' })
+      return res.end()
+    }
+    if (url.pathname === '/fetch/text' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      return res.end('纯文本内容第一行\n第二行')
+    }
+    if (url.pathname === '/fetch/json' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ hello: 'cherry', count: 2 }))
+    }
+    if (url.pathname === '/fetch/binary' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      return res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    }
+    if (url.pathname === '/fetch/notfound' && req.method === 'GET') {
+      res.writeHead(404, { 'Content-Type': 'text/plain' })
+      return res.end('not found')
+    }
+
+    // ---- Anthropic ----
+    if (url.pathname === '/v1/messages' && req.method === 'POST') {
+      if (req.headers['x-api-key'] !== 'test-key') return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        send('message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 11, output_tokens: 0 } } })
+        send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+        send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Claude ' } })
+        send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '流式' } })
+        send('content_block_stop', { type: 'content_block_stop', index: 0 })
+        send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } })
+        send('message_stop', { type: 'message_stop' })
+        return res.end()
+      }
+      return json(200, {
+        id: 'msg_mock',
+        type: 'message',
+        role: 'assistant',
+        model: body.model,
+        content: [{ type: 'text', text: 'Claude 回复：' + (body.messages?.[0]?.content?.[0]?.text || '') }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 9, output_tokens: 6 }
+      })
+    }
+
+    // ---- Gemini ----
+    if (url.pathname === '/v1beta/models' && req.method === 'GET') {
+      if (req.headers['x-goog-api-key'] !== 'test-key') return json(403, { error: { message: 'API key not valid' } })
+      return json(200, {
+        models: [
+          { name: 'models/gemini-mock', displayName: 'Gemini Mock', supportedGenerationMethods: ['generateContent', 'streamGenerateContent'] },
+          { name: 'models/embedding-mock', displayName: 'Embedding Mock', supportedGenerationMethods: ['embedContent'] }
+        ]
+      })
+    }
+    const geminiMatch = /^\/v1beta\/models\/([^:]+):(generateContent|streamGenerateContent)$/.exec(url.pathname)
+    if (geminiMatch && req.method === 'POST') {
+      if (req.headers['x-goog-api-key'] !== 'test-key') return json(403, { error: { message: 'API key not valid' } })
+      if (geminiMatch[2] === 'streamGenerateContent') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini ' }] } }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: '流式' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } })}\n\n`)
+        return res.end()
+      }
+      return json(200, {
+        candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini 回复' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 }
+      })
+    }
+
+    return json(404, { error: { message: `mock upstream: unknown route ${req.method} ${url.pathname}` } })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` }))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// SSE helpers
+// ---------------------------------------------------------------------------
+
+function parseSSE(text) {
+  const events = []
+  for (const block of text.split(/\n\n+/)) {
+    const lines = block.split(/\r?\n/).filter((line) => line.startsWith('data:'))
+    if (!lines.length) continue
+    events.push(lines.map((line) => line.slice(5).trim()).join('\n'))
+  }
+  return events
+}
+
+function collectOpenAIStream(text) {
+  let content = ''
+  let reasoning = ''
+  let finish = null
+  let usage = null
+  let sawDone = false
+  for (const data of parseSSE(text)) {
+    if (data === '[DONE]') {
+      sawDone = true
+      continue
+    }
+    let chunk
+    try {
+      chunk = JSON.parse(data)
+    } catch {
+      continue
+    }
+    if (chunk.usage) usage = chunk.usage
+    const choice = chunk.choices?.[0]
+    if (choice?.delta?.content) content += choice.delta.content
+    if (choice?.delta?.reasoning_content) reasoning += choice.delta.reasoning_content
+    if (choice?.finish_reason) finish = choice.finish_reason
+  }
+  return { content, reasoning, finish, usage, sawDone }
+}
+
+// ---------------------------------------------------------------------------
+// Test suites
+// ---------------------------------------------------------------------------
+
+async function waitForServer() {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const res = await api('GET', '/api/health')
+      if (res.status === 200) return true
+    } catch {
+      // retry
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+  return false
+}
+
+function waitForClose(server) {
+  return new Promise((resolve) => setTimeout(() => server.close(resolve), 50))
+}
+
+async function testAdminAuth() {
+  section('管理 API 鉴权')
+  if (!ADMIN_TOKEN) {
+    console.log('  [SKIP] 未配置 SMOKE_ADMIN_TOKEN（针对已运行实例），跳过管理鉴权测试')
+    return
+  }
+
+  const statusAnon = await api('GET', '/api/auth/status', undefined, {}, { noAdmin: true })
+  check(
+    'GET /api/auth/status 无需令牌，报告 required=true / authenticated=false',
+    statusAnon.status === 200 && statusAnon.json?.required === true && statusAnon.json?.authenticated === false,
+    JSON.stringify(statusAnon.json)
+  )
+  const statusAuthed = await api('GET', '/api/auth/status')
+  check(
+    '携带管理员令牌访问 /api/auth/status 返回 authenticated=true',
+    statusAuthed.status === 200 && statusAuthed.json?.required === true && statusAuthed.json?.authenticated === true,
+    JSON.stringify(statusAuthed.json)
+  )
+  const health = await api('GET', '/api/health', undefined, {}, { noAdmin: true })
+  check('GET /api/health 保持公开可访问', health.status === 200 && health.json?.ok === true, JSON.stringify(health.json))
+
+  const noToken = await api('GET', '/api/providers', undefined, {}, { noAdmin: true })
+  check(
+    '未带令牌访问管理 API 返回 401 admin_auth_required',
+    noToken.status === 401 && noToken.json?.error === 'admin_auth_required' && typeof noToken.json?.message === 'string',
+    JSON.stringify(noToken.json)
+  )
+  const badToken = await api('GET', '/api/providers', undefined, { Authorization: 'Bearer wrong-admin-token' }, { noAdmin: true })
+  check(
+    '错误管理员令牌访问管理 API 返回 401 admin_token_invalid',
+    badToken.status === 401 && badToken.json?.error === 'admin_token_invalid',
+    JSON.stringify(badToken.json)
+  )
+  const writeNoToken = await api('POST', '/api/gateway/keys', { name: 'should-not-exist' }, {}, { noAdmin: true })
+  check('未带令牌的写操作同样被拒绝（401）', writeNoToken.status === 401 && writeNoToken.json?.error === 'admin_auth_required', JSON.stringify(writeNoToken.json))
+  const xAdmin = await api('GET', '/api/providers', undefined, { 'x-admin-token': ADMIN_TOKEN }, { noAdmin: true })
+  check('支持 x-admin-token 请求头访问管理 API', xAdmin.status === 200 && Array.isArray(xAdmin.json?.providers), JSON.stringify(xAdmin.json).slice(0, 120))
+  const infoNoToken = await api('GET', '/api/info', undefined, {}, { noAdmin: true })
+  check('其它 /api/* 路径（如 /api/info）默认受保护', infoNoToken.status === 401 && infoNoToken.json?.error === 'admin_auth_required', JSON.stringify(infoNoToken.json))
+
+  const loginOk = await api('POST', '/api/auth/login', { token: ADMIN_TOKEN }, {}, { noAdmin: true })
+  check('POST /api/auth/login 正确令牌返回 ok', loginOk.status === 200 && loginOk.json?.ok === true && loginOk.json?.required === true, JSON.stringify(loginOk.json))
+  const loginBad = await api('POST', '/api/auth/login', { token: 'definitely-wrong' }, {}, { noAdmin: true })
+  check(
+    'POST /api/auth/login 错误令牌返回 401 admin_token_invalid',
+    loginBad.status === 401 && loginBad.json?.error === 'admin_token_invalid' && typeof loginBad.json?.message === 'string',
+    JSON.stringify(loginBad.json)
+  )
+
+  // Gateway endpoints must stay usable with gateway keys only (no admin token involved).
+  const v1NoKey = await fetch(`${BASE}/v1/models`)
+  check('管理鉴权启用时 /v1/models 仍按网关密钥鉴权（无密钥 401）', v1NoKey.status === 401)
+  const mcpNoKey = await fetch(`${BASE}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  })
+  check('管理鉴权启用时 /mcp 仍按网关密钥鉴权（无密钥 401）', mcpNoKey.status === 401)
+}
+
+async function testCatalog() {
+  section('目录与基础接口')
+  const health = await api('GET', '/api/health')
+  check('GET /api/health 返回 ok', health.status === 200 && health.json?.ok === true)
+
+  const catalog = await api('GET', '/api/catalog')
+  const presets = catalog.json?.presets || []
+  check('GET /api/catalog 返回内置供应商预设', catalog.status === 200 && presets.length >= 20, `got ${presets.length}`)
+  const openai = presets.find((p) => p.id === 'openai')
+  check('OpenAI 预设模型 ID 使用真实 API 形式（带点号）', openai?.suggestedModels?.some((m) => /^gpt-6\.\d/.test(m.id)), JSON.stringify(openai?.suggestedModels?.map((m) => m.id)))
+  const gemini = presets.find((p) => p.id === 'gemini')
+  check('Gemini 预设以 Gemini 模型为主并带点号版本', gemini?.suggestedModels?.[0]?.id?.startsWith('gemini-') && gemini.suggestedModels.some((m) => /gemini-\d+\.\d+/.test(m.id)), JSON.stringify(gemini?.suggestedModels?.map((m) => m.id)))
+  const deepseek = presets.find((p) => p.id === 'deepseek')
+  check('DeepSeek 预设模型非空', (deepseek?.suggestedModels?.length || 0) > 0)
+  const anthropic = presets.find((p) => p.id === 'anthropic')
+  check('Anthropic 预设使用 anthropic 协议', anthropic?.protocol === 'anthropic' && anthropic.baseUrl === 'https://api.anthropic.com')
+}
+
+async function testProviders(mockUrl) {
+  section('模型服务管理')
+  const modelsRes = await api('GET', '/api/providers')
+  check('GET /api/providers 返回列表', modelsRes.status === 200 && Array.isArray(modelsRes.json?.providers))
+
+  // --- OpenAI-compatible custom provider ---
+  const openaiRes = await api('POST', '/api/providers', {
+    name: `Smoke OpenAI ${SUFFIX}`,
+    protocol: 'openai',
+    baseUrl: `${mockUrl}/v1`,
+    apiKey: 'test-key',
+    models: [{ id: 'mock-chat', name: 'Mock Chat' }]
+  })
+  check('POST /api/providers 创建 OpenAI 兼容提供商', openaiRes.status === 201 && openaiRes.json?.provider?.id, openaiRes.text.slice(0, 200))
+  const openaiProvider = openaiRes.json?.provider
+  if (openaiProvider) created.providers.push(openaiProvider.id)
+
+  const testRes = await api('POST', `/api/providers/${openaiProvider.id}/test`, {})
+  check('POST /providers/:id/test 连接测试成功', testRes.status === 200 && testRes.json?.ok === true && testRes.json?.modelCount === 3, JSON.stringify(testRes.json))
+
+  const fetchRes = await api('POST', `/api/providers/${openaiProvider.id}/fetch-models`, {})
+  check('POST /providers/:id/fetch-models 拉取上游模型列表', fetchRes.status === 200 && fetchRes.json?.models?.some((m) => m.id === 'mock-reasoner'), JSON.stringify(fetchRes.json).slice(0, 200))
+
+  const addModels = await api('POST', `/api/providers/${openaiProvider.id}/models`, {
+    models: [
+      { id: 'mock-reasoner', name: 'Mock Reasoner' },
+      { id: 'extra-model', name: 'Extra Model' }
+    ]
+  })
+  const p1 = addModels.json?.provider
+  check('POST /providers/:id/models 批量添加模型并去重', addModels.status === 200 && addModels.json?.added === 2 && p1?.models?.some((m) => m.id === 'mock-reasoner'), JSON.stringify(addModels.json).slice(0, 200))
+
+  const addSingle = await api('POST', `/api/providers/${openaiProvider.id}/models`, { id: 'single-model', source: 'manual' })
+  check('POST /providers/:id/models 支持单个模型添加', addSingle.status === 200 && addSingle.json?.provider?.models?.some((m) => m.id === 'single-model'))
+
+  const disableModel = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'extra-model', enabled: false })
+  check('PATCH /providers/:id/models 停用模型', disableModel.status === 200 && disableModel.json?.provider?.models?.find((m) => m.id === 'extra-model')?.enabled === false)
+
+  const removeModel = await api('DELETE', `/api/providers/${openaiProvider.id}/models?modelId=single-model`)
+  check('DELETE /providers/:id/models 删除模型', removeModel.status === 200 && !removeModel.json?.provider?.models?.some((m) => m.id === 'single-model'))
+
+  const patchProvider = await api('PATCH', `/api/providers/${openaiProvider.id}`, { name: `Smoke OpenAI ${SUFFIX}（改名）`, apiKey: 'test-key' })
+  check('PATCH /providers/:id 更新名称与密钥', patchProvider.status === 200 && patchProvider.json?.provider?.name?.includes('改名'))
+
+  // --- Anthropic custom provider ---
+  const anthropicRes = await api('POST', '/api/providers', {
+    name: `Smoke Anthropic ${SUFFIX}`,
+    protocol: 'anthropic',
+    baseUrl: mockUrl,
+    apiKey: 'test-key',
+    models: [{ id: 'claude-mock' }]
+  })
+  const anthropicProvider = anthropicRes.json?.provider
+  if (anthropicProvider) created.providers.push(anthropicProvider.id)
+  check('创建 Anthropic 协议提供商', anthropicRes.status === 201 && anthropicProvider?.protocol === 'anthropic')
+  const anthropicFetch = await api('POST', `/api/providers/${anthropicProvider.id}/fetch-models`, {})
+  check('Anthropic fetch-models 适配 /v1/models', anthropicFetch.status === 200 && anthropicFetch.json?.models?.[0]?.id === 'claude-mock', JSON.stringify(anthropicFetch.json).slice(0, 200))
+
+  // --- Gemini custom provider ---
+  const geminiRes = await api('POST', '/api/providers', {
+    name: `Smoke Gemini ${SUFFIX}`,
+    protocol: 'gemini',
+    baseUrl: mockUrl,
+    apiKey: 'test-key',
+    models: [{ id: 'gemini-mock' }]
+  })
+  const geminiProvider = geminiRes.json?.provider
+  if (geminiProvider) created.providers.push(geminiProvider.id)
+  check('创建 Gemini 协议提供商', geminiRes.status === 201 && geminiProvider?.protocol === 'gemini')
+  const geminiFetch = await api('POST', `/api/providers/${geminiProvider.id}/fetch-models`, {})
+  check('Gemini fetch-models 适配 /v1beta/models 并过滤非对话模型', geminiFetch.status === 200 && geminiFetch.json?.models?.length === 1 && geminiFetch.json?.models?.[0]?.id === 'gemini-mock', JSON.stringify(geminiFetch.json).slice(0, 200))
+
+  // --- Failure cases ---
+  const badKeyRes = await api('POST', '/api/providers', { name: 'Bad', protocol: 'openai', baseUrl: `${mockUrl}/v1`, apiKey: 'wrong-key', models: [{ id: 'mock-chat' }] })
+  const badProvider = badKeyRes.json?.provider
+  if (badProvider) {
+    created.providers.push(badProvider.id)
+    const badTest = await api('POST', `/api/providers/${badProvider.id}/test`, {})
+    check('错误密钥时连接测试返回可读错误', badTest.status === 200 && badTest.json?.ok === false && /鉴权失败|401|invalid/i.test(badTest.json?.message || ''), JSON.stringify(badTest.json))
+    await api('DELETE', `/api/providers/${badProvider.id}`)
+    created.providers = created.providers.filter((id) => id !== badProvider.id)
+  }
+  const badUrl = await api('POST', '/api/providers', { name: 'Bad URL', protocol: 'openai', baseUrl: 'ftp://example.com', apiKey: 'x' })
+  check('非法 Base URL 被拒绝（400）', badUrl.status === 400 && typeof badUrl.json?.message === 'string', JSON.stringify(badUrl.json))
+  const noName = await api('POST', '/api/providers', { protocol: 'openai', baseUrl: 'https://example.com/v1' })
+  check('缺少名称被拒绝（400）', noName.status === 400)
+
+  return { openaiProvider, anthropicProvider, geminiProvider }
+}
+
+async function testGateway(mockUrl, providers) {
+  section('API 网关 · 密钥与模型')
+  const { openaiProvider, anthropicProvider, geminiProvider } = providers
+
+  const unauthorized = await api('GET', '/v1/models')
+  check('未带密钥访问 /v1/models 返回 401 OpenAI 风格错误', unauthorized.status === 401 && unauthorized.json?.error?.type === 'authentication_error' && unauthorized.json?.error?.message)
+
+  const keyRes = await api('POST', '/api/gateway/keys', { name: `smoke-key-${SUFFIX}` })
+  check('POST /api/gateway/keys 创建密钥并一次性返回明文', keyRes.status === 201 && /^csw-/.test(keyRes.json?.key || '') && keyRes.json?.keyInfo?.prefix?.startsWith('csw-'))
+  const key = keyRes.json?.key
+  const keyInfo = keyRes.json?.keyInfo
+  if (keyInfo) created.keys.push(keyInfo.id)
+  const auth = { Authorization: `Bearer ${key}` }
+
+  const badKey = await api('GET', '/v1/models', undefined, { Authorization: 'Bearer csw-not-a-real-key' })
+  check('无效密钥返回 401', badKey.status === 401 && badKey.json?.error?.code === 'invalid_api_key')
+
+  const list = await api('GET', '/v1/models', undefined, auth)
+  const ids = (list.json?.data || []).map((m) => m.id)
+  check('GET /v1/models 列出已启用模型（短 ID + provider:model）', list.status === 200 && ids.includes('mock-chat') && ids.includes(`${openaiProvider.id}:mock-chat`) && ids.includes('claude-mock') && ids.includes('gemini-mock'), ids.join(','))
+  check('已停用模型不出现在 /v1/models', !ids.includes('extra-model') && !ids.includes(`${openaiProvider.id}:extra-model`))
+
+  const xApiKey = await api('GET', '/v1/models', undefined, { 'x-api-key': key })
+  check('支持 x-api-key 方式鉴权', xApiKey.status === 200)
+
+  const disableKey = await api('PATCH', `/api/gateway/keys/${keyInfo.id}`, { enabled: false, name: 'smoke-renamed' })
+  check('PATCH /api/gateway/keys/:id 更新名称与启停', disableKey.status === 200 && disableKey.json?.keyInfo?.enabled === false && disableKey.json?.keyInfo?.name === 'smoke-renamed')
+  const disabledKeyReq = await api('GET', '/v1/models', undefined, auth)
+  check('停用的密钥返回 403', disabledKeyReq.status === 403 && disabledKeyReq.json?.error?.code === 'key_disabled')
+  await api('PATCH', `/api/gateway/keys/${keyInfo.id}`, { enabled: true })
+
+  const off = await api('PATCH', '/api/gateway', { enabled: false })
+  const offReq = await api('GET', '/v1/models', undefined, auth)
+  check('关闭网关后 /v1 返回 503', off.status === 200 && off.json?.enabled === false && offReq.status === 503 && offReq.json?.error?.code === 'gateway_disabled')
+  await api('PATCH', '/api/gateway', { enabled: true })
+
+  // CORS preflight
+  const preflight = await fetch(`${BASE}/v1/chat/completions`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' }
+  })
+  check('OPTIONS /v1/* 返回 CORS 预检头', preflight.status < 300 && Boolean(preflight.headers.get('access-control-allow-origin')), `${preflight.status}`)
+
+  section('API 网关 · 对话（OpenAI / Anthropic / Gemini 协议）')
+
+  const cn = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '你好' }] }, auth)
+  check('OpenAI 协议 · 非流式', cn.status === 200 && cn.json?.choices?.[0]?.message?.content?.includes('Mock 回复') && cn.json?.usage?.total_tokens === 12, JSON.stringify(cn.json).slice(0, 240))
+
+  const cs = await api('POST', '/v1/chat/completions', { model: `${openaiProvider.id}:mock-reasoner`, messages: [{ role: 'user', content: '流式' }], stream: true }, auth)
+  const csParsed = collectOpenAIStream(cs.text)
+  check('OpenAI 协议 · 流式（SSE + [DONE] + usage）', cs.status === 200 && /text\/event-stream/.test(cs.headers.get('content-type') || '') && csParsed.content === 'Mock 流式回复' && csParsed.finish === 'stop' && csParsed.sawDone && csParsed.usage?.total_tokens === 9, JSON.stringify(csParsed))
+
+  const an = await api('POST', '/v1/chat/completions', { model: 'claude-mock', messages: [{ role: 'system', content: '你是助手' }, { role: 'user', content: '你好' }], max_tokens: 128 }, auth)
+  check('Anthropic 协议 → OpenAI 非流式转换', an.status === 200 && an.json?.choices?.[0]?.message?.content?.includes('Claude 回复') && an.json?.usage?.prompt_tokens === 9 && an.json?.usage?.completion_tokens === 6, JSON.stringify(an.json).slice(0, 260))
+
+  const as = await api('POST', '/v1/chat/completions', { model: 'claude-mock', messages: [{ role: 'user', content: '流式' }], stream: true }, auth)
+  const asParsed = collectOpenAIStream(as.text)
+  check('Anthropic 协议 → OpenAI 流式 SSE 转换', as.status === 200 && asParsed.content === 'Claude 流式' && asParsed.finish === 'stop' && asParsed.sawDone && asParsed.usage?.prompt_tokens === 11 && asParsed.usage?.completion_tokens === 5, JSON.stringify(asParsed))
+
+  const gn = await api('POST', '/v1/chat/completions', { model: 'gemini-mock', messages: [{ role: 'user', content: '你好' }] }, auth)
+  check('Gemini 协议 → OpenAI 非流式转换', gn.status === 200 && gn.json?.choices?.[0]?.message?.content === 'Gemini 回复' && gn.json?.usage?.total_tokens === 10, JSON.stringify(gn.json).slice(0, 260))
+
+  const gs = await api('POST', '/v1/chat/completions', { model: 'gemini-mock', messages: [{ role: 'user', content: '流式' }], stream: true }, auth)
+  const gsParsed = collectOpenAIStream(gs.text)
+  check('Gemini 协议 → OpenAI 流式 SSE 转换', gs.status === 200 && gsParsed.content === 'Gemini 流式' && gsParsed.finish === 'stop' && gsParsed.sawDone && gsParsed.usage?.total_tokens === 6, JSON.stringify(gsParsed))
+
+  const missing = await api('POST', '/v1/chat/completions', { model: 'nope-model', messages: [{ role: 'user', content: 'hi' }] }, auth)
+  check('未知模型返回 404 model_not_found', missing.status === 404 && missing.json?.error?.code === 'model_not_found')
+
+  const badMessages = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [] }, auth)
+  check('空 messages 返回 400 invalid_request', badMessages.status === 400 && badMessages.json?.error?.type === 'invalid_request_error')
+
+  const invalidJson = await api('POST', '/v1/chat/completions', '{not-json', auth)
+  check('非法 JSON 返回 400', invalidJson.status === 400 && Boolean(invalidJson.json?.error?.message))
+
+  section('API 网关 · Playground 与日志')
+  const play = await api('POST', '/api/gateway/chat', { model: 'mock-chat', messages: [{ role: 'user', content: 'Playground' }] })
+  check('POST /api/gateway/chat（管理端免密钥）可用', play.status === 200 && play.json?.choices?.[0]?.message?.content?.includes('Mock 回复'))
+
+  const gw = await api('GET', '/api/gateway')
+  const logs = gw.json?.logs || []
+  check('GET /api/gateway 返回状态、模型、日志与统计', gw.status === 200 && gw.json?.stats?.totalRequests >= 8 && gw.json?.models?.length >= 4 && Array.isArray(logs))
+  check(
+    '请求日志记录了密钥名、协议、token 与状态',
+    logs.some((l) => l.keyName === 'smoke-renamed' && l.status === 'success' && l.modelResolved === 'claude-mock' && l.promptTokens === 9),
+    JSON.stringify(logs.slice(0, 3))
+  )
+  check(
+    '失败请求也写入日志',
+    logs.some((l) => l.status === 'error' && l.httpStatus === 404),
+    JSON.stringify(logs.slice(0, 3).map((l) => [l.httpStatus, l.status, l.error]))
+  )
+  const streamLog = logs.find((l) => l.stream && l.status === 'success' && l.modelResolved === 'mock-reasoner')
+  check('流式请求日志包含 token 与预览', streamLog && streamLog.totalTokens === 9 && String(streamLog.preview || '').includes('Mock'), JSON.stringify(streamLog))
+  const keyAfter = (gw.json?.keys || []).find((k) => k.id === keyInfo.id)
+  check('密钥使用统计（requestCount）累加', keyAfter?.requestCount >= 7 && Boolean(keyAfter?.lastUsedAt), JSON.stringify(keyAfter))
+
+  const playStream = await api('POST', '/api/gateway/chat', { model: 'mock-chat', messages: [{ role: 'user', content: 'p' }], stream: true })
+  const playParsed = collectOpenAIStream(playStream.text)
+  check('Playground 流式可用', playStream.status === 200 && playParsed.content === 'Mock 流式回复' && playParsed.sawDone)
+
+  return { key, keyInfo }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregated MCP gateway
+// ---------------------------------------------------------------------------
+
+let mcpRpcId = 0
+
+function parseMcpBody(text) {
+  if (!text) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    // Fall back to SSE frames.
+  }
+  const dataLines = text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+  for (let i = dataLines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(dataLines[i])
+      if (parsed && ('result' in parsed || 'error' in parsed)) return parsed
+    } catch {
+      // ignore malformed frame
+    }
+  }
+  return undefined
+}
+
+async function mcpRequest(token, method, params, { notification = false } = {}) {
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const payload = { jsonrpc: '2.0', method }
+  if (params !== undefined) payload.params = params
+  if (!notification) payload.id = ++mcpRpcId
+  const res = await fetch(`${BASE}/mcp`, { method: 'POST', headers, body: JSON.stringify(payload) })
+  const text = await res.text()
+  return { status: res.status, json: parseMcpBody(text), text, headers: res.headers }
+}
+
+function decodeExposedUri(uri) {
+  const match = /^cherry-mcp:\/\/([^/]+)\/(.+)$/.exec(uri || '')
+  if (!match) return null
+  return { slug: match[1], original: Buffer.from(match[2], 'base64url').toString('utf8') }
+}
+
+async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
+  section('MCP 聚合网关 · 鉴权与状态')
+  const gw0 = await api('GET', '/api/mcp/gateway')
+  check(
+    'GET /api/mcp/gateway 返回端点、密钥、服务器与统计',
+    gw0.status === 200 && /\/mcp$/.test(gw0.json?.endpoint || '') && Array.isArray(gw0.json?.servers) && Array.isArray(gw0.json?.keys) && typeof gw0.json?.stats?.totalRequests === 'number',
+    JSON.stringify(gw0.json).slice(0, 200)
+  )
+  check('密钥信息包含 mcpAccess（历史密钥默认 all）', gw0.json?.keys?.find((k) => k.id === mainKeyInfo.id)?.mcpAccess === 'all')
+
+  const noAuth = await mcpRequest(null, 'tools/list')
+  check('未带密钥访问 /mcp 返回 401', noAuth.status === 401 && noAuth.json?.error === 'invalid_api_key', JSON.stringify(noAuth.json))
+  const badAuth = await mcpRequest('csw-not-a-real-key', 'tools/list')
+  check('无效密钥访问 /mcp 返回 401', badAuth.status === 401 && badAuth.json?.error === 'invalid_api_key', JSON.stringify(badAuth.json))
+
+  const pre = await fetch(`${BASE}/mcp`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' }
+  })
+  check('OPTIONS /mcp 返回 CORS 预检头', pre.status < 300 && Boolean(pre.headers.get('access-control-allow-origin')), `${pre.status}`)
+
+  // Two isolated demo servers, reachable only through a dedicated gateway key.
+  const mkServer = async (name) =>
+    (await api('POST', '/api/mcp/servers', { name, transport: 'stdio', command: 'node', args: ['server/demo-mcp.mjs'] })).json?.server
+  const s1 = await mkServer(`Smoke Gateway A ${SUFFIX}`)
+  const s2 = await mkServer(`Smoke Gateway B ${SUFFIX}`)
+  if (s1) created.mcp.push(s1.id)
+  if (s2) created.mcp.push(s2.id)
+  check('创建两台未连接的演示服务器', Boolean(s1?.id && s2?.id && s1.id !== s2.id))
+
+  const gwKeyName = `smoke-mcp-gateway-${SUFFIX}`
+  const gwKeyRes = await api('POST', '/api/gateway/keys', { name: gwKeyName, mcpAccess: [s1.id, s2.id] })
+  const gwKey = gwKeyRes.json?.key
+  const gwKeyInfo = gwKeyRes.json?.keyInfo
+  if (gwKeyInfo?.id) created.keys.push(gwKeyInfo.id)
+  check(
+    '创建密钥时可直接指定 mcpAccess（限定服务器）',
+    gwKeyRes.status === 201 && /^csw-/.test(gwKey || '') && Array.isArray(gwKeyInfo?.mcpAccess) && gwKeyInfo.mcpAccess.length === 2 && gwKeyInfo.mcpAccess.includes(s1.id),
+    JSON.stringify(gwKeyRes.json?.keyInfo)
+  )
+
+  const init = await mcpRequest(gwKey, 'initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'smoke-agent', version: '0.0.1' }
+  })
+  check(
+    'POST /mcp initialize 返回服务端信息、能力与聚合说明',
+    init.status === 200 && init.json?.result?.serverInfo?.name === 'cherry-studio-web-mcp' && Boolean(init.json?.result?.capabilities?.tools) && /前缀/.test(init.json?.result?.instructions || ''),
+    JSON.stringify(init.json).slice(0, 300)
+  )
+  const notified = await mcpRequest(gwKey, 'notifications/initialized', undefined, { notification: true })
+  check('notifications/initialized 返回 202', notified.status === 202, `${notified.status}`)
+
+  section('MCP 聚合网关 · 工具 / 资源 / Prompt')
+  const toolsRes = await mcpRequest(gwKey, 'tools/list')
+  const tools = toolsRes.json?.result?.tools || []
+  const stateAfterList = await api('GET', '/api/mcp/gateway')
+  const slug1 = stateAfterList.json?.servers?.find((s) => s.id === s1.id)?.slug
+  const slug2 = stateAfterList.json?.servers?.find((s) => s.id === s2.id)?.slug
+  const BUILTIN_WEB = ['web_search', 'web_fetch']
+  const BUILTIN_MEMORY = ['memory_add', 'memory_search', 'memory_list', 'memory_delete']
+  const BUILTIN = [...BUILTIN_WEB, ...BUILTIN_MEMORY]
+  const serverToolNames = tools.filter((t) => !BUILTIN.includes(t.name)).map((t) => t.name)
+  check(
+    'tools/list 自动连接服务器并返回带前缀的工具名 + 内置联网 / 记忆工具',
+    toolsRes.status === 200 &&
+      Boolean(slug1 && slug2) &&
+      slug1 !== slug2 &&
+      tools.some((t) => t.name === `${slug1}__echo`) &&
+      BUILTIN.every((name) => tools.some((t) => t.name === name)),
+    JSON.stringify({ slug1, slug2, names: tools.map((t) => t.name) })
+  )
+  check(
+    '聚合 2 台服务器的 8 个工具 + 6 个内置工具（共 14 个），描述带服务器名前缀',
+    tools.length === 14 &&
+      serverToolNames.filter((n) => n.startsWith(`${slug1}__`)).length === 4 &&
+      serverToolNames.filter((n) => n.startsWith(`${slug2}__`)).length === 4 &&
+      tools.find((t) => t.name === `${slug1}__echo`)?.description?.includes('[Smoke Gateway A'),
+    JSON.stringify(tools.map((t) => t.name))
+  )
+  check(
+    'GET /api/mcp/gateway 统计已暴露的工具（含内置）/ 资源 / Prompt 数量',
+    stateAfterList.json?.stats?.totalTools === 14 &&
+      stateAfterList.json?.stats?.totalResources === 4 &&
+      stateAfterList.json?.stats?.totalPrompts === 4 &&
+      stateAfterList.json?.builtinTools?.includes('web_search') &&
+      stateAfterList.json?.builtinTools?.includes('web_fetch') &&
+      stateAfterList.json?.builtinTools?.includes('memory_add') &&
+      stateAfterList.json?.servers?.find((s) => s.id === s1.id)?.status === 'connected',
+    JSON.stringify({ stats: stateAfterList.json?.stats, builtinTools: stateAfterList.json?.builtinTools })
+  )
+  const searchUnconfigured = await mcpRequest(gwKey, 'tools/call', { name: 'web_search', arguments: { query: 'cherry' } })
+  check(
+    '未配置搜索服务时 web_search 返回带配置指引的 isError',
+    searchUnconfigured.status === 200 && searchUnconfigured.json?.result?.isError === true && /尚未配置网页搜索服务/.test(searchUnconfigured.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(searchUnconfigured.json).slice(0, 280)
+  )
+
+  const callEcho = await mcpRequest(gwKey, 'tools/call', { name: `${slug1}__echo`, arguments: { text: '网关你好' } })
+  check(
+    'tools/call 通过网关调用 echo 返回正确内容',
+    callEcho.status === 200 && callEcho.json?.result?.content?.[0]?.text === '回声：网关你好' && !callEcho.json?.result?.isError,
+    JSON.stringify(callEcho.json).slice(0, 260)
+  )
+  const callDice = await mcpRequest(gwKey, 'tools/call', { name: `${slug2}__roll_dice`, arguments: { sides: 6, count: 2 } })
+  check(
+    'tools/call 通过网关调用 roll_dice 返回 structuredContent',
+    callDice.status === 200 && callDice.json?.result?.structuredContent?.rolls?.length === 2 && typeof callDice.json?.result?.structuredContent?.total === 'number',
+    JSON.stringify(callDice.json).slice(0, 260)
+  )
+  const callMissing = await mcpRequest(gwKey, 'tools/call', { name: 'nope__echo', arguments: {} })
+  check(
+    '调用不存在的工具返回 isError 结果与提示',
+    callMissing.status === 200 && callMissing.json?.result?.isError === true && /未找到工具/.test(callMissing.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(callMissing.json).slice(0, 260)
+  )
+
+  const resList = await mcpRequest(gwKey, 'resources/list')
+  const resources = resList.json?.result?.resources || []
+  const about = resources.find((r) => decodeExposedUri(r.uri)?.original === 'demo://about')
+  check(
+    'resources/list 返回 4 个带 cherry-mcp:// 命名空间的资源',
+    resList.status === 200 &&
+      resources.length === 4 &&
+      resources.every((r) => r.uri.startsWith('cherry-mcp://')) &&
+      Boolean(about) &&
+      (about.uri.startsWith(`cherry-mcp://${slug1}/`) || about.uri.startsWith(`cherry-mcp://${slug2}/`)),
+    JSON.stringify(resources.map((r) => r.uri))
+  )
+  const resRead = await mcpRequest(gwKey, 'resources/read', { uri: about.uri })
+  check(
+    'resources/read 通过网关读取 demo://about',
+    resRead.status === 200 && resRead.json?.result?.contents?.[0]?.text?.includes('演示 MCP 服务器'),
+    JSON.stringify(resRead.json).slice(0, 240)
+  )
+  const resMissing = await mcpRequest(gwKey, 'resources/read', { uri: 'cherry-mcp://nope/AAAA' })
+  check('读取未知资源返回 JSON-RPC 错误', resMissing.status === 200 && Boolean(resMissing.json?.error) && !resMissing.json?.result, JSON.stringify(resMissing.json).slice(0, 200))
+
+  const promptsList = await mcpRequest(gwKey, 'prompts/list')
+  const prompts = promptsList.json?.result?.prompts || []
+  check(
+    'prompts/list 返回 4 个带前缀的 Prompt（code_review / brainstorm）',
+    promptsList.status === 200 && prompts.length === 4 && prompts.some((p) => p.name === `${slug1}__code_review`) && prompts.some((p) => p.name === `${slug2}__brainstorm`),
+    JSON.stringify(prompts.map((p) => p.name))
+  )
+  const promptGet = await mcpRequest(gwKey, 'prompts/get', { name: `${slug1}__code_review`, arguments: { language: 'TypeScript', code: 'const a = 1' } })
+  check(
+    'prompts/get 通过网关获取 code_review',
+    promptGet.status === 200 && promptGet.json?.result?.messages?.[0]?.content?.text?.includes('TypeScript'),
+    JSON.stringify(promptGet.json).slice(0, 240)
+  )
+  const promptMissing = await mcpRequest(gwKey, 'prompts/get', { name: 'nope__code_review', arguments: {} })
+  check('获取未知 Prompt 返回 JSON-RPC 错误', promptMissing.status === 200 && Boolean(promptMissing.json?.error) && !promptMissing.json?.result, JSON.stringify(promptMissing.json).slice(0, 200))
+
+  section('内置联网工具 · 配置与调用')
+  const wt0 = await api('GET', '/api/web-tools')
+  check(
+    'GET /api/web-tools 返回默认启用与默认搜索配置',
+    wt0.status === 200 && wt0.json?.enabled === true && wt0.json?.search?.provider === 'tavily' && wt0.json?.search?.apiKey === '',
+    JSON.stringify(wt0.json).slice(0, 200)
+  )
+  const wtBad = await api('PATCH', '/api/web-tools', { search: { provider: 'nope' } })
+  check('非法搜索服务提供商返回 400 invalid_input', wtBad.status === 400 && wtBad.json?.error === 'invalid_input', JSON.stringify(wtBad.json))
+  const wtBadUrl = await api('PATCH', '/api/web-tools', { search: { baseUrl: 'ftp://bad' } })
+  check('非法搜索服务地址返回 400', wtBadUrl.status === 400, JSON.stringify(wtBadUrl.json))
+  const wtSaved = await api('PATCH', '/api/web-tools', { search: { provider: 'tavily', apiKey: 'test-search-key', baseUrl: `${mockUrl}/tavily` } })
+  check(
+    'PATCH /api/web-tools 保存搜索服务配置（保存后可回读密钥用于编辑）',
+    wtSaved.status === 200 && wtSaved.json?.search?.provider === 'tavily' && wtSaved.json?.search?.apiKey === 'test-search-key' && wtSaved.json?.search?.baseUrl === `${mockUrl}/tavily`,
+    JSON.stringify(wtSaved.json).slice(0, 220)
+  )
+  const wtTestOk = await api('POST', '/api/web-tools/test', {})
+  check(
+    'POST /api/web-tools/test 使用已保存配置测试成功并返回样例',
+    wtTestOk.status === 200 && wtTestOk.json?.ok === true && wtTestOk.json?.resultCount === 2 && wtTestOk.json?.sample?.[0]?.url === 'https://example.com/a',
+    JSON.stringify(wtTestOk.json).slice(0, 280)
+  )
+  const wtTestDraft = await api('POST', '/api/web-tools/test', { search: { apiKey: 'wrong-search-key' } })
+  check(
+    '测试搜索支持草稿覆盖：错误密钥返回 ok=false 与可读失败信息',
+    wtTestDraft.status === 200 && wtTestDraft.json?.ok === false && /401/.test(wtTestDraft.json?.message || ''),
+    JSON.stringify(wtTestDraft.json).slice(0, 240)
+  )
+
+  const searchOk = await mcpRequest(gwKey, 'tools/call', { name: 'web_search', arguments: { query: 'mcp gateway', max_results: 3 } })
+  check(
+    'web_search 通过网关调用成功（文本列表 + structuredContent）',
+    searchOk.status === 200 &&
+      !searchOk.json?.result?.isError &&
+      searchOk.json?.result?.content?.[0]?.text?.includes('Tavily 结果 1：mcp gateway') &&
+      searchOk.json?.result?.content?.[0]?.text?.includes('https://example.com/a') &&
+      searchOk.json?.result?.structuredContent?.provider === 'tavily' &&
+      searchOk.json?.result?.structuredContent?.results?.length === 2 &&
+      searchOk.json?.result?.structuredContent?.results?.[0]?.snippet === '第一段摘要 snippet A',
+    JSON.stringify(searchOk.json).slice(0, 460)
+  )
+  const searchEmpty = await mcpRequest(gwKey, 'tools/call', { name: 'web_search', arguments: { query: 'empty-result' } })
+  check(
+    'web_search 无结果时返回友好的空结果提示',
+    searchEmpty.status === 200 && !searchEmpty.json?.result?.isError && searchEmpty.json?.result?.structuredContent?.results?.length === 0 && /没有找到/.test(searchEmpty.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(searchEmpty.json).slice(0, 260)
+  )
+  const searchBoom = await mcpRequest(gwKey, 'tools/call', { name: 'web_search', arguments: { query: 'boom' } })
+  check(
+    'web_search 上游失败返回 isError 与可读信息',
+    searchBoom.status === 200 && searchBoom.json?.result?.isError === true && /mock search failure/.test(searchBoom.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(searchBoom.json).slice(0, 300)
+  )
+
+  const fetchPage = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/page` } })
+  const pageText = fetchPage.json?.result?.content?.[0]?.text || ''
+  check(
+    'web_fetch 抓取 HTML：优先提取 article 正文、解码实体并过滤脚本 / 导航',
+    fetchPage.status === 200 &&
+      !fetchPage.json?.result?.isError &&
+      pageText.includes('Hello Cherry') &&
+      pageText.includes('这是第一段正文 & 内容。') &&
+      !pageText.includes('ignore-script') &&
+      !pageText.includes('导航栏内容') &&
+      fetchPage.json?.result?.structuredContent?.title === '抓取测试页' &&
+      fetchPage.json?.result?.structuredContent?.mimeType === 'text/html' &&
+      fetchPage.json?.result?.structuredContent?.finalUrl === `${mockUrl}/fetch/page` &&
+      fetchPage.json?.result?.structuredContent?.truncated === false,
+    pageText.slice(0, 320)
+  )
+  const fetchRedirect = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/redirect` } })
+  check(
+    'web_fetch 跟踪 302 重定向并返回最终地址',
+    fetchRedirect.status === 200 &&
+      !fetchRedirect.json?.result?.isError &&
+      fetchRedirect.json?.result?.structuredContent?.finalUrl === `${mockUrl}/fetch/page` &&
+      fetchRedirect.json?.result?.content?.[0]?.text?.includes('Hello Cherry'),
+    JSON.stringify(fetchRedirect.json).slice(0, 260)
+  )
+  const fetchText = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/text` } })
+  check(
+    'web_fetch 支持纯文本响应',
+    fetchText.status === 200 &&
+      !fetchText.json?.result?.isError &&
+      fetchText.json?.result?.structuredContent?.mimeType === 'text/plain' &&
+      fetchText.json?.result?.content?.[0]?.text?.includes('纯文本内容第一行\n第二行'),
+    JSON.stringify(fetchText.json).slice(0, 260)
+  )
+  const fetchBinary = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/binary` } })
+  check(
+    'web_fetch 拒绝二进制内容类型（image/png）',
+    fetchBinary.status === 200 && fetchBinary.json?.result?.isError === true && /不支持抓取该内容类型/.test(fetchBinary.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(fetchBinary.json).slice(0, 260)
+  )
+  const fetchFile = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: 'file:///C:/Windows/win.ini' } })
+  check(
+    'web_fetch 拒绝非 http(s) 协议',
+    fetchFile.status === 200 && fetchFile.json?.result?.isError === true && /仅支持抓取 http/.test(fetchFile.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(fetchFile.json).slice(0, 260)
+  )
+  const fetch404 = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/notfound` } })
+  check(
+    'web_fetch 上游 404 返回 isError',
+    fetch404.status === 200 && fetch404.json?.result?.isError === true && /HTTP 404/.test(fetch404.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(fetch404.json).slice(0, 260)
+  )
+
+  section('MCP 聚合网关 · 授权、日志与开关')
+  const gwLogs = await api('GET', '/api/mcp/gateway')
+  const ownLogs = (gwLogs.json?.logs || []).filter((log) => log.keyName === gwKeyName)
+  check(
+    '工具（含内置 web_search / web_fetch）/ 资源 / Prompt 调用成功与失败均写入日志',
+    ownLogs.some((l) => l.action === 'tool' && l.target === `${slug1}__echo` && l.status === 'success') &&
+      ownLogs.some((l) => l.action === 'tool' && l.target === `${slug2}__roll_dice` && l.status === 'success') &&
+      ownLogs.some((l) => l.action === 'tool' && l.status === 'error') &&
+      ownLogs.some((l) => l.action === 'resource' && l.status === 'success') &&
+      ownLogs.some((l) => l.action === 'prompt' && l.status === 'success') &&
+      ownLogs.some((l) => l.serverId === 'builtin:web' && l.serverName === '内置联网工具' && l.target === 'web_search' && l.status === 'success') &&
+      ownLogs.some((l) => l.serverId === 'builtin:web' && l.target === 'web_fetch' && l.status === 'success') &&
+      ownLogs.some((l) => l.serverId === 'builtin:web' && l.target === 'web_fetch' && l.status === 'error'),
+    JSON.stringify(ownLogs.slice(0, 3).map((l) => [l.action, l.target, l.status]))
+  )
+  const keyStats = gwLogs.json?.keys?.find((k) => k.id === gwKeyInfo.id)
+  check(
+    'MCP 调用计入密钥的 mcpRequestCount 与最近使用时间',
+    ownLogs.length === 15 && keyStats?.mcpRequestCount === 15 && Boolean(keyStats?.mcpLastUsedAt),
+    JSON.stringify({ logs: ownLogs.length, key: keyStats })
+  )
+
+  const badAccess = await api('PATCH', `/api/gateway/keys/${gwKeyInfo.id}`, { mcpAccess: 123 })
+  check('非法 mcpAccess 值返回 400', badAccess.status === 400 && badAccess.json?.error === 'invalid_input', JSON.stringify(badAccess.json))
+
+  const restrict = await api('PATCH', `/api/gateway/keys/${gwKeyInfo.id}`, { mcpAccess: [s2.id] })
+  const restrictedTools = await mcpRequest(gwKey, 'tools/list')
+  const restrictedNames = (restrictedTools.json?.result?.tools || []).map((t) => t.name)
+  const restrictedServerNames = restrictedNames.filter((n) => !BUILTIN.includes(n))
+  check(
+    '按服务器授权后只暴露所选服务器的工具（内置联网 / 记忆工具仍可用）',
+    restrict.status === 200 &&
+      restrictedNames.length === 10 &&
+      restrictedServerNames.length === 4 &&
+      restrictedServerNames.every((n) => n.startsWith(`${slug2}__`)) &&
+      BUILTIN.every((name) => restrictedNames.includes(name)),
+    JSON.stringify(restrictedNames)
+  )
+  const deniedTool = await mcpRequest(gwKey, 'tools/call', { name: `${slug1}__echo`, arguments: { text: 'x' } })
+  check(
+    '越权调用未授权服务器的工具被拒绝',
+    deniedTool.status === 200 && deniedTool.json?.result?.isError === true && /未找到工具/.test(deniedTool.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(deniedTool.json).slice(0, 220)
+  )
+  await api('PATCH', `/api/gateway/keys/${gwKeyInfo.id}`, { mcpAccess: [s1.id, s2.id] })
+
+  await api('PATCH', `/api/gateway/keys/${gwKeyInfo.id}`, { mcpAccess: 'none' })
+  const deniedByNone = await mcpRequest(gwKey, 'tools/list')
+  check(
+    'mcpAccess=none 的密钥访问 /mcp 返回 403 mcp_access_denied',
+    deniedByNone.status === 403 && deniedByNone.json?.error === 'mcp_access_denied',
+    JSON.stringify({ status: deniedByNone.status, body: deniedByNone.json })
+  )
+  const stillChat = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${gwKey}` })
+  check('mcpAccess=none 不影响该密钥调用 /v1 模型接口', stillChat.status === 200)
+  await api('PATCH', `/api/gateway/keys/${gwKeyInfo.id}`, { mcpAccess: [s1.id, s2.id] })
+
+  await api('PATCH', `/api/mcp/servers/${s1.id}`, { enabled: false, name: `Smoke Gateway A ${SUFFIX}` })
+  const disabledTools = await mcpRequest(gwKey, 'tools/list')
+  const disabledNames = (disabledTools.json?.result?.tools || []).map((t) => t.name)
+  const disabledServerNames = disabledNames.filter((n) => !BUILTIN.includes(n))
+  check(
+    '停用的 MCP 服务器不再暴露给网关（内置联网 / 记忆工具不受影响）',
+    disabledNames.length === 10 && disabledServerNames.length === 4 && disabledServerNames.every((n) => n.startsWith(`${slug2}__`)) && BUILTIN.every((name) => disabledNames.includes(name)),
+    JSON.stringify(disabledNames)
+  )
+  await api('PATCH', `/api/mcp/servers/${s1.id}`, { enabled: true, name: `Smoke Gateway A ${SUFFIX}` })
+  const reenabled = await mcpRequest(gwKey, 'tools/list')
+  const reenabledNames = (reenabled.json?.result?.tools || []).map((t) => t.name)
+  check(
+    '重新启用后网关自动重连并恢复全部服务器工具',
+    reenabledNames.length === 14 && reenabledNames.filter((n) => n.startsWith(`${slug1}__`)).length === 4 && reenabledNames.filter((n) => n.startsWith(`${slug2}__`)).length === 4,
+    JSON.stringify(reenabledNames)
+  )
+
+  const webOff = await api('PATCH', '/api/web-tools', { enabled: false })
+  const toolsNoWeb = await mcpRequest(gwKey, 'tools/list')
+  const namesNoWeb = (toolsNoWeb.json?.result?.tools || []).map((t) => t.name)
+  const stateNoWeb = await api('GET', '/api/mcp/gateway')
+  const callWebOff = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/text` } })
+  check(
+    '停用内置联网工具后不再暴露或调用 web_search / web_fetch（记忆工具仍可用）',
+    webOff.status === 200 &&
+      webOff.json?.enabled === false &&
+      namesNoWeb.length === 12 &&
+      !namesNoWeb.some((n) => BUILTIN_WEB.includes(n)) &&
+      BUILTIN_MEMORY.every((name) => namesNoWeb.includes(name)) &&
+      stateNoWeb.json?.stats?.totalTools === 12 &&
+      stateNoWeb.json?.builtinTools?.length === 4 &&
+      callWebOff.json?.result?.isError === true &&
+      /未找到工具/.test(callWebOff.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify({ names: namesNoWeb, stats: stateNoWeb.json?.stats, call: callWebOff.json?.result?.content?.[0]?.text }).slice(0, 420)
+  )
+  await api('PATCH', '/api/web-tools', { enabled: true })
+  const toolsWebBack = await mcpRequest(gwKey, 'tools/list')
+  check('重新启用内置联网工具后恢复 web_search / web_fetch', (toolsWebBack.json?.result?.tools || []).length === 14)
+
+  const gwOff = await api('PATCH', '/api/mcp/gateway', { enabled: false })
+  const offReq = await mcpRequest(gwKey, 'tools/list')
+  check(
+    '停用 MCP 聚合网关后 /mcp 返回 503 mcp_gateway_disabled',
+    gwOff.status === 200 && gwOff.json?.enabled === false && offReq.status === 503 && offReq.json?.error === 'mcp_gateway_disabled',
+    JSON.stringify({ status: offReq.status, body: offReq.json })
+  )
+  await api('PATCH', '/api/mcp/gateway', { enabled: true })
+
+  const cleared = await api('DELETE', '/api/mcp/gateway/logs')
+  const afterClear = await api('GET', '/api/mcp/gateway')
+  check(
+    '清空 MCP 日志并重置密钥统计',
+    cleared.status === 200 && afterClear.json?.logs?.length === 0 && afterClear.json?.stats?.totalRequests === 0 && afterClear.json?.keys?.find((k) => k.id === gwKeyInfo.id)?.mcpRequestCount === 0,
+    JSON.stringify({ stats: afterClear.json?.stats, key: afterClear.json?.keys?.find((k) => k.id === gwKeyInfo.id) })
+  )
+}
+
+async function testMcp() {
+  section('MCP 服务器')
+  const templates = await api('GET', '/api/mcp/templates')
+  check('GET /api/mcp/templates 返回模板', templates.status === 200 && templates.json?.templates?.some((t) => t.key === 'demo') && templates.json?.templates?.some((t) => t.key === 'filesystem'))
+
+  const createdRes = await api('POST', '/api/mcp/servers', {
+    name: `Smoke Demo MCP ${SUFFIX}`,
+    transport: 'stdio',
+    command: 'node',
+    args: ['server/demo-mcp.mjs']
+  })
+  check('POST /api/mcp/servers 创建 stdio 服务器', createdRes.status === 201 && createdRes.json?.server?.id && createdRes.json?.server?.status === 'disconnected')
+  const server = createdRes.json?.server
+  if (server) created.mcp.push(server.id)
+
+  const connectRes = await api('POST', `/api/mcp/servers/${server.id}/connect`)
+  const connected = connectRes.json?.server
+  check('POST /mcp/servers/:id/connect 启动并连接 stdio 进程', connectRes.status === 200 && connected?.status === 'connected', JSON.stringify(connected || connectRes.json).slice(0, 300))
+  check('返回服务器信息与能力列表', connected?.serverInfo?.name === 'cherry-demo-mcp' && connected.tools.length === 4 && connected.resources.length === 2 && connected.prompts.length === 2, JSON.stringify({ info: connected?.serverInfo, tools: connected?.tools?.length, resources: connected?.resources?.length, prompts: connected?.prompts?.length }))
+
+  const callEcho = await api('POST', `/api/mcp/servers/${server.id}/tools/call`, { name: 'echo', arguments: { text: '你好 MCP' } })
+  check('调用工具 echo 返回正确内容', callEcho.status === 200 && callEcho.json?.result?.content?.[0]?.text === '回声：你好 MCP' && !callEcho.json?.result?.isError, JSON.stringify(callEcho.json).slice(0, 240))
+
+  const callDice = await api('POST', `/api/mcp/servers/${server.id}/tools/call`, { name: 'roll_dice', arguments: { sides: 6, count: 3 } })
+  check('调用工具 roll_dice 返回结构化内容', callDice.status === 200 && callDice.json?.result?.structuredContent?.rolls?.length === 3 && typeof callDice.json?.result?.structuredContent?.total === 'number')
+
+  const badTool = await api('POST', `/api/mcp/servers/${server.id}/tools/call`, { name: 'nope', arguments: {} })
+  check('调用不存在的工具返回 isError 或错误响应', (badTool.status === 200 && badTool.json?.result?.isError === true) || (badTool.status >= 400 && Boolean(badTool.json?.message)), JSON.stringify(badTool.json).slice(0, 200))
+
+  const resource = await api('POST', `/api/mcp/servers/${server.id}/resources/read`, { uri: 'demo://about' })
+  check('读取资源 demo://about', resource.status === 200 && resource.json?.result?.contents?.[0]?.text?.includes('演示 MCP 服务器'), JSON.stringify(resource.json).slice(0, 200))
+
+  const prompt = await api('POST', `/api/mcp/servers/${server.id}/prompts/get`, { name: 'code_review', arguments: { language: 'TypeScript', code: 'const a = 1' } })
+  check('获取 Prompt code_review', prompt.status === 200 && prompt.json?.result?.messages?.[0]?.content?.text?.includes('TypeScript'), JSON.stringify(prompt.json).slice(0, 200))
+
+  const patched = await api('PATCH', `/api/mcp/servers/${server.id}`, { name: `Smoke Demo ${SUFFIX}` })
+  check('PATCH /api/mcp/servers/:id 修改配置后断开连接', patched.status === 200 && patched.json?.server?.name === `Smoke Demo ${SUFFIX}` && patched.json?.server?.status === 'disconnected')
+
+  const reconnect = await api('POST', `/api/mcp/servers/${server.id}/connect`)
+  check('可重新连接', reconnect.status === 200 && reconnect.json?.server?.status === 'connected')
+
+  const disconnect = await api('POST', `/api/mcp/servers/${server.id}/disconnect`)
+  check('POST /mcp/servers/:id/disconnect 断开连接', disconnect.status === 200 && disconnect.json?.server?.status === 'disconnected' && disconnect.json?.server?.tools?.length === 0)
+
+  const badConnect = await api('POST', '/api/mcp/servers', { name: 'Bad MCP', transport: 'stdio', command: 'definitely-not-a-real-command-xyz' })
+  const badConn = await api('POST', `/api/mcp/servers/${badConnect.json?.server?.id}/connect`)
+  if (badConnect.json?.server?.id) created.mcp.push(badConnect.json.server.id)
+  check('启动失败时返回 error 状态与可读错误', badConn.status === 200 && badConn.json?.server?.status === 'error' && Boolean(badConn.json?.server?.error), JSON.stringify(badConn.json?.server?.error))
+
+  const importRes = await api('POST', '/api/mcp/import', {
+    json: JSON.stringify({
+      mcpServers: {
+        [`import-demo-${SUFFIX}`]: { command: 'node', args: ['server/demo-mcp.mjs'] },
+        [`import-remote-${SUFFIX}`]: { type: 'sse', url: 'https://example.com/sse', headers: { Authorization: 'Bearer abc' } }
+      }
+    })
+  })
+  for (const item of importRes.json?.created || []) created.mcp.push(item.id)
+  const imported = importRes.json?.created || []
+  check('POST /api/mcp/import 导入 Cherry mcpServers JSON', importRes.status === 200 && imported.length === 2 && imported.find((s) => s.name.startsWith('import-remote'))?.transport === 'sse' && imported.find((s) => s.name.startsWith('import-remote'))?.headers?.Authorization === 'Bearer abc', JSON.stringify(importRes.json).slice(0, 300))
+
+  const invalidImport = await api('POST', '/api/mcp/import', { json: '{bad json' })
+  check('非法导入 JSON 返回 400', invalidImport.status === 400 && /JSON/.test(invalidImport.json?.message || ''))
+
+  const list = await api('GET', '/api/mcp/servers')
+  check('GET /api/mcp/servers 返回服务器列表', list.status === 200 && Array.isArray(list.json?.servers))
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages compatibility (/v1/messages)
+// ---------------------------------------------------------------------------
+
+function collectAnthropicStream(text) {
+  const events = []
+  for (const raw of text.split(/\r?\n\r?\n/)) {
+    let event = ''
+    const dataLines = []
+    for (const line of raw.replace(/\r/g, '').split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (!dataLines.length) continue
+    try {
+      const data = JSON.parse(dataLines.join('\n'))
+      events.push({ event: event || data.type, data })
+    } catch {
+      // ignore malformed frames
+    }
+  }
+  return events
+}
+
+function anthropicStreamText(events) {
+  return events
+    .filter((entry) => entry.event === 'content_block_delta' && entry.data?.delta?.type === 'text_delta')
+    .map((entry) => entry.data.delta.text)
+    .join('')
+}
+
+function summarizeAnthropicStream(events) {
+  return {
+    messageStart: events.find((entry) => entry.event === 'message_start')?.data?.message,
+    blocks: events.filter((entry) => entry.event === 'content_block_start').map((entry) => entry.data),
+    deltas: events.filter((entry) => entry.event === 'message_delta').map((entry) => entry.data),
+    stops: events.filter((entry) => entry.event === 'message_stop'),
+    errors: events.filter((entry) => entry.event === 'error').map((entry) => entry.data)
+  }
+}
+
+async function testAnthropicMessages(key) {
+  section('Anthropic Messages 兼容 · 鉴权与基础对话')
+  const auth = { Authorization: `Bearer ${key}` }
+
+  const noAuth = await api('POST', '/v1/messages', { model: 'mock-chat', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] })
+  check(
+    '未带密钥访问 /v1/messages 返回 Anthropic 风格 401',
+    noAuth.status === 401 && noAuth.json?.type === 'error' && noAuth.json?.error?.type === 'authentication_error' && typeof noAuth.json?.error?.message === 'string',
+    JSON.stringify(noAuth.json)
+  )
+  const badKey = await api('POST', '/v1/messages', { model: 'mock-chat', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }, { 'x-api-key': 'csw-not-a-real-key' })
+  check('无效 x-api-key 返回 401 authentication_error', badKey.status === 401 && badKey.json?.type === 'error' && badKey.json?.error?.type === 'authentication_error', JSON.stringify(badKey.json))
+
+  const badBody = await api('POST', '/v1/messages', { model: 'mock-chat', max_tokens: 32, messages: [] }, auth)
+  check('空 messages 返回 Anthropic 400 invalid_request_error', badBody.status === 400 && badBody.json?.type === 'error' && badBody.json?.error?.type === 'invalid_request_error', JSON.stringify(badBody.json))
+
+  const noModel = await api('POST', '/v1/messages', { max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }, auth)
+  check('缺少 model 返回 400 与可读错误', noModel.status === 400 && /model/.test(noModel.json?.error?.message || ''), JSON.stringify(noModel.json))
+
+  const unknown = await api('POST', '/v1/messages', { model: 'nope-model', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }, auth)
+  check('未知模型返回 404 not_found_error（Anthropic 格式）', unknown.status === 404 && unknown.json?.error?.type === 'not_found_error', JSON.stringify(unknown.json))
+
+  const anthModels = await api('GET', '/v1/models', undefined, { 'x-api-key': key, 'anthropic-version': '2023-06-01' })
+  check(
+    '带 anthropic-version 的 GET /v1/models 返回 Anthropic 分页结构',
+    anthModels.status === 200 &&
+      anthModels.json?.has_more === false &&
+      Array.isArray(anthModels.json?.data) &&
+      anthModels.json.data.some((m) => m.id === 'mock-chat' && m.type === 'model' && Boolean(m.display_name)) &&
+      'first_id' in anthModels.json &&
+      'last_id' in anthModels.json,
+    JSON.stringify(anthModels.json).slice(0, 220)
+  )
+
+  const r1 = await api(
+    'POST',
+    '/v1/messages',
+    {
+      model: 'mock-chat',
+      max_tokens: 64,
+      system: [{ type: 'text', text: '你是助手' }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }]
+    },
+    { 'x-api-key': key, 'anthropic-version': '2023-06-01' }
+  )
+  check(
+    'x-api-key 鉴权 · OpenAI 上游 → Anthropic 非流式响应',
+    r1.status === 200 &&
+      r1.json?.type === 'message' &&
+      r1.json?.role === 'assistant' &&
+      r1.json?.model === 'mock-chat' &&
+      /^msg_/.test(r1.json?.id || '') &&
+      r1.json?.content?.[0]?.type === 'text' &&
+      r1.json.content[0].text.includes('Mock 回复') &&
+      r1.json?.stop_reason === 'end_turn' &&
+      r1.json?.stop_sequence === null &&
+      r1.json?.usage?.input_tokens === 8 &&
+      r1.json?.usage?.output_tokens === 4,
+    JSON.stringify(r1.json).slice(0, 420)
+  )
+
+  const s1 = await api('POST', '/v1/messages', { model: 'mock-chat', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '流式' }] }, auth)
+  const ev1 = collectAnthropicStream(s1.text)
+  const sum1 = summarizeAnthropicStream(ev1)
+  check(
+    'OpenAI 上游 → Anthropic 流式事件序列（message_start / text deltas / message_delta / message_stop）',
+    s1.status === 200 &&
+      /text\/event-stream/.test(s1.headers.get('content-type') || '') &&
+      ev1[0]?.event === 'message_start' &&
+      anthropicStreamText(ev1) === 'Mock 流式回复' &&
+      sum1.blocks[0]?.content_block?.type === 'text' &&
+      sum1.deltas[0]?.delta?.stop_reason === 'end_turn' &&
+      sum1.deltas[0]?.usage?.output_tokens === 3 &&
+      sum1.deltas[0]?.usage?.input_tokens === 6 &&
+      sum1.stops.length === 1 &&
+      ev1[ev1.length - 1]?.event === 'message_stop',
+    JSON.stringify(ev1).slice(0, 520)
+  )
+
+  const a1 = await api('POST', '/v1/messages', { model: 'claude-mock', max_tokens: 128, system: '你是助手', messages: [{ role: 'user', content: '你好' }] }, auth)
+  check(
+    'Anthropic 上游 → Anthropic 非流式响应（system、usage 与 stop_reason）',
+    a1.status === 200 && a1.json?.content?.[0]?.text === 'Claude 回复：你好' && a1.json?.stop_reason === 'end_turn' && a1.json?.usage?.input_tokens === 9 && a1.json?.usage?.output_tokens === 6,
+    JSON.stringify(a1.json).slice(0, 320)
+  )
+
+  const a2 = await api('POST', '/v1/messages', { model: 'claude-mock', max_tokens: 128, stream: true, messages: [{ role: 'user', content: '流式' }] }, auth)
+  const ev3 = collectAnthropicStream(a2.text)
+  const sum3 = summarizeAnthropicStream(ev3)
+  check(
+    'Anthropic 上游 → Anthropic 流式（文本、stop_reason 与 output/input tokens）',
+    a2.status === 200 &&
+      anthropicStreamText(ev3) === 'Claude 流式' &&
+      sum3.messageStart?.model === 'claude-mock' &&
+      sum3.deltas[0]?.delta?.stop_reason === 'end_turn' &&
+      sum3.deltas[0]?.usage?.output_tokens === 5 &&
+      sum3.deltas[0]?.usage?.input_tokens === 11 &&
+      sum3.stops.length === 1,
+    JSON.stringify(ev3).slice(0, 420)
+  )
+
+  const g1 = await api('POST', '/v1/messages', { model: 'gemini-mock', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '流式' }] }, auth)
+  const ev4 = collectAnthropicStream(g1.text)
+  const sum4 = summarizeAnthropicStream(ev4)
+  check(
+    'Gemini 上游 → Anthropic 流式',
+    g1.status === 200 && anthropicStreamText(ev4) === 'Gemini 流式' && sum4.deltas[0]?.delta?.stop_reason === 'end_turn' && sum4.deltas[0]?.usage?.output_tokens === 2 && sum4.deltas[0]?.usage?.input_tokens === 4 && sum4.stops.length === 1,
+    JSON.stringify(ev4).slice(0, 420)
+  )
+
+  const img = await api(
+    'POST',
+    '/v1/messages',
+    {
+      model: 'gemini-mock',
+      max_tokens: 32,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+            { type: 'text', text: '这张图是什么' }
+          ]
+        }
+      ]
+    },
+    auth
+  )
+  check(
+    '图片 + 文本内容块可转换并通过 Gemini 上游返回 Anthropic 响应',
+    img.status === 200 && img.json?.content?.[0]?.text === 'Gemini 回复' && img.json?.usage?.input_tokens === 7 && img.json?.usage?.output_tokens === 3,
+    JSON.stringify(img.json).slice(0, 320)
+  )
+
+  section('Anthropic Messages 兼容 · 工具调用与 count_tokens')
+  const toolBase = {
+    model: 'mock-chat',
+    max_tokens: 128,
+    tools: [{ name: 'get_weather', description: '查询指定城市天气', input_schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }],
+    tool_choice: { type: 'auto' },
+    messages: [{ role: 'user', content: 'use-tool' }]
+  }
+  const t1 = await api('POST', '/v1/messages', toolBase, auth)
+  const toolBlock = t1.json?.content?.find((block) => block.type === 'tool_use')
+  check(
+    '工具调用 · 非流式 OpenAI 上游 → tool_use 内容块与 stop_reason=tool_use',
+    t1.status === 200 && toolBlock?.id === 'call_mock_1' && toolBlock?.name === 'get_weather' && toolBlock?.input?.city === '上海' && t1.json?.stop_reason === 'tool_use' && t1.json?.usage?.input_tokens === 10 && t1.json?.usage?.output_tokens === 5,
+    JSON.stringify(t1.json).slice(0, 440)
+  )
+
+  const t2 = await api('POST', '/v1/messages', { ...toolBase, stream: true }, auth)
+  const ev2 = collectAnthropicStream(t2.text)
+  const sum2 = summarizeAnthropicStream(ev2)
+  const toolStart = sum2.blocks.find((block) => block.content_block?.type === 'tool_use')
+  const toolJson = ev2
+    .filter((entry) => entry.event === 'content_block_delta' && entry.data?.delta?.type === 'input_json_delta')
+    .map((entry) => entry.data.delta.partial_json)
+    .join('')
+  let toolArgs = null
+  try {
+    toolArgs = JSON.parse(toolJson)
+  } catch {
+    toolArgs = null
+  }
+  check(
+    '工具调用 · 流式 OpenAI 上游 → tool_use 块 + input_json_delta + stop_reason=tool_use',
+    t2.status === 200 &&
+      toolStart?.content_block?.id === 'call_mock_1' &&
+      toolStart?.content_block?.name === 'get_weather' &&
+      toolArgs?.city === '上海' &&
+      sum2.deltas[0]?.delta?.stop_reason === 'tool_use' &&
+      sum2.deltas[0]?.usage?.output_tokens === 5 &&
+      sum2.deltas[0]?.usage?.input_tokens === 10 &&
+      sum2.stops.length === 1 &&
+      sum2.blocks.filter((block) => block.content_block?.type === 'text').length === 0,
+    JSON.stringify({ ev2, toolJson }).slice(0, 560)
+  )
+
+  const t3 = await api(
+    'POST',
+    '/v1/messages',
+    {
+      model: 'mock-chat',
+      max_tokens: 64,
+      messages: [
+        { role: 'user', content: 'use-tool' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '我来查询。' },
+            { type: 'tool_use', id: 'call_mock_1', name: 'get_weather', input: { city: '上海' } }
+          ]
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'call_mock_1', content: [{ type: 'text', text: '{"temp":26}' }] },
+            { type: 'text', text: '请总结' }
+          ]
+        }
+      ]
+    },
+    auth
+  )
+  check(
+    'assistant tool_use 与 user tool_result 多轮历史可正常转换',
+    t3.status === 200 && t3.json?.type === 'message' && t3.json?.content?.[0]?.type === 'text' && t3.json.content[0].text.includes('Mock 回复'),
+    JSON.stringify(t3.json).slice(0, 320)
+  )
+
+  const ct = await api(
+    'POST',
+    '/v1/messages/count_tokens',
+    {
+      model: 'mock-chat',
+      system: '你是助手',
+      messages: [{ role: 'user', content: '你好，请介绍一下你自己' }],
+      tools: [{ name: 'get_weather', description: '查询天气', input_schema: { type: 'object', properties: { city: { type: 'string' } } } }]
+    },
+    auth
+  )
+  check('POST /v1/messages/count_tokens 返回本地估算的 input_tokens', ct.status === 200 && Number.isInteger(ct.json?.input_tokens) && ct.json.input_tokens > 10, JSON.stringify(ct.json))
+  const ctNoAuth = await api('POST', '/v1/messages/count_tokens', { messages: [{ role: 'user', content: 'x' }] })
+  check('count_tokens 未鉴权返回 401 Anthropic 错误', ctNoAuth.status === 401 && ctNoAuth.json?.error?.type === 'authentication_error', JSON.stringify(ctNoAuth.json))
+  const ctBad = await api('POST', '/v1/messages/count_tokens', { messages: [] }, auth)
+  check('count_tokens 空 messages 返回 400', ctBad.status === 400 && ctBad.json?.error?.type === 'invalid_request_error', JSON.stringify(ctBad.json))
+
+  section('Anthropic Messages 兼容 · 日志')
+  const gw = await api('GET', '/api/gateway')
+  const anthropicLogs = (gw.json?.logs || []).filter((log) => log.api === 'anthropic')
+  check(
+    'Anthropic 请求写入网关日志并标注 api=anthropic',
+    anthropicLogs.length >= 9 &&
+      anthropicLogs.some((log) => !log.stream && log.status === 'success' && log.modelResolved === 'mock-chat' && log.promptTokens === 8 && log.completionTokens === 4 && log.preview) &&
+      anthropicLogs.some((log) => log.stream && log.status === 'success' && log.modelResolved === 'mock-chat' && log.totalTokens === 9) &&
+      anthropicLogs.some((log) => log.status === 'error' && log.httpStatus === 404),
+    JSON.stringify(anthropicLogs.slice(0, 3).map((log) => [log.modelResolved, log.stream, log.status, log.httpStatus, log.totalTokens]))
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings API + knowledge base
+// ---------------------------------------------------------------------------
+
+async function testKnowledge(key, openaiProvider) {
+  section('Embeddings 接口与知识库')
+  const auth = { Authorization: `Bearer ${key}` }
+
+  const addModel = await api('POST', `/api/providers/${openaiProvider.id}/models`, { models: [{ id: 'mock-embed', name: 'Mock Embedding' }], source: 'manual' })
+  check(
+    '为 OpenAI 兼容供应商添加 Embedding 模型',
+    addModel.status === 200 && addModel.json?.provider?.models?.some((m) => m.id === 'mock-embed'),
+    JSON.stringify(addModel.json).slice(0, 160)
+  )
+
+  const st0 = await api('GET', '/api/knowledge')
+  created.knowledge.prevEmbeddingModel = st0.json?.embeddingModel ?? ''
+  check(
+    'GET /api/knowledge 返回初始状态并自动发现名称含 embed 的模型',
+    st0.status === 200 &&
+      st0.json?.enabled === true &&
+      Array.isArray(st0.json?.bases) &&
+      st0.json.bases.length === 0 &&
+      st0.json?.embeddingModels?.some((m) => m.qualified === `${openaiProvider.id}:mock-embed`) &&
+      st0.json?.embeddingModel === `${openaiProvider.id}:mock-embed` &&
+      st0.json?.embeddingModelAvailable === true,
+    JSON.stringify({ model: st0.json?.embeddingModel, options: st0.json?.embeddingModels?.map((m) => m.qualified) })
+  )
+  check(
+    'Embedding 模型候选排除 Anthropic 协议供应商',
+    !(st0.json?.embeddingModels || []).some((m) => m.protocol === 'anthropic'),
+    JSON.stringify(st0.json?.embeddingModels?.map((m) => [m.qualified, m.protocol]))
+  )
+
+  const embNoAuth = await api('POST', '/v1/embeddings', { model: 'mock-embed', input: 'hello' })
+  check('未带网关密钥访问 /v1/embeddings 返回 401', embNoAuth.status === 401 && embNoAuth.json?.error?.code === 'invalid_api_key', JSON.stringify(embNoAuth.json).slice(0, 160))
+  const emb = await api('POST', '/v1/embeddings', { model: 'mock-embed', input: ['苹果 手机 发布会', '红烧肉 做法'] }, auth)
+  check(
+    'POST /v1/embeddings 支持批量输入并返回 OpenAI 兼容结构',
+    emb.status === 200 &&
+      emb.json?.object === 'list' &&
+      emb.json?.model === 'mock-embed' &&
+      emb.json?.data?.length === 2 &&
+      emb.json.data[0].object === 'embedding' &&
+      emb.json.data[0].index === 0 &&
+      Array.isArray(emb.json.data[0].embedding) &&
+      emb.json.data[0].embedding.length === 128 &&
+      emb.json.data[1].index === 1 &&
+      emb.json?.usage?.total_tokens > 0,
+    JSON.stringify(emb.json).slice(0, 260)
+  )
+  const embSingle = await api('POST', '/v1/embeddings', { model: `${openaiProvider.id}:mock-embed`, input: 'single input' }, auth)
+  check(
+    '嵌入接口支持单个字符串输入与 providerId:modelId 寻址',
+    embSingle.status === 200 && embSingle.json?.data?.length === 1 && embSingle.json.data[0].embedding.length === 128,
+    JSON.stringify(embSingle.json).slice(0, 200)
+  )
+  const vecA = emb.json?.data?.[0]?.embedding || []
+  const vecB = emb.json?.data?.[1]?.embedding || []
+  const cross = vecA.reduce((sum, value, index) => sum + value * (vecB[index] || 0), 0)
+  check('不同主题文本的向量互不相似（点积接近 0）', Math.abs(cross) < 0.5, `dot=${cross}`)
+  const embBad = await api('POST', '/v1/embeddings', { model: 'mock-embed', input: [] }, auth)
+  check('空 input 返回 400 invalid_request', embBad.status === 400 && embBad.json?.error?.type === 'invalid_request_error', JSON.stringify(embBad.json).slice(0, 160))
+  const embAnthropic = await api('POST', '/v1/embeddings', { model: 'claude-mock', input: ['hello'] }, auth)
+  check(
+    'Anthropic 协议模型调用 Embeddings 返回 400 与可读错误',
+    embAnthropic.status === 400 && /Anthropic 协议不支持 Embeddings/.test(embAnthropic.json?.error?.message || ''),
+    JSON.stringify(embAnthropic.json).slice(0, 220)
+  )
+  const embFail = await api('POST', '/v1/embeddings', { model: 'mock-embed', input: ['embed-fail'] }, auth)
+  check('上游 Embedding 失败时返回错误响应', embFail.status >= 500 && Boolean(embFail.json?.error?.message), JSON.stringify(embFail.json).slice(0, 200))
+
+  const kbBad = await api('POST', '/api/knowledge/bases', { name: '   ' })
+  check('知识库名称为空返回 400', kbBad.status === 400, JSON.stringify(kbBad.json))
+  const kb1 = await api('POST', '/api/knowledge/bases', { name: `水果知识库 ${SUFFIX}`, description: '关于水果与手机发布的内容' })
+  const kb2 = await api('POST', '/api/knowledge/bases', { name: `菜谱知识库 ${SUFFIX}` })
+  const base1 = kb1.json?.bases?.find((b) => b.name === `水果知识库 ${SUFFIX}`)
+  const base2 = kb2.json?.bases?.find((b) => b.name === `菜谱知识库 ${SUFFIX}`)
+  if (base1) created.knowledgeBases.push(base1.id)
+  if (base2) created.knowledgeBases.push(base2.id)
+  check('POST /api/knowledge/bases 创建知识库', kb1.status === 201 && Boolean(base1?.id) && kb2.status === 201 && Boolean(base2?.id), JSON.stringify(kb1.json).slice(0, 200))
+  const kbDup = await api('POST', '/api/knowledge/bases', { name: `水果知识库 ${SUFFIX}` })
+  check('同名知识库返回 409 already_exists', kbDup.status === 409 && kbDup.json?.error === 'already_exists', JSON.stringify(kbDup.json))
+  const kbPatch = await api('PATCH', `/api/knowledge/bases/${base2.id}`, { name: `菜谱知识库 ${SUFFIX}（改名）`, description: '红烧肉与家常菜' })
+  check(
+    'PATCH /api/knowledge/bases/:id 更新名称与描述',
+    kbPatch.status === 200 && kbPatch.json?.bases?.find((b) => b.id === base2.id)?.name === `菜谱知识库 ${SUFFIX}（改名）`,
+    JSON.stringify(kbPatch.json).slice(0, 160)
+  )
+
+  const addDoc1 = await api('POST', `/api/knowledge/bases/${base1.id}/documents`, {
+    title: '苹果手机发布',
+    content: '苹果公司今天发布了新一代手机，发布会介绍了手机的新功能与售价。',
+    sourceName: 'apple.txt'
+  })
+  check(
+    'POST documents：切分、向量化并保存文档',
+    addDoc1.status === 201 &&
+      addDoc1.json?.document?.chunkCount === 1 &&
+      addDoc1.json?.document?.title === '苹果手机发布' &&
+      addDoc1.json?.state?.totalChunks === 1 &&
+      addDoc1.json?.state?.bases?.find((b) => b.id === base1.id)?.documentCount === 1,
+    JSON.stringify(addDoc1.json).slice(0, 280)
+  )
+
+  const longContent = Array.from(
+    { length: 24 },
+    (_, index) => `第${index + 1}段：红烧肉的做法需要准备五花肉、冰糖、生抽和老抽，并加入姜片与料酒，小火慢炖一小时，使肉质软糯入味。`
+  ).join('\n\n')
+  const addDoc2 = await api('POST', `/api/knowledge/bases/${base2.id}/documents`, {
+    title: '红烧肉长文',
+    content: longContent,
+    sourceName: 'recipe.md'
+  })
+  const doc2Info = addDoc2.json?.document
+  check(
+    '长文档按段落边界滑动切分为多个切片',
+    addDoc2.status === 201 &&
+      doc2Info?.chunkCount >= 2 &&
+      doc2Info?.chunkCount <= 6 &&
+      addDoc2.json?.state?.documents?.some((doc) => doc.id === doc2Info.id && doc.sourceName === 'recipe.md') &&
+      addDoc2.json?.state?.totalChunks === 1 + doc2Info.chunkCount,
+    JSON.stringify({ chunks: doc2Info?.chunkCount, chars: doc2Info?.chars })
+  )
+  const emptyDoc = await api('POST', `/api/knowledge/bases/${base1.id}/documents`, { title: '空文档', content: '   ' })
+  check('空文档内容返回 400 invalid_input', emptyDoc.status === 400 && emptyDoc.json?.error === 'invalid_input', JSON.stringify(emptyDoc.json).slice(0, 160))
+
+  const docFail = await api('POST', `/api/knowledge/bases/${base1.id}/documents`, { title: '失败文档', content: '苹果 embed-fail' })
+  check('上游 Embedding 失败时不落库并返回错误', docFail.status >= 500 && (await api('GET', '/api/knowledge')).json?.totalChunks === 1 + doc2Info.chunkCount, JSON.stringify(docFail.json).slice(0, 200))
+
+  const locked = await api('PATCH', '/api/knowledge', { embeddingModel: '' })
+  check('已有切片时更换 Embedding 模型返回 409 embedding_model_locked', locked.status === 409 && locked.json?.error === 'embedding_model_locked', JSON.stringify(locked.json).slice(0, 200))
+
+  const search1 = await api('POST', '/api/knowledge/search', { query: '苹果手机发布了什么新功能', baseId: base1.id, topK: 3 })
+  const hit1 = search1.json?.hits?.[0]
+  check(
+    'POST /api/knowledge/search 在指定知识库内语义检索命中相关文档',
+    search1.status === 200 &&
+      search1.json?.hits?.length === 1 &&
+      hit1?.documentId === addDoc1.json?.document?.id &&
+      hit1?.title === '苹果手机发布' &&
+      hit1?.baseName === `水果知识库 ${SUFFIX}` &&
+      hit1?.score > 0.3 &&
+      hit1?.text?.includes('苹果公司今天发布了新一代手机'),
+    JSON.stringify(search1.json).slice(0, 360)
+  )
+  const searchAll = await api('POST', '/api/knowledge/search', { query: '红烧肉的做法', topK: 5 })
+  const hitsAll = searchAll.json?.hits || []
+  const recipeHit = hitsAll.find((h) => h.baseId === base2.id)
+  check(
+    '跨知识库检索按相似度排序并返回知识库 / 文档来源',
+    searchAll.status === 200 && hitsAll.length >= 3 && Boolean(recipeHit) && recipeHit.title === '红烧肉长文' && hitsAll[0]?.baseId === base2.id && hitsAll[0]?.score >= recipeHit.score,
+    JSON.stringify(hitsAll.map((h) => [h.title, h.baseId === base2.id, h.score]))
+  )
+  const searchTop1 = await api('POST', '/api/knowledge/search', { query: '红烧肉', topK: 1 })
+  check('topK 限制返回数量', searchTop1.status === 200 && searchTop1.json?.hits?.length === 1, JSON.stringify(searchTop1.json).slice(0, 160))
+  const searchBlank = await api('POST', '/api/knowledge/search', { query: '   ' })
+  check('空检索词返回 400', searchBlank.status === 400, JSON.stringify(searchBlank.json))
+  const searchMissingBase = await api('POST', '/api/knowledge/search', { query: 'x', baseId: 'kb_missing' })
+  check('不存在的 baseId 返回 404', searchMissingBase.status === 404, JSON.stringify(searchMissingBase.json))
+
+  const gwAfter = await api('GET', '/api/gateway')
+  const embLogs = (gwAfter.json?.logs || []).filter(
+    (log) => log.modelResolved === 'mock-embed' && (log.preview === undefined || (typeof log.preview === 'string' && log.preview.startsWith('Embeddings ×')))
+  )
+  check(
+    'Embeddings 调用写入 /v1 网关日志（api=openai、token、预览与失败记录）',
+    embLogs.some((log) => log.status === 'success' && log.api === 'openai' && log.modelResolved === 'mock-embed' && log.preview === 'Embeddings × 2' && log.totalTokens > 0) &&
+      embLogs.some((log) => log.status === 'error'),
+    JSON.stringify(embLogs.slice(0, 2).map((log) => [log.status, log.api, log.modelResolved, log.totalTokens, log.preview]))
+  )
+
+  section('内置知识库工具（MCP）')
+  const gwTools = await mcpRequest(key, 'tools/list')
+  const gwToolNames = (gwTools.json?.result?.tools || []).map((t) => t.name)
+  check(
+    '存在知识库且启用时，聚合网关暴露 knowledge_list 与 knowledge_search',
+    gwTools.status === 200 && gwToolNames.includes('knowledge_list') && gwToolNames.includes('knowledge_search') && gwToolNames.includes('web_search'),
+    JSON.stringify(gwToolNames.slice(0, 8))
+  )
+  const gwState = await api('GET', '/api/mcp/gateway')
+  check(
+    'MCP 网关状态 builtinTools 包含知识库工具',
+    gwState.json?.builtinTools?.includes('knowledge_list') && gwState.json?.builtinTools?.includes('knowledge_search'),
+    JSON.stringify(gwState.json?.builtinTools)
+  )
+
+  const kList = await mcpRequest(key, 'tools/call', { name: 'knowledge_list', arguments: {} })
+  const listedBases = kList.json?.result?.structuredContent?.bases || []
+  check(
+    'knowledge_list 返回知识库列表、文档 / 切片数量与 Embedding 模型',
+    kList.status === 200 &&
+      !kList.json?.result?.isError &&
+      listedBases.length === 2 &&
+      listedBases.some((b) => b.id === base1.id && b.name === `水果知识库 ${SUFFIX}` && b.documentCount === 1 && b.chunkCount === 1) &&
+      kList.json?.result?.structuredContent?.embeddingModelAvailable === true &&
+      kList.json?.result?.content?.[0]?.text?.includes(`水果知识库 ${SUFFIX}`),
+    JSON.stringify(kList.json).slice(0, 360)
+  )
+  const kSearch = await mcpRequest(key, 'tools/call', { name: 'knowledge_search', arguments: { query: '苹果手机发布了什么新功能', top_k: 3 } })
+  const kHits = kSearch.json?.result?.structuredContent?.results || []
+  check(
+    'knowledge_search 跨知识库检索命中「苹果手机发布」',
+    kSearch.status === 200 && !kSearch.json?.result?.isError && kHits.length >= 1 && kHits[0]?.title === '苹果手机发布' && kHits[0]?.score > 0.3 && kSearch.json?.result?.content?.[0]?.text?.includes('苹果手机发布'),
+    JSON.stringify(kSearch.json).slice(0, 360)
+  )
+  const kScoped = await mcpRequest(key, 'tools/call', { name: 'knowledge_search', arguments: { query: '红烧肉的做法', base_id: base2.id, top_k: 2 } })
+  const kScopedHits = kScoped.json?.result?.structuredContent?.results || []
+  check(
+    'knowledge_search 支持 base_id 限定知识库（使用改名后的名称）',
+    kScoped.status === 200 && !kScoped.json?.result?.isError && kScopedHits.length >= 1 && kScopedHits.every((hit) => hit.baseId === base2.id) && kScopedHits[0]?.baseName === `菜谱知识库 ${SUFFIX}（改名）`,
+    JSON.stringify(kScoped.json).slice(0, 300)
+  )
+  const kMissing = await mcpRequest(key, 'tools/call', { name: 'knowledge_search', arguments: { query: '   ' } })
+  check('knowledge_search 缺少 query 返回 isError', kMissing.status === 200 && kMissing.json?.result?.isError === true && /缺少参数 query/.test(kMissing.json?.result?.content?.[0]?.text || ''), JSON.stringify(kMissing.json).slice(0, 240))
+
+  const gwLogs2 = await api('GET', '/api/mcp/gateway')
+  const kLogs = (gwLogs2.json?.logs || []).filter((log) => log.serverId === 'builtin:knowledge')
+  check(
+    '知识库工具调用写入聚合网关日志（来源「内置知识库」）',
+    kLogs.some((log) => log.target === 'knowledge_list' && log.status === 'success' && log.serverName === '内置知识库') &&
+      kLogs.some((log) => log.target === 'knowledge_search' && log.status === 'success') &&
+      kLogs.some((log) => log.target === 'knowledge_search' && log.status === 'error'),
+    JSON.stringify(kLogs.slice(0, 3).map((log) => [log.target, log.status, log.serverId]))
+  )
+
+  const delDoc = await api('DELETE', `/api/knowledge/documents/${doc2Info.id}`)
+  check(
+    'DELETE /api/knowledge/documents/:id 删除文档及其切片',
+    delDoc.status === 200 &&
+      !delDoc.json?.documents?.some((doc) => doc.id === doc2Info.id) &&
+      delDoc.json?.bases?.find((b) => b.id === base2.id)?.chunkCount === 0 &&
+      delDoc.json?.bases?.find((b) => b.id === base2.id)?.documentCount === 0 &&
+      delDoc.json?.totalChunks === 1,
+    JSON.stringify(delDoc.json).slice(0, 240)
+  )
+  const delBase = await api('DELETE', `/api/knowledge/bases/${base1.id}`)
+  created.knowledgeBases = created.knowledgeBases.filter((id) => id !== base1.id)
+  check(
+    'DELETE /api/knowledge/bases/:id 删除知识库及其文档与切片',
+    delBase.status === 200 && !delBase.json?.bases?.some((b) => b.id === base1.id) && !delBase.json?.documents?.some((doc) => doc.baseId === base1.id) && delBase.json?.totalChunks === 0,
+    JSON.stringify(delBase.json).slice(0, 240)
+  )
+  const toolsAfterDelete = await mcpRequest(key, 'tools/list')
+  const namesAfterDelete = (toolsAfterDelete.json?.result?.tools || []).map((t) => t.name)
+  check(
+    '仍有知识库时 knowledge_* 工具继续暴露；全部删除后才消失',
+    namesAfterDelete.includes('knowledge_list') && namesAfterDelete.includes('knowledge_search'),
+    JSON.stringify(namesAfterDelete.slice(0, 8))
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Long-term memory service
+// ---------------------------------------------------------------------------
+
+async function testMemory(key) {
+  section('长期记忆服务（内置 memory_* 工具）')
+  const st0 = await api('GET', '/api/memory')
+  const kState = await api('GET', '/api/knowledge')
+  check(
+    'GET /api/memory 返回初始状态、共享 Embedding 模型与工具暴露状态',
+    st0.status === 200 &&
+      st0.json?.enabled === true &&
+      st0.json?.total === 0 &&
+      Array.isArray(st0.json?.namespaces) &&
+      Array.isArray(st0.json?.records) &&
+      st0.json?.embeddingModel === kState.json?.embeddingModel &&
+      st0.json?.embeddingModelAvailable === true &&
+      st0.json?.toolsExposed === true,
+    JSON.stringify(st0.json).slice(0, 260)
+  )
+
+  const MEMORY_TOOLS = ['memory_add', 'memory_search', 'memory_list', 'memory_delete']
+  const toolsRes = await mcpRequest(key, 'tools/list')
+  const toolNames = (toolsRes.json?.result?.tools || []).map((t) => t.name)
+  check('聚合网关暴露 memory_add / memory_search / memory_list / memory_delete', MEMORY_TOOLS.every((name) => toolNames.includes(name)), JSON.stringify(toolNames.slice(0, 12)))
+
+  const add1 = await mcpRequest(key, 'tools/call', {
+    name: 'memory_add',
+    arguments: { content: '用户偏好：回答尽量简洁，先给结论再给理由。', namespace: 'agent-a', tags: ['preference', 'style'] }
+  })
+  const m1 = add1.json?.result?.structuredContent?.record
+  if (m1?.id) created.memory.ids.push(m1.id)
+  check(
+    'memory_add 添加记忆并返回记录（命名空间 / 标签 / ID，不含向量）',
+    add1.status === 200 &&
+      !add1.json?.result?.isError &&
+      /^mem_/.test(m1?.id || '') &&
+      m1?.namespace === 'agent-a' &&
+      m1?.tags?.join(',') === 'preference,style' &&
+      m1?.content?.includes('先给结论') &&
+      !('embedding' in (m1 || {})) &&
+      /已记住/.test(add1.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify(add1.json).slice(0, 340)
+  )
+  const add2 = await mcpRequest(key, 'tools/call', {
+    name: 'memory_add',
+    arguments: { content: '项目约定：所有模型接口都使用 /v1 前缀，并使用 Bearer 网关密钥鉴权。', namespace: 'agent-b', tags: ['project'] }
+  })
+  const m2 = add2.json?.result?.structuredContent?.record
+  if (m2?.id) created.memory.ids.push(m2.id)
+  const add3 = await mcpRequest(key, 'tools/call', {
+    name: 'memory_add',
+    arguments: { content: '用户喜欢喝乌龙茶，尤其是铁观音。', namespace: 'agent-a', tags: ['preference'] }
+  })
+  const m3 = add3.json?.result?.structuredContent?.record
+  if (m3?.id) created.memory.ids.push(m3.id)
+  check('memory_add 可写入多个命名空间', Boolean(m2?.id) && m2?.namespace === 'agent-b' && Boolean(m3?.id) && m3?.namespace === 'agent-a', JSON.stringify({ m2, m3 }).slice(0, 260))
+
+  const addEmpty = await mcpRequest(key, 'tools/call', { name: 'memory_add', arguments: { content: '   ' } })
+  check('memory_add 空内容返回 isError', addEmpty.status === 200 && addEmpty.json?.result?.isError === true && /不能为空/.test(addEmpty.json?.result?.content?.[0]?.text || ''), JSON.stringify(addEmpty.json).slice(0, 220))
+
+  const searchCross = await mcpRequest(key, 'tools/call', { name: 'memory_search', arguments: { query: '接口鉴权和网关密钥是怎么约定的', top_k: 3 } })
+  const crossHits = searchCross.json?.result?.structuredContent?.results || []
+  check(
+    'memory_search 不带 namespace 时跨全部命名空间检索，命中项目约定记忆',
+    searchCross.status === 200 && !searchCross.json?.result?.isError && crossHits.length === 3 && crossHits[0]?.id === m2?.id && crossHits[0]?.namespace === 'agent-b' && crossHits[0]?.score > 0.3 && crossHits.some((h) => h.namespace === 'agent-a'),
+    JSON.stringify(crossHits.map((h) => [h.id === m2?.id, h.namespace, h.score]))
+  )
+  const searchScoped = await mcpRequest(key, 'tools/call', { name: 'memory_search', arguments: { query: '用户喜欢喝什么茶', namespace: 'agent-a', top_k: 3 } })
+  const scopedHits = searchScoped.json?.result?.structuredContent?.results || []
+  check(
+    'memory_search 支持 namespace 限定并命中相关记忆',
+    searchScoped.status === 200 && scopedHits.length >= 1 && scopedHits.every((h) => h.namespace === 'agent-a') && scopedHits[0]?.id === m3?.id && scopedHits[0]?.score > 0.3,
+    JSON.stringify(scopedHits.map((h) => [h.id === m3?.id, h.namespace, h.score]))
+  )
+
+  const listA = await mcpRequest(key, 'tools/call', { name: 'memory_list', arguments: { namespace: 'agent-a' } })
+  const listResult = listA.json?.result?.structuredContent
+  check(
+    'memory_list 按命名空间列出记忆（倒序、不含向量、带总数）',
+    listA.status === 200 &&
+      !listA.json?.result?.isError &&
+      listResult?.total === 2 &&
+      listResult?.memories?.length === 2 &&
+      listResult.memories.every((r) => r.namespace === 'agent-a' && !('embedding' in r)) &&
+      listA.json?.result?.content?.[0]?.text?.includes('用户喜欢喝乌龙茶'),
+    JSON.stringify(listResult).slice(0, 300)
+  )
+
+  const update1 = await mcpRequest(key, 'tools/call', {
+    name: 'memory_add',
+    arguments: { id: m1?.id, content: '用户偏好：回答简洁，先给结论再给理由，并使用中文。', tags: ['preference'] }
+  })
+  const m1Updated = update1.json?.result?.structuredContent?.record
+  check(
+    'memory_add 传入 id 时原地更新内容并重算向量（保留命名空间）',
+    update1.status === 200 && !update1.json?.result?.isError && m1Updated?.id === m1?.id && m1Updated?.namespace === 'agent-a' && m1Updated?.content?.includes('使用中文') && m1Updated?.tags?.join(',') === 'preference' && m1Updated?.updatedAt >= m1?.updatedAt,
+    JSON.stringify(update1.json).slice(0, 320)
+  )
+  const searchUpdated = await mcpRequest(key, 'tools/call', { name: 'memory_search', arguments: { query: '回答风格偏好，中文，简洁，先结论', namespace: 'agent-a', top_k: 2 } })
+  const updatedHits = searchUpdated.json?.result?.structuredContent?.results || []
+  check('更新后的记忆可被语义检索命中', updatedHits[0]?.id === m1?.id && updatedHits[0]?.content?.includes('使用中文'), JSON.stringify(updatedHits.map((h) => [h.id === m1?.id, h.score])))
+
+  const adminState = await api('GET', '/api/memory')
+  const nsA = adminState.json?.namespaces?.find((n) => n.namespace === 'agent-a')
+  const nsB = adminState.json?.namespaces?.find((n) => n.namespace === 'agent-b')
+  check(
+    'GET /api/memory 汇总命名空间计数且记录视图不泄露向量',
+    adminState.status === 200 && adminState.json?.total === 3 && nsA?.count === 2 && nsB?.count === 1 && (adminState.json?.records || []).every((r) => !('embedding' in r)),
+    JSON.stringify({ total: adminState.json?.total, namespaces: adminState.json?.namespaces }).slice(0, 260)
+  )
+
+  const adminAdd = await api('POST', '/api/memory/records', { content: '管理员手动添加的记忆：每周五下午三点发布版本。', namespace: 'ops', tags: ['ops'] })
+  const opsRecord = adminAdd.json?.record
+  if (opsRecord?.id) created.memory.ids.push(opsRecord.id)
+  check('POST /api/memory/records 管理端添加记忆', adminAdd.status === 201 && Boolean(opsRecord?.id) && adminAdd.json?.state?.total === 4 && opsRecord?.namespace === 'ops' && !('embedding' in (opsRecord || {})), JSON.stringify(adminAdd.json).slice(0, 260))
+  const adminSearch = await api('POST', '/api/memory/search', { query: '什么时候发布新版本', namespace: 'ops', topK: 3 })
+  check(
+    'POST /api/memory/search 管理端检索命中 ops 记忆',
+    adminSearch.status === 200 && adminSearch.json?.hits?.length === 1 && adminSearch.json.hits[0]?.id === opsRecord?.id && adminSearch.json.hits[0]?.score > 0.25,
+    JSON.stringify(adminSearch.json).slice(0, 260)
+  )
+
+  const del3 = await mcpRequest(key, 'tools/call', { name: 'memory_delete', arguments: { id: m3?.id } })
+  const listAfterDelete = await mcpRequest(key, 'tools/call', { name: 'memory_list', arguments: { namespace: 'agent-a' } })
+  const searchAfterDelete = await mcpRequest(key, 'tools/call', { name: 'memory_search', arguments: { query: '乌龙茶', namespace: 'agent-a' } })
+  check(
+    'memory_delete 删除指定记忆（剩余计数与检索结果同步更新）',
+    del3.status === 200 && !del3.json?.result?.isError && del3.json?.result?.structuredContent?.deleted === true && del3.json?.result?.structuredContent?.remaining === 3 && listAfterDelete.json?.result?.structuredContent?.total === 1 && !(searchAfterDelete.json?.result?.structuredContent?.results || []).some((h) => h.id === m3?.id),
+    JSON.stringify({ del: del3.json?.result?.structuredContent, list: listAfterDelete.json?.result?.structuredContent?.total }).slice(0, 240)
+  )
+  const delMissing = await mcpRequest(key, 'tools/call', { name: 'memory_delete', arguments: { id: 'mem_does_not_exist' } })
+  check('memory_delete 不存在的 ID 返回 isError', delMissing.status === 200 && delMissing.json?.result?.isError === true && /记忆不存在/.test(delMissing.json?.result?.content?.[0]?.text || ''), JSON.stringify(delMissing.json).slice(0, 220))
+
+  const logs = await api('GET', '/api/mcp/gateway')
+  const memLogs = (logs.json?.logs || []).filter((log) => log.serverId === 'builtin:memory')
+  check(
+    '记忆工具调用写入聚合网关日志（来源「内置记忆」，含成功与失败）',
+    memLogs.some((l) => l.target === 'memory_add' && l.status === 'success' && l.serverName === '内置记忆') &&
+      memLogs.some((l) => l.target === 'memory_search' && l.status === 'success') &&
+      memLogs.some((l) => l.target === 'memory_list' && l.status === 'success') &&
+      memLogs.some((l) => l.target === 'memory_delete' && l.status === 'success') &&
+      memLogs.some((l) => l.target === 'memory_delete' && l.status === 'error'),
+    JSON.stringify(memLogs.slice(0, 4).map((l) => [l.target, l.status]))
+  )
+
+  const off = await api('PATCH', '/api/memory', { enabled: false })
+  const toolsOff = await mcpRequest(key, 'tools/list')
+  const namesOff = (toolsOff.json?.result?.tools || []).map((t) => t.name)
+  const listOff = await mcpRequest(key, 'tools/call', { name: 'memory_list', arguments: {} })
+  check(
+    '停用记忆服务后不再暴露 memory_* 工具且调用返回未找到工具',
+    off.status === 200 &&
+      off.json?.enabled === false &&
+      off.json?.toolsExposed === false &&
+      !namesOff.some((name) => MEMORY_TOOLS.includes(name)) &&
+      namesOff.includes('web_search') &&
+      listOff.json?.result?.isError === true &&
+      /未找到工具/.test(listOff.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify({ off: off.json?.enabled, names: namesOff.slice(0, 8), call: listOff.json?.result?.content?.[0]?.text }).slice(0, 360)
+  )
+  const on = await api('PATCH', '/api/memory', { enabled: true })
+  const toolsOn = await mcpRequest(key, 'tools/list')
+  const namesOn = (toolsOn.json?.result?.tools || []).map((t) => t.name)
+  check('重新启用记忆服务后恢复 memory_* 工具', on.status === 200 && on.json?.enabled === true && MEMORY_TOOLS.every((name) => namesOn.includes(name)))
+
+  const cleared = await api('DELETE', '/api/memory/namespaces/agent-b')
+  check(
+    'DELETE /api/memory/namespaces/:namespace 清空命名空间',
+    cleared.status === 200 && !cleared.json?.namespaces?.some((n) => n.namespace === 'agent-b') && !cleared.json?.records?.some((r) => r.namespace === 'agent-b') && cleared.json?.total === 2,
+    JSON.stringify({ total: cleared.json?.total, namespaces: cleared.json?.namespaces }).slice(0, 220)
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tasks & webhooks
+// ---------------------------------------------------------------------------
+
+async function testTasks(mockUrl) {
+  section('定时任务与 Webhook')
+  const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms))
+  const pad = (n) => String(n).padStart(2, '0')
+  const today = new Date()
+  const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`
+
+  const st0 = await api('GET', '/api/tasks')
+  check(
+    'GET /api/tasks 返回空任务列表、日志与调度间隔',
+    st0.status === 200 && Array.isArray(st0.json?.tasks) && st0.json.tasks.length === 0 && Array.isArray(st0.json?.logs) && st0.json?.tickMs === 150 && Boolean(st0.json?.now),
+    JSON.stringify({ tickMs: st0.json?.tickMs, tasks: st0.json?.tasks?.length }).slice(0, 200)
+  )
+
+  const baseTask = { model: 'mock-chat', userPrompt: '测试', enabled: false }
+  const badCron = await api('POST', '/api/tasks', { ...baseTask, name: 'bad-cron', schedule: 'not a cron' })
+  check('非法 cron 表达式返回 400 invalid_cron', badCron.status === 400 && badCron.json?.error === 'invalid_cron', JSON.stringify(badCron.json))
+  const rangeCron = await api('POST', '/api/tasks', { ...baseTask, name: 'range-cron', schedule: '61 * * * *' })
+  check('cron 字段越界返回 400 invalid_cron', rangeCron.status === 400 && rangeCron.json?.error === 'invalid_cron', JSON.stringify(rangeCron.json))
+  const noName = await api('POST', '/api/tasks', { ...baseTask, schedule: '0 9 * * *' })
+  check('缺少任务名称返回 400', noName.status === 400)
+  const noPrompt = await api('POST', '/api/tasks', { name: `no-prompt-${SUFFIX}`, schedule: '0 9 * * *', model: 'mock-chat', enabled: false })
+  check('缺少 userPrompt 返回 400 invalid_input', noPrompt.status === 400 && noPrompt.json?.error === 'invalid_input', JSON.stringify(noPrompt.json))
+  const badModel = await api('POST', '/api/tasks', { ...baseTask, name: `bad-model-${SUFFIX}`, schedule: '0 9 * * *', model: 'nope-model' })
+  check('不存在的模型返回 400 model_not_found', badModel.status === 400 && badModel.json?.error === 'model_not_found', JSON.stringify(badModel.json))
+  const badWebhook = await api('POST', '/api/tasks', { ...baseTask, name: `bad-hook-${SUFFIX}`, schedule: '0 9 * * *', webhookUrl: 'ftp://bad' })
+  check('非法 webhookUrl 返回 400', badWebhook.status === 400, JSON.stringify(badWebhook.json))
+
+  const taskName1 = `每日摘要 ${SUFFIX}`
+  const created1 = await api('POST', '/api/tasks', {
+    name: taskName1,
+    schedule: '0 9 * * *',
+    model: 'mock-chat',
+    userPrompt: '请生成 {{date}} 的重点摘要，任务：{{taskName}}。',
+    maxTokens: 256,
+    enabled: false,
+    webhookUrl: `${mockUrl}/webhook/task`,
+    webhookEnabled: true
+  })
+  const task1 = created1.json?.tasks?.find((t) => t.id && t.name === taskName1)
+  if (task1?.id) created.tasks.push(task1.id)
+  check(
+    'POST /api/tasks 创建任务（停用、5 位 cron、入站令牌与出站 Webhook）',
+    created1.status === 201 &&
+      /^task_/.test(task1?.id || '') &&
+      task1?.enabled === false &&
+      task1?.nextRunAt === null &&
+      /^whk_/.test(task1?.hookToken || '') &&
+      task1?.webhookEnabled === true &&
+      task1?.runCount === 0 &&
+      task1?.model === 'mock-chat' &&
+      task1?.maxTokens === 256,
+    JSON.stringify(created1.json).slice(0, 340)
+  )
+  const dup = await api('POST', '/api/tasks', { ...baseTask, name: taskName1, schedule: '0 9 * * *' })
+  check('同名任务返回 409 already_exists', dup.status === 409 && dup.json?.error === 'already_exists', JSON.stringify(dup.json))
+
+  const enable1 = await api('PATCH', `/api/tasks/${task1.id}`, { schedule: '30 8 * * 1-5', enabled: true })
+  const enabled1 = enable1.json?.tasks?.find((t) => t.id === task1.id)
+  const next1 = enabled1?.nextRunAt ? new Date(enabled1.nextRunAt) : null
+  check(
+    'PATCH /api/tasks/:id 启用并重算 nextRunAt（工作日 08:30）',
+    enable1.status === 200 &&
+      enabled1?.enabled === true &&
+      Boolean(next1) &&
+      next1.getTime() > Date.now() &&
+      next1.getHours() === 8 &&
+      next1.getMinutes() === 30 &&
+      next1.getSeconds() === 0 &&
+      [1, 2, 3, 4, 5].includes(next1.getDay()),
+    JSON.stringify({ nextRunAt: enabled1?.nextRunAt })
+  )
+  const badPatch = await api('PATCH', `/api/tasks/${task1.id}`, { schedule: '99 0 0 0 0' })
+  check('PATCH 非法 cron 返回 400 invalid_cron', badPatch.status === 400 && badPatch.json?.error === 'invalid_cron', JSON.stringify(badPatch.json))
+
+  const run1 = await api('POST', `/api/tasks/${task1.id}/run`)
+  const r1 = run1.json?.run
+  const t1After = run1.json?.state?.tasks?.find((t) => t.id === task1.id)
+  const deliveredPayload = mockWebhookCalls.filter((call) => call.path === '/webhook/task' && call.body?.taskId === task1.id).pop()?.body
+  check(
+    'POST /api/tasks/:id/run 手动执行：调用模型、渲染模板、记录输出与 token',
+    run1.status === 200 &&
+      Boolean(r1?.id) &&
+      r1?.trigger === 'manual' &&
+      r1?.status === 'success' &&
+      r1?.model === 'mock-chat' &&
+      r1?.promptTokens === 8 &&
+      r1?.completionTokens === 4 &&
+      r1?.output?.includes('Mock 回复') &&
+      r1?.output?.includes(todayStr) &&
+      r1?.output?.includes(taskName1) &&
+      !r1?.output?.includes('{{') &&
+      t1After?.lastStatus === 'success' &&
+      t1After?.runCount === 1 &&
+      t1After?.lastOutput?.includes('Mock 回复') &&
+      typeof t1After?.lastDurationMs === 'number' &&
+      run1.json?.state?.logs?.[0]?.id === r1?.id,
+    JSON.stringify({ run: r1, lastStatus: t1After?.lastStatus }).slice(0, 540)
+  )
+  check(
+    '任务结果通过出站 Webhook 投递（JSON 事件、状态与输出）',
+    r1?.delivery?.ok === true &&
+      r1?.delivery?.status === 200 &&
+      deliveredPayload?.event === 'task.completed' &&
+      deliveredPayload?.trigger === 'manual' &&
+      deliveredPayload?.status === 'success' &&
+      deliveredPayload?.taskId === task1.id &&
+      deliveredPayload?.taskName === taskName1 &&
+      deliveredPayload?.output?.includes('Mock 回复') &&
+      deliveredPayload?.usage?.promptTokens === 8 &&
+      mockWebhookCalls.some((call) => call.path === '/webhook/task' && /application\/json/i.test(call.headers?.['content-type'] || '')),
+    JSON.stringify({ delivery: r1?.delivery, payload: deliveredPayload }).slice(0, 460)
+  )
+
+  const created2 = await api('POST', '/api/tasks', {
+    name: `Webhook 失败 ${SUFFIX}`,
+    schedule: '0 10 * * *',
+    model: 'mock-chat',
+    userPrompt: '测试 Webhook 失败：{{datetime}}',
+    enabled: false,
+    webhookUrl: `${mockUrl}/webhook/task-fail`,
+    webhookEnabled: true
+  })
+  const task2 = created2.json?.tasks?.find((t) => t.name === `Webhook 失败 ${SUFFIX}`)
+  if (task2?.id) created.tasks.push(task2.id)
+  const run2 = await api('POST', `/api/tasks/${task2.id}/run`)
+  const r2 = run2.json?.run
+  check(
+    '出站 Webhook 返回 500 时记录投递失败但模型运行仍成功',
+    run2.status === 200 && r2?.status === 'success' && r2?.delivery?.ok === false && r2?.delivery?.status === 500 && /HTTP 500/.test(r2?.delivery?.error || '') && Boolean(r2?.output?.includes('Mock 回复')),
+    JSON.stringify(r2).slice(0, 420)
+  )
+
+  const hookResp = await api('POST', `/hooks/${task1.hookToken}`, { prompt: 'Webhook 触发的临时问题：{{date}}' })
+  check(
+    'POST /hooks/:token 入站 Webhook 触发任务（支持 prompt 覆盖并渲染模板）',
+    hookResp.status === 200 &&
+      hookResp.json?.ok === true &&
+      hookResp.json?.run?.trigger === 'webhook' &&
+      hookResp.json?.run?.status === 'success' &&
+      hookResp.json?.run?.output?.includes('Webhook 触发的临时问题') &&
+      hookResp.json?.run?.output?.includes(todayStr) &&
+      hookResp.json?.run?.delivery?.ok === true,
+    JSON.stringify(hookResp.json).slice(0, 440)
+  )
+  const badHook = await api('POST', '/hooks/whk_not-a-real-token', {})
+  check('无效 Webhook 令牌返回 404 invalid_hook', badHook.status === 404 && badHook.json?.error === 'invalid_hook', JSON.stringify(badHook.json))
+  const disabledHook = await api('POST', `/hooks/${task2.hookToken}`, {})
+  check('停用任务的入站 Webhook 返回 403 hook_disabled', disabledHook.status === 403 && disabledHook.json?.error === 'hook_disabled', JSON.stringify(disabledHook.json))
+
+  const taskName4 = `秒级调度 ${SUFFIX}`
+  const created4 = await api('POST', '/api/tasks', { name: taskName4, schedule: '*/1 * * * * *', model: 'mock-chat', userPrompt: '定时触发：{{time}}', enabled: true })
+  const task4 = created4.json?.tasks?.find((t) => t.name === taskName4)
+  if (task4?.id) created.tasks.push(task4.id)
+  check(
+    '6 位 cron（每秒）创建后立即计算 nextRunAt',
+    created4.status === 201 &&
+      Boolean(task4?.id) &&
+      Boolean(task4?.nextRunAt) &&
+      new Date(task4.nextRunAt).getTime() > Date.now() - 1000 &&
+      new Date(task4.nextRunAt).getTime() <= Date.now() + 2500,
+    JSON.stringify({ nextRunAt: task4?.nextRunAt, now: new Date().toISOString() })
+  )
+  let scheduledTask = null
+  for (let i = 0; i < 40; i++) {
+    await wait(150)
+    const st = await api('GET', '/api/tasks')
+    const found = st.json?.tasks?.find((t) => t.id === task4?.id)
+    if (found?.runCount >= 1 && found?.lastStatus) {
+      scheduledTask = { task: found, state: st.json }
+      break
+    }
+  }
+  const stop4 = await api('PATCH', `/api/tasks/${task4.id}`, { enabled: false })
+  const scheduleRun = scheduledTask?.state?.logs?.find((log) => log.taskId === task4.id && log.trigger === 'schedule')
+  check(
+    '后台调度器按 cron 自动执行任务并写入日志、推进 nextRunAt',
+    Boolean(scheduledTask) &&
+      scheduledTask.task.lastStatus === 'success' &&
+      scheduledTask.task.lastOutput?.includes('Mock 回复') &&
+      scheduledTask.task.lastOutput?.includes('定时触发') &&
+      scheduledTask.task.runCount >= 1 &&
+      Boolean(scheduledTask.task.lastRunAt) &&
+      Boolean(scheduleRun) &&
+      scheduleRun.status === 'success' &&
+      scheduleRun.trigger === 'schedule' &&
+      scheduleRun.output?.includes('定时触发') &&
+      stop4.status === 200 &&
+      stop4.json?.tasks?.find((t) => t.id === task4.id)?.nextRunAt === null &&
+      stop4.json?.tasks?.find((t) => t.id === task4.id)?.enabled === false,
+    JSON.stringify({ task: scheduledTask?.task, run: scheduleRun }).slice(0, 480)
+  )
+
+  const cleared = await api('DELETE', '/api/tasks/logs')
+  check('DELETE /api/tasks/logs 清空运行日志（任务保留）', cleared.status === 200 && cleared.json?.logs?.length === 0 && cleared.json?.tasks?.length >= 2, JSON.stringify({ logs: cleared.json?.logs?.length, tasks: cleared.json?.tasks?.length }))
+
+  const deleted = await api('DELETE', `/api/tasks/${task2.id}`)
+  created.tasks = created.tasks.filter((id) => id !== task2.id)
+  check(
+    'DELETE /api/tasks/:id 删除任务（其余任务保留）',
+    deleted.status === 200 && !deleted.json?.tasks?.some((t) => t.id === task2.id) && deleted.json?.tasks?.some((t) => t.id === task1.id),
+    JSON.stringify({ tasks: deleted.json?.tasks?.map((t) => t.name) })
+  )
+}
+
+// ---------------------------------------------------------------------------
+// P2: media / rerank endpoints, document extraction, prompt library, IM webhook formats
+// ---------------------------------------------------------------------------
+
+async function testMediaRerank(key, openaiProvider) {
+  section('图像 / 语音 / 转写 / Rerank 接口')
+  const auth = { Authorization: `Bearer ${key}` }
+  const add = await api('POST', `/api/providers/${openaiProvider.id}/models`, {
+    models: [{ id: 'mock-image' }, { id: 'tts-mock' }, { id: 'whisper-mock' }, { id: 'rerank-mock' }],
+    source: 'manual'
+  })
+  check('为供应商添加图像 / 语音 / 转写 / Rerank 模型', add.status === 200 && add.json?.added === 4, JSON.stringify(add.json).slice(0, 180))
+
+  const imgNoAuth = await api('POST', '/v1/images/generations', { model: 'mock-image', prompt: 'x' })
+  check('未带密钥访问 /v1/images/generations 返回 401', imgNoAuth.status === 401 && imgNoAuth.json?.error?.code === 'invalid_api_key', JSON.stringify(imgNoAuth.json).slice(0, 160))
+  const img = await api('POST', '/v1/images/generations', { model: 'mock-image', prompt: 'a cherry robot on a desk', n: 2, size: '512x512' }, auth)
+  check(
+    'POST /v1/images/generations 返回 OpenAI 兼容图像结果',
+    img.status === 200 && img.json?.data?.length === 2 && img.json.data[0].url === 'https://example.com/mock/image-1.png' && img.json.data[1].url === 'https://example.com/mock/image-2.png',
+    JSON.stringify(img.json).slice(0, 240)
+  )
+  const imgNoPrompt = await api('POST', '/v1/images/generations', { model: 'mock-image' }, auth)
+  check('图像接口缺少 prompt 返回 400 invalid_request', imgNoPrompt.status === 400 && imgNoPrompt.json?.error?.type === 'invalid_request_error', JSON.stringify(imgNoPrompt.json).slice(0, 180))
+  const imgBadN = await api('POST', '/v1/images/generations', { model: 'mock-image', prompt: 'x', n: 0 }, auth)
+  check('图像接口 n 越界返回 400', imgBadN.status === 400, JSON.stringify(imgBadN.json).slice(0, 160))
+  const imgAnthropic = await api('POST', '/v1/images/generations', { model: 'claude-mock', prompt: 'x' }, auth)
+  check('Anthropic 协议模型调用图像接口返回 400 与可读错误', imgAnthropic.status === 400 && /仅支持 OpenAI 兼容/.test(imgAnthropic.json?.error?.message || ''), JSON.stringify(imgAnthropic.json).slice(0, 220))
+  const imgUpstreamErr = await api('POST', '/v1/images/generations', { model: 'mock-image', prompt: 'fail-image' }, auth)
+  check('图像接口上游 400 映射为 400 与上游错误信息', imgUpstreamErr.status === 400 && /mock image failure/.test(imgUpstreamErr.json?.error?.message || ''), JSON.stringify(imgUpstreamErr.json).slice(0, 220))
+
+  const speech = await api('POST', '/v1/audio/speech', { model: 'tts-mock', input: '你好，欢迎使用 Cherry Studio Web 网关', voice: 'alloy' }, auth)
+  check(
+    'POST /v1/audio/speech 转发并返回音频字节与 Content-Type',
+    speech.status === 200 && /audio\/mpeg/.test(speech.headers.get('content-type') || '') && speech.text.startsWith('ID3-mock-audio:你好'),
+    JSON.stringify({ status: speech.status, type: speech.headers.get('content-type'), body: speech.text.slice(0, 60) })
+  )
+  const speechNoVoice = await api('POST', '/v1/audio/speech', { model: 'tts-mock', input: 'hi' }, auth)
+  check('语音合成缺少 voice 返回 400', speechNoVoice.status === 400 && speechNoVoice.json?.error?.type === 'invalid_request_error', JSON.stringify(speechNoVoice.json).slice(0, 180))
+  const speechNoInput = await api('POST', '/v1/audio/speech', { model: 'tts-mock', voice: 'alloy' }, auth)
+  check('语音合成缺少 input 返回 400', speechNoInput.status === 400, JSON.stringify(speechNoInput.json).slice(0, 160))
+
+  const form = new FormData()
+  form.append('model', 'whisper-mock')
+  form.append('language', 'zh')
+  form.append('file', new Blob([Buffer.from('fake-audio-bytes')], { type: 'audio/wav' }), 'voice.wav')
+  const trRes = await fetch(`${BASE}/v1/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form })
+  const trText = await trRes.text()
+  check('POST /v1/audio/transcriptions 解析 multipart 并转发上游（file + model + 可选字段）', trRes.status === 200 && trText.includes('Mock 转写结果'), JSON.stringify({ status: trRes.status, body: trText.slice(0, 200) }))
+  const jsonTr = await api('POST', '/v1/audio/transcriptions', { model: 'whisper-mock' }, auth)
+  check('转写接口非 multipart 请求返回 400', jsonTr.status === 400 && jsonTr.json?.error?.type === 'invalid_request_error', JSON.stringify(jsonTr.json).slice(0, 200))
+  const formNoFile = new FormData()
+  formNoFile.append('model', 'whisper-mock')
+  const trNoFileRes = await fetch(`${BASE}/v1/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: formNoFile })
+  const trNoFile = await trNoFileRes.text()
+  check('转写接口缺少 file 字段返回 400 与可读错误', trNoFileRes.status === 400 && trNoFile.includes('file'), trNoFile.slice(0, 200))
+
+  const rr = await api(
+    'POST',
+    '/v1/rerank',
+    { model: 'rerank-mock', query: '哪个水果是红色的', documents: [{ text: '苹果是红色的水果' }, { text: '天空是蓝色的' }, { text: '草莓也是红色的' }], top_n: 2 },
+    auth
+  )
+  check(
+    'POST /v1/rerank 归一化上游结果并按 relevance_score 排序 + top_n 截断',
+    rr.status === 200 &&
+      rr.json?.object === 'list' &&
+      rr.json?.model === 'rerank-mock' &&
+      rr.json?.results?.length === 2 &&
+      rr.json.results[0]?.index === 1 &&
+      rr.json.results[0]?.relevance_score === 0.93 &&
+      rr.json.results[0]?.document === '天空是蓝色的' &&
+      rr.json.results[1]?.relevance_score === 0.31 &&
+      rr.json?.usage?.total_tokens === 12,
+    JSON.stringify(rr.json).slice(0, 380)
+  )
+  const rrNoTop = await api('POST', '/v1/rerank', { model: 'rerank-mock', query: '红', documents: ['苹果', '天空', '草莓'] }, auth)
+  check('Rerank 支持字符串数组与省略 top_n（返回全部结果）', rrNoTop.status === 200 && rrNoTop.json?.results?.length === 3 && rrNoTop.json.results[0]?.index === 1 && rrNoTop.json.results[0]?.document === '天空', JSON.stringify(rrNoTop.json).slice(0, 240))
+  const rrBad = await api('POST', '/v1/rerank', { model: 'rerank-mock', query: 'x', documents: [] }, auth)
+  check('Rerank 空 documents 返回 400', rrBad.status === 400, JSON.stringify(rrBad.json).slice(0, 160))
+  const rrBadTop = await api('POST', '/v1/rerank', { model: 'rerank-mock', query: 'x', documents: ['a'], top_n: 0 }, auth)
+  check('Rerank 非法 top_n 返回 400', rrBadTop.status === 400, JSON.stringify(rrBadTop.json).slice(0, 160))
+  const rrNoQuery = await api('POST', '/v1/rerank', { model: 'rerank-mock', documents: ['a'] }, auth)
+  check('Rerank 缺少 query 返回 400', rrNoQuery.status === 400, JSON.stringify(rrNoQuery.json).slice(0, 160))
+
+  const gw = await api('GET', '/api/gateway')
+  const logs = gw.json?.logs || []
+  check(
+    '图像 / 语音 / 转写 / Rerank 调用写入网关日志（token 与预览）',
+    logs.some((l) => l.status === 'success' && l.preview === 'Images × 2' && l.modelResolved === 'mock-image') &&
+      logs.some((l) => l.status === 'success' && l.modelResolved === 'tts-mock' && String(l.preview || '').startsWith('Speech ×')) &&
+      logs.some((l) => l.status === 'success' && l.modelResolved === 'whisper-mock' && String(l.preview || '').startsWith('Transcription × 1')) &&
+      logs.some((l) => l.status === 'success' && l.modelResolved === 'rerank-mock' && l.preview === 'Rerank × 3 篇' && l.totalTokens === 12) &&
+      logs.some((l) => l.status === 'error' && l.modelResolved === 'mock-image'),
+    JSON.stringify(logs.slice(0, 4).map((l) => [l.modelResolved, l.preview, l.status])).slice(0, 400)
+  )
+}
+
+async function testDocExtract(key) {
+  section('文档文本提取（DOCX / XLSX / PPTX / HTML / 文本）')
+  const docxZip = makeZip({
+    'word/document.xml':
+      '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>第一段：季度总结</w:t></w:r></w:p><w:p><w:r><w:t>Hello &amp; 世界</w:t></w:r><w:r><w:tab/><w:t>Tab后的内容</w:t></w:r></w:p></w:body></w:document>'
+  })
+  const docxRes = await api('POST', '/v1/documents/extract', { filename: 'report.docx', content_base64: docxZip.toString('base64') }, { Authorization: `Bearer ${key}` })
+  check(
+    'POST /v1/documents/extract 解析 DOCX（多段落、实体解码、制表符）',
+    docxRes.status === 200 &&
+      docxRes.json?.format === 'docx' &&
+      docxRes.json?.filename === 'report.docx' &&
+      docxRes.json?.text === '第一段：季度总结\nHello & 世界\tTab后的内容' &&
+      docxRes.json?.chars === docxRes.json?.text?.length,
+    JSON.stringify(docxRes.json).slice(0, 320)
+  )
+  const xlsxZip = makeZip({
+    'xl/workbook.xml': '<workbook xmlns:r="r"><sheets><sheet name="数据表" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/sharedStrings.xml': '<sst><si><t>名称</t></si><si><t>数量</t></si><si><t>苹果</t></si></sst>',
+    'xl/worksheets/sheet1.xml':
+      '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>12</v></c></row></sheetData></worksheet>'
+  })
+  const xlsxRes = await api('POST', '/api/documents/extract', { filename: 'data.xlsx', content_base64: xlsxZip.toString('base64') })
+  check('POST /api/documents/extract 解析 XLSX（共享字符串、数值列、工作表名）', xlsxRes.status === 200 && xlsxRes.json?.format === 'xlsx' && xlsxRes.json?.text === '## 数据表\n名称\t数量\n苹果\t12', JSON.stringify(xlsxRes.json).slice(0, 280))
+  const pptxZip = makeZip({
+    'ppt/slides/slide2.xml': '<p:sld><a:p><a:r><a:t>第二张要点</a:t></a:r></a:p></p:sld>',
+    'ppt/slides/slide1.xml': '<p:sld><a:p><a:r><a:t>第一张标题</a:t></a:r></a:p><a:p><a:r><a:t>第一张补充</a:t></a:r></a:p></p:sld>'
+  })
+  const pptxRes = await api('POST', '/v1/documents/extract', { filename: 'deck.pptx', content_base64: pptxZip.toString('base64') }, { Authorization: `Bearer ${key}` })
+  check('PPTX 按幻灯片序号提取文本（乱序 ZIP 条目也按页排序）', pptxRes.status === 200 && pptxRes.json?.format === 'pptx' && pptxRes.json?.text === '第一张标题\n第一张补充\n\n第二张要点', JSON.stringify(pptxRes.json).slice(0, 280))
+  const htmlRes = await api('POST', '/api/documents/extract', {
+    filename: 'page.html',
+    content:
+      '<html><head><title>页面标题X</title></head><body><article><h1>正文标题</h1><p>Hello <b>HTML</b> 正文，这是一段足够长的内容用来触发 article 优先提取逻辑，避免导航和页脚内容混入正文。第二句话补充更多正文，以确保长度阈值被满足。</p></article><footer>页脚忽略</footer></body></html>'
+  })
+  check(
+    'HTML 文件提取标题与正文（article 优先，忽略页脚）',
+    htmlRes.status === 200 && htmlRes.json?.format === 'html' && htmlRes.json?.title === '页面标题X' && htmlRes.json?.text?.includes('正文标题') && htmlRes.json?.text?.includes('Hello HTML 正文') && !htmlRes.json?.text?.includes('页脚忽略'),
+    JSON.stringify(htmlRes.json).slice(0, 320)
+  )
+  const textRes = await api('POST', '/api/documents/extract', { filename: 'note.md', content: '# 标题\n正文内容' })
+  check('纯文本文件原样返回', textRes.status === 200 && textRes.json?.format === 'text' && textRes.json?.text === '# 标题\n正文内容' && textRes.json?.chars === 9, JSON.stringify(textRes.json).slice(0, 200))
+  const pdfRes = await api('POST', '/v1/documents/extract', { filename: 'paper.pdf', content_base64: Buffer.from('%PDF-1.4 fake').toString('base64') }, { Authorization: `Bearer ${key}` })
+  check('损坏的 PDF 返回 400 invalid_document 与可读提示', pdfRes.status === 400 && pdfRes.json?.error?.code === 'invalid_document' && /PDF/.test(pdfRes.json?.error?.message || ''), JSON.stringify(pdfRes.json).slice(0, 260))
+  const exeRes = await api('POST', '/api/documents/extract', { filename: 'tool.exe', content_base64: Buffer.from('MZ fake binary').toString('base64') })
+  check('不支持的二进制扩展名返回 400 unsupported_format', exeRes.status === 400 && exeRes.json?.error === 'unsupported_format', JSON.stringify(exeRes.json).slice(0, 200))
+  const emptyRes = await api('POST', '/api/documents/extract', {})
+  check('既无 content 也无 content_base64 返回 400 invalid_input', emptyRes.status === 400 && emptyRes.json?.error === 'invalid_input', JSON.stringify(emptyRes.json).slice(0, 200))
+  const v1NoAuth = await api('POST', '/v1/documents/extract', { filename: 'a.txt', content: 'x' })
+  check('未带网关密钥访问 /v1/documents/extract 返回 401', v1NoAuth.status === 401 && v1NoAuth.json?.error?.code === 'invalid_api_key', JSON.stringify(v1NoAuth.json).slice(0, 160))
+  const apiNoAuth = await api('POST', '/api/documents/extract', { filename: 'a.txt', content: 'x' }, {}, { noAdmin: true })
+  check('未带管理员令牌访问 /api/documents/extract 返回 401', apiNoAuth.status === 401 && apiNoAuth.json?.error === 'admin_auth_required', JSON.stringify(apiNoAuth.json).slice(0, 160))
+}
+
+async function testPromptLibrary(key) {
+  section('提示词库（MCP Prompts）')
+  const p0 = await api('GET', '/api/prompts')
+  check('GET /api/prompts 初始为空且默认启用', p0.status === 200 && p0.json?.enabled === true && p0.json?.prompts?.length === 0, JSON.stringify(p0.json).slice(0, 160))
+  const badCreate = await api('POST', '/api/prompts', { name: '   ', content: 'x' })
+  check('提示词名称为空返回 400', badCreate.status === 400, JSON.stringify(badCreate.json).slice(0, 160))
+  const noContent = await api('POST', '/api/prompts', { name: `空内容 ${SUFFIX}` })
+  check('提示词内容为空返回 400', noContent.status === 400 && noContent.json?.error === 'invalid_input', JSON.stringify(noContent.json).slice(0, 160))
+
+  const weeklyName = `周报助手 ${SUFFIX}`
+  const pCreate = await api('POST', '/api/prompts', {
+    name: weeklyName,
+    description: '按受众生成周报',
+    content: '你是一名周报助手。请为 {{audience}} 写一份 {{period}} 周报，使用中文，语气：{{tone}}。',
+    tags: ['work', 'weekly']
+  })
+  const pr1 = pCreate.json?.prompts?.find((p) => p.name === weeklyName)
+  if (pr1?.id) created.prompts.push(pr1.id)
+  check(
+    'POST /api/prompts 创建提示词并自动提取变量与标签',
+    pCreate.status === 201 && /^prm_/.test(pr1?.id || '') && pr1?.variables?.join(',') === 'audience,period,tone' && pr1?.tags?.join(',') === 'work,weekly' && pr1?.description === '按受众生成周报',
+    JSON.stringify(pCreate.json).slice(0, 320)
+  )
+  const dupPrompt = await api('POST', '/api/prompts', { name: weeklyName, content: 'x' })
+  check('同名提示词返回 409 already_exists', dupPrompt.status === 409 && dupPrompt.json?.error === 'already_exists', JSON.stringify(dupPrompt.json).slice(0, 160))
+
+  const pPatch = await api('PATCH', `/api/prompts/${pr1.id}`, {
+    content: '你是一名周报助手。请为 {{audience}} 撰写 {{period}} 周报，参考 {{ref}}，使用中文，语气保持专业。',
+    tags: ['work']
+  })
+  const pr1b = pPatch.json?.prompts?.find((p) => p.id === pr1.id)
+  check(
+    'PATCH /api/prompts/:id 更新内容并重算变量列表',
+    pPatch.status === 200 && pr1b?.variables?.join(',') === 'audience,period,ref' && pr1b?.tags?.join(',') === 'work' && pr1b?.description === '按受众生成周报',
+    JSON.stringify(pPatch.json).slice(0, 240)
+  )
+  const codeName = `Code Review ${SUFFIX}`
+  const pCreate2 = await api('POST', '/api/prompts', { name: codeName, description: '代码审查模板', content: '请审查以下 {{language}} 代码：\n{{code}}', tags: ['dev'] })
+  const pr2 = pCreate2.json?.prompts?.find((p) => p.name === codeName)
+  if (pr2?.id) created.prompts.push(pr2.id)
+  check('创建第二个提示词（ASCII 名称）', pCreate2.status === 201 && Boolean(pr2?.id), JSON.stringify(pCreate2.json).slice(0, 160))
+
+  const list = await mcpRequest(key, 'prompts/list')
+  const allPrompts = list.json?.result?.prompts || []
+  const libPrompts = allPrompts.filter((p) => String(p.name).startsWith('promptlib__'))
+  const weeklyEntry = libPrompts.find((p) => Array.isArray(p.arguments) && p.arguments.some((arg) => arg.name === 'audience'))
+  const codeEntry = libPrompts.find((p) => Array.isArray(p.arguments) && p.arguments.some((arg) => arg.name === 'language'))
+  check(
+    'MCP prompts/list 暴露提示词库模板（promptlib__ 前缀、描述与变量参数）',
+    list.status === 200 &&
+      libPrompts.length === 2 &&
+      Boolean(weeklyEntry) &&
+      Boolean(codeEntry) &&
+      weeklyEntry.name.startsWith('promptlib__') &&
+      weeklyEntry.name.length > 'promptlib__'.length &&
+      weeklyEntry.description === '[提示词库] 按受众生成周报' &&
+      weeklyEntry.arguments.map((arg) => arg.name).join(',') === 'audience,period,ref' &&
+      weeklyEntry.arguments.every((arg) => arg.required === false) &&
+      codeEntry.name === `promptlib__code_review_${SUFFIX}` &&
+      allPrompts.some((p) => String(p.name).includes('__code_review')),
+    JSON.stringify({ libPrompts: libPrompts.map((p) => [p.name, p.description]), pr1Id: pr1.id, pr2Id: pr2?.id }).slice(0, 420)
+  )
+
+  const get1 = await mcpRequest(key, 'prompts/get', { name: weeklyEntry.name, arguments: { audience: '产品团队', period: '第 48 周', ref: '上周数据' } })
+  const rendered1 = get1.json?.result?.messages?.[0]?.content?.text || ''
+  check(
+    'prompts/get 渲染提示词库模板变量并返回用户消息',
+    get1.status === 200 &&
+      rendered1.includes('产品团队') &&
+      rendered1.includes('第 48 周') &&
+      rendered1.includes('上周数据') &&
+      !rendered1.includes('{{') &&
+      get1.json?.result?.description === '按受众生成周报' &&
+      get1.json?.result?.messages?.[0]?.role === 'user',
+    JSON.stringify(get1.json).slice(0, 360)
+  )
+  const get2 = await mcpRequest(key, 'prompts/get', { name: weeklyEntry.name, arguments: { audience: '研发团队' } })
+  const rendered2 = get2.json?.result?.messages?.[0]?.content?.text || ''
+  check('未提供的模板变量保留原占位符', rendered2.includes('研发团队') && rendered2.includes('{{period}}') && rendered2.includes('{{ref}}'), rendered2.slice(0, 200))
+  const getMissing = await mcpRequest(key, 'prompts/get', { name: 'promptlib__does_not_exist', arguments: {} })
+  check('获取不存在的提示词库模板返回 JSON-RPC 错误', getMissing.status === 200 && Boolean(getMissing.json?.error) && !getMissing.json?.result, JSON.stringify(getMissing.json).slice(0, 220))
+
+  const gwLogs = await api('GET', '/api/mcp/gateway')
+  check(
+    '提示词库模板调用写入聚合网关日志（来源「提示词库」）',
+    (gwLogs.json?.logs || []).some((l) => l.serverId === 'builtin:promptlib' && l.serverName === '提示词库' && l.target === weeklyEntry.name && l.status === 'success' && l.action === 'prompt'),
+    JSON.stringify((gwLogs.json?.logs || []).filter((l) => l.serverId === 'builtin:promptlib').slice(0, 2))
+  )
+
+  const off = await api('PATCH', '/api/prompts', { enabled: false })
+  const listOff = await mcpRequest(key, 'prompts/list')
+  const offNames = (listOff.json?.result?.prompts || []).map((p) => p.name)
+  const getOff = await mcpRequest(key, 'prompts/get', { name: weeklyEntry.name, arguments: {} })
+  check(
+    '停用提示词库后不再通过 MCP 暴露（服务器 Prompt 仍保留）',
+    off.status === 200 && off.json?.enabled === false && !offNames.some((name) => name.startsWith('promptlib__')) && offNames.some((name) => name.endsWith('__code_review')) && Boolean(getOff.json?.error),
+    JSON.stringify({ off: off.json?.enabled, names: offNames.slice(0, 8) }).slice(0, 320)
+  )
+  const on = await api('PATCH', '/api/prompts', { enabled: true })
+  check('重新启用提示词库', on.status === 200 && on.json?.enabled === true)
+
+  const del = await api('DELETE', `/api/prompts/${pr2.id}`)
+  created.prompts = created.prompts.filter((id) => id !== pr2.id)
+  const listAfter = await mcpRequest(key, 'prompts/list')
+  const libAfter = (listAfter.json?.result?.prompts || []).filter((p) => String(p.name).startsWith('promptlib__'))
+  check(
+    'DELETE /api/prompts/:id 删除模板后不再暴露该 Prompt',
+    del.status === 200 && del.json?.prompts?.length === 1 && libAfter.length === 1 && libAfter[0]?.name === weeklyEntry.name && !libAfter.some((p) => p.name === codeEntry.name),
+    JSON.stringify({ prompts: del.json?.prompts?.length, libAfter: libAfter.map((p) => p.name) })
+  )
+}
+
+async function testWebhookFormats(mockUrl) {
+  section('任务出站 Webhook 格式（IM 群机器人）')
+  const taskName = `IM 推送 ${SUFFIX}`
+  const createdRes = await api('POST', '/api/tasks', {
+    name: taskName,
+    schedule: '0 9 * * *',
+    model: 'mock-chat',
+    userPrompt: '写一句简短的问候语',
+    enabled: false,
+    webhookUrl: `${mockUrl}/webhook/im`,
+    webhookFormat: 'dingtalk'
+  })
+  const task = createdRes.json?.tasks?.find((t) => t.name === taskName)
+  if (task?.id) created.tasks.push(task.id)
+  check('创建任务时可指定 webhookFormat=dingtalk', createdRes.status === 201 && task?.webhookFormat === 'dingtalk', JSON.stringify(task).slice(0, 200))
+  const run1 = await api('POST', `/api/tasks/${task.id}/run`)
+  const dingPayload = mockWebhookCalls.filter((call) => call.path === '/webhook/im' && call.body?.msgtype === 'text').pop()?.body
+  check(
+    'dingtalk / wecom 格式：{ msgtype: "text", text: { content } } 且包含任务名与模型输出',
+    run1.status === 200 && run1.json?.run?.delivery?.ok === true && dingPayload?.msgtype === 'text' && String(dingPayload?.text?.content || '').includes(`[${taskName}]`) && String(dingPayload?.text?.content || '').includes('Mock 回复') && String(dingPayload?.text?.content || '').length <= 1900,
+    JSON.stringify(dingPayload).slice(0, 360)
+  )
+  const beforeFeishu = mockWebhookCalls.length
+  const patchFeishu = await api('PATCH', `/api/tasks/${task.id}`, { webhookFormat: 'feishu' })
+  const run2 = await api('POST', `/api/tasks/${task.id}/run`)
+  const feishuCall = mockWebhookCalls.slice(beforeFeishu).find((call) => call.path === '/webhook/im')?.body
+  check(
+    'feishu 格式：{ msg_type: "text", content: { text } }',
+    patchFeishu.status === 200 && patchFeishu.json?.tasks?.find((t) => t.id === task.id)?.webhookFormat === 'feishu' && run2.status === 200 && run2.json?.run?.delivery?.ok === true && feishuCall?.msg_type === 'text' && String(feishuCall?.content?.text || '').includes(`[${taskName}]`),
+    JSON.stringify(feishuCall).slice(0, 300)
+  )
+  const beforeJson = mockWebhookCalls.length
+  await api('PATCH', `/api/tasks/${task.id}`, { webhookFormat: 'json' })
+  const run3 = await api('POST', `/api/tasks/${task.id}/run`)
+  const genericCall = mockWebhookCalls.slice(beforeJson).find((call) => call.path === '/webhook/im')?.body
+  check('webhookFormat=json 时保持通用 task.completed 事件载荷', run3.status === 200 && genericCall?.event === 'task.completed' && genericCall?.taskId === task.id && genericCall?.status === 'success', JSON.stringify(genericCall).slice(0, 300))
+  const badFormat = await api('PATCH', `/api/tasks/${task.id}`, { webhookFormat: 'slack' })
+  check('非法 webhookFormat 返回 400 invalid_input', badFormat.status === 400 && badFormat.json?.error === 'invalid_input', JSON.stringify(badFormat.json).slice(0, 200))
+}
+
+// ---------------------------------------------------------------------------
+// P3: Responses API, Skills registry, MCP tool allowlist, routing / quotas / audit
+// ---------------------------------------------------------------------------
+
+async function testResponses(key) {
+  section('OpenAI Responses API 兼容（/v1/responses）')
+  const auth = { Authorization: `Bearer ${key}` }
+  const noAuth = await api('POST', '/v1/responses', { model: 'mock-chat', input: 'hi' })
+  check('未带密钥访问 /v1/responses 返回 401', noAuth.status === 401 && noAuth.json?.error?.code === 'invalid_api_key', JSON.stringify(noAuth.json).slice(0, 160))
+  const r1 = await api('POST', '/v1/responses', { model: 'mock-chat', instructions: '你是助手', input: '你好', max_output_tokens: 64 }, auth)
+  check(
+    '非流式：instructions + 字符串 input → response 对象（message / output_text / usage）',
+    r1.status === 200 &&
+      r1.json?.object === 'response' &&
+      r1.json?.status === 'completed' &&
+      /^resp_/.test(r1.json?.id || '') &&
+      r1.json?.model === 'mock-chat' &&
+      Array.isArray(r1.json?.output) &&
+      r1.json.output.length === 1 &&
+      r1.json.output[0]?.type === 'message' &&
+      r1.json.output[0]?.role === 'assistant' &&
+      r1.json.output[0]?.content?.[0]?.type === 'output_text' &&
+      r1.json.output[0].content[0].text.includes('Mock 回复') &&
+      r1.json.output[0].content[0].text.includes('你是助手') &&
+      r1.json?.usage?.input_tokens === 8 &&
+      r1.json?.usage?.output_tokens === 4 &&
+      r1.json?.usage?.total_tokens === 12,
+    JSON.stringify(r1.json).slice(0, 460)
+  )
+  const s1 = await api('POST', '/v1/responses', { model: 'mock-chat', stream: true, input: '请流式回复' }, auth)
+  const ev1 = collectAnthropicStream(s1.text)
+  const createdEv = ev1.find((entry) => entry.event === 'response.created')
+  const completedEv = ev1[ev1.length - 1]
+  const deltas = ev1.filter((entry) => entry.event === 'response.output_text.delta').map((entry) => entry.data?.delta || '').join('')
+  const seqs = ev1.map((entry) => entry.data?.sequence_number)
+  check(
+    '流式：response.created → output_text.delta → output_item.done → response.completed（sequence_number 递增）',
+    s1.status === 200 &&
+      /text\/event-stream/.test(s1.headers.get('content-type') || '') &&
+      ev1[0]?.event === 'response.created' &&
+      createdEv?.data?.response?.status === 'in_progress' &&
+      deltas === 'Mock 流式回复' &&
+      ev1.some((entry) => entry.event === 'response.output_item.added' && entry.data?.item?.type === 'message') &&
+      ev1.some((entry) => entry.event === 'response.output_text.done' && entry.data?.text === 'Mock 流式回复') &&
+      ev1.some((entry) => entry.event === 'response.output_item.done' && entry.data?.item?.content?.[0]?.text === 'Mock 流式回复') &&
+      completedEv?.event === 'response.completed' &&
+      completedEv?.data?.response?.status === 'completed' &&
+      completedEv?.data?.response?.output?.[0]?.content?.[0]?.text === 'Mock 流式回复' &&
+      completedEv?.data?.response?.usage?.output_tokens === 3 &&
+      completedEv?.data?.response?.usage?.input_tokens === 6 &&
+      seqs.every((value, index) => value === index),
+    JSON.stringify(ev1.map((entry) => entry.event)).slice(0, 320)
+  )
+  const toolParams = {
+    model: 'mock-chat',
+    max_output_tokens: 128,
+    tools: [{ type: 'function', name: 'get_weather', description: '查询指定城市天气', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }],
+    tool_choice: 'auto'
+  }
+  const t1 = await api('POST', '/v1/responses', { ...toolParams, input: 'use-tool' }, auth)
+  const fc = t1.json?.output?.find((item) => item.type === 'function_call')
+  check(
+    '非流式工具调用：function_call 输出项（call_id / name / arguments JSON 字符串）',
+    t1.status === 200 && t1.json?.output?.length === 1 && fc?.call_id === 'call_mock_1' && fc?.name === 'get_weather' && JSON.parse(fc?.arguments || '{}')?.city === '上海' && fc?.status === 'completed',
+    JSON.stringify(t1.json).slice(0, 440)
+  )
+  const t2 = await api('POST', '/v1/responses', { ...toolParams, input: 'use-tool', stream: true }, auth)
+  const ev2 = collectAnthropicStream(t2.text)
+  const fcArgs = ev2.filter((entry) => entry.event === 'response.function_call_arguments.delta').map((entry) => entry.data?.delta || '').join('')
+  const done2 = ev2[ev2.length - 1]
+  check(
+    '流式工具调用：function_call 输出项 + arguments.delta 拼出完整 JSON + response.completed',
+    t2.status === 200 &&
+      ev2.some((entry) => entry.event === 'response.output_item.added' && entry.data?.item?.type === 'function_call' && entry.data?.item?.name === 'get_weather') &&
+      fcArgs === '{"city":"上海"}' &&
+      ev2.some((entry) => entry.event === 'response.function_call_arguments.done' && entry.data?.arguments === '{"city":"上海"}') &&
+      done2?.event === 'response.completed' &&
+      done2?.data?.response?.output?.[0]?.type === 'function_call' &&
+      done2?.data?.response?.output?.[0]?.call_id === 'call_mock_1' &&
+      done2?.data?.response?.output?.[0]?.arguments === '{"city":"上海"}',
+    JSON.stringify({ events: ev2.map((entry) => entry.event), fcArgs }).slice(0, 380)
+  )
+  const t3 = await api(
+    'POST',
+    '/v1/responses',
+    {
+      model: 'mock-chat',
+      input: [
+        { role: 'user', content: '查完天气后请总结' },
+        { type: 'function_call', call_id: 'call_mock_1', name: 'get_weather', arguments: '{"city":"上海"}' },
+        { type: 'function_call_output', call_id: 'call_mock_1', output: '{"temp":26}' }
+      ]
+    },
+    auth
+  )
+  check('function_call 与 function_call_output 输入项可转换为多轮对话', t3.status === 200 && t3.json?.output?.[0]?.type === 'message' && t3.json.output[0].content?.[0]?.text?.includes('Mock 回复'), JSON.stringify(t3.json).slice(0, 340))
+  const e1 = await api('POST', '/v1/responses', { model: 'mock-chat' }, auth)
+  check('缺少 input 返回 400 invalid_request', e1.status === 400 && e1.json?.error?.type === 'invalid_request_error', JSON.stringify(e1.json).slice(0, 180))
+  const e2 = await api('POST', '/v1/responses', { model: 'mock-chat', input: [] }, auth)
+  check('空 input 数组返回 400', e2.status === 400, JSON.stringify(e2.json).slice(0, 160))
+  const e3 = await api('POST', '/v1/responses', { model: 'nope-model', input: 'hi' }, auth)
+  check('未知模型返回 404 model_not_found', e3.status === 404 && e3.json?.error?.code === 'model_not_found', JSON.stringify(e3.json).slice(0, 200))
+  const gw = await api('GET', '/api/gateway')
+  const rlogs = (gw.json?.logs || []).filter((log) => log.api === 'responses')
+  check(
+    'Responses 请求写入网关日志并标注 api=responses',
+    rlogs.some((log) => log.status === 'success' && !log.stream && log.modelResolved === 'mock-chat' && log.totalTokens === 12) &&
+      rlogs.some((log) => log.stream && log.status === 'success' && log.totalTokens === 9) &&
+      rlogs.some((log) => log.status === 'error' && log.httpStatus === 404),
+    JSON.stringify(rlogs.slice(0, 2).map((log) => [log.stream, log.status, log.totalTokens])).slice(0, 260)
+  )
+}
+
+async function testSkills(key) {
+  section('Skills 仓库')
+  const st0 = await api('GET', '/api/skills')
+  check('GET /api/skills 初始为空且默认启用', st0.status === 200 && st0.json?.enabled === true && st0.json?.skills?.length === 0, JSON.stringify(st0.json).slice(0, 160))
+  const badName = await api('POST', '/api/skills', { name: ' ', content: 'x' })
+  check('Skill 名称为空返回 400', badName.status === 400, JSON.stringify(badName.json).slice(0, 160))
+  const noContent = await api('POST', '/api/skills', { name: `empty-${SUFFIX}` })
+  check('Skill 内容为空返回 400 invalid_input', noContent.status === 400 && noContent.json?.error === 'invalid_input', JSON.stringify(noContent.json).slice(0, 160))
+  const name1 = `代码评审指南 ${SUFFIX}`
+  const c1 = await api('POST', '/api/skills', {
+    name: name1,
+    description: '代码评审清单与流程',
+    tags: ['dev', 'review'],
+    content: '# 代码评审指南\n\n1. 先检查边界条件与空值处理\n2. 再检查错误处理与日志\n3. 最后检查测试覆盖'
+  })
+  const sk1 = c1.json?.skills?.find((skill) => skill.name === name1)
+  if (sk1?.id) created.skills.push(sk1.id)
+  check(
+    'POST /api/skills 创建 Skill（slug 回退、标签与内容）',
+    c1.status === 201 && /^skl_/.test(sk1?.id || '') && sk1?.slug === SUFFIX && sk1?.tags?.join(',') === 'dev,review' && sk1?.content?.includes('边界条件') && sk1?.description === '代码评审清单与流程',
+    JSON.stringify(c1.json).slice(0, 320)
+  )
+  const dup = await api('POST', '/api/skills', { name: name1, content: 'dup' })
+  check('同名 Skill 返回 409 already_exists', dup.status === 409 && dup.json?.error === 'already_exists', JSON.stringify(dup.json).slice(0, 160))
+  const name2 = `Release Checklist ${SUFFIX}`
+  const c2 = await api('POST', '/api/skills', { name: name2, description: '发布前检查', tags: ['ops'], content: '## 发布检查\n- [ ] 运行全部测试\n- [ ] 更新 CHANGELOG\n- [ ] 打标签并发布' })
+  const sk2 = c2.json?.skills?.find((skill) => skill.name === name2)
+  if (sk2?.id) created.skills.push(sk2.id)
+  check('ASCII 名称生成小写 slug', c2.status === 201 && sk2?.slug === `release_checklist_${SUFFIX}`, JSON.stringify({ slug: sk2?.slug }).slice(0, 160))
+  const p2 = await api('PATCH', `/api/skills/${sk2.id}`, { description: '发布前检查（更新）', tags: ['ops', 'release'] })
+  const sk2b = p2.json?.skills?.find((skill) => skill.id === sk2.id)
+  check('PATCH /api/skills/:id 更新描述与标签并保持 slug', p2.status === 200 && sk2b?.description === '发布前检查（更新）' && sk2b?.tags?.join(',') === 'ops,release' && sk2b?.slug === sk2.slug, JSON.stringify(sk2b).slice(0, 260))
+
+  const tools = await mcpRequest(key, 'tools/list')
+  const names = (tools.json?.result?.tools || []).map((tool) => tool.name)
+  check('存在 Skill 时聚合网关暴露 skill_list 与 skill_get', names.includes('skill_list') && names.includes('skill_get'))
+  const listM = await mcpRequest(key, 'tools/call', { name: 'skill_list', arguments: {} })
+  const listed = listM.json?.result?.structuredContent?.skills || []
+  check(
+    'skill_list 返回技能元数据（不含正文）',
+    listM.status === 200 && listed.length === 2 && listed.some((skill) => skill.id === sk1.id && skill.slug === SUFFIX) && listed.every((skill) => !('content' in skill)) && listM.json?.result?.content?.[0]?.text?.includes('Release Checklist'),
+    JSON.stringify(listed).slice(0, 320)
+  )
+  const listTag = await mcpRequest(key, 'tools/call', { name: 'skill_list', arguments: { tag: 'ops' } })
+  const listedTag = listTag.json?.result?.structuredContent?.skills || []
+  check('skill_list 支持按 tag 过滤', listedTag.length === 1 && listedTag[0]?.id === sk2.id, JSON.stringify(listedTag).slice(0, 200))
+  const getBySlug = await mcpRequest(key, 'tools/call', { name: 'skill_get', arguments: { name: SUFFIX } })
+  check(
+    'skill_get 按 slug 获取完整内容（structuredContent.skill.content + 文本）',
+    getBySlug.status === 200 &&
+      !getBySlug.json?.result?.isError &&
+      getBySlug.json?.result?.structuredContent?.skill?.id === sk1.id &&
+      getBySlug.json?.result?.structuredContent?.skill?.content?.includes('边界条件') &&
+      getBySlug.json?.result?.content?.[0]?.text?.startsWith(`# ${name1}`),
+    JSON.stringify(getBySlug.json).slice(0, 340)
+  )
+  const getById = await mcpRequest(key, 'tools/call', { name: 'skill_get', arguments: { name: sk2.id } })
+  check('skill_get 也支持按 ID 或名称查找', getById.status === 200 && getById.json?.result?.structuredContent?.skill?.slug === sk2.slug)
+  const getMissing = await mcpRequest(key, 'tools/call', { name: 'skill_get', arguments: { name: 'no-such-skill' } })
+  check('获取不存在的 Skill 返回 isError', getMissing.status === 200 && getMissing.json?.result?.isError === true && /未找到 Skill/.test(getMissing.json?.result?.content?.[0]?.text || ''), JSON.stringify(getMissing.json).slice(0, 240))
+
+  const httpList = await api('GET', '/v1/skills', undefined, { Authorization: `Bearer ${key}` })
+  check('GET /v1/skills 返回元数据列表（不含 content）', httpList.status === 200 && httpList.json?.object === 'list' && httpList.json?.data?.length === 2 && httpList.json.data.every((skill) => !('content' in skill)), JSON.stringify(httpList.json).slice(0, 240))
+  const httpGet = await api('GET', `/v1/skills/${sk2.slug}`, undefined, { Authorization: `Bearer ${key}` })
+  check('GET /v1/skills/:ref 返回完整 Skill 内容', httpGet.status === 200 && httpGet.json?.slug === sk2.slug && httpGet.json?.content?.includes('更新 CHANGELOG'), JSON.stringify(httpGet.json).slice(0, 200))
+  const httpNoAuth = await api('GET', '/v1/skills')
+  check('未带网关密钥访问 /v1/skills 返回 401', httpNoAuth.status === 401 && httpNoAuth.json?.error?.code === 'invalid_api_key')
+  const httpMissing = await api('GET', '/v1/skills/no-such', undefined, { Authorization: `Bearer ${key}` })
+  check('GET /v1/skills/:ref 不存在返回 404 not_found', httpMissing.status === 404 && httpMissing.json?.error?.code === 'not_found')
+
+  const gwLogs = await api('GET', '/api/mcp/gateway')
+  const skillLogs = (gwLogs.json?.logs || []).filter((log) => log.serverId === 'builtin:skills')
+  check(
+    'Skills 工具调用写入聚合网关日志（来源「内置 Skills」）',
+    skillLogs.some((log) => log.target === 'skill_list' && log.status === 'success' && log.serverName === '内置 Skills') && skillLogs.some((log) => log.target === 'skill_get' && log.status === 'success') && skillLogs.some((log) => log.target === 'skill_get' && log.status === 'error'),
+    JSON.stringify(skillLogs.slice(0, 3).map((log) => [log.target, log.status])).slice(0, 200)
+  )
+
+  const off = await api('PATCH', '/api/skills', { enabled: false })
+  const toolsOff = await mcpRequest(key, 'tools/list')
+  const namesOff = (toolsOff.json?.result?.tools || []).map((tool) => tool.name)
+  const httpOff = await api('GET', '/v1/skills', undefined, { Authorization: `Bearer ${key}` })
+  const getOff = await mcpRequest(key, 'tools/call', { name: 'skill_get', arguments: { name: SUFFIX } })
+  check(
+    '停用 Skills 仓库后不再暴露 skill_list / skill_get 且 /v1/skills 返回空列表',
+    off.status === 200 && off.json?.enabled === false && !namesOff.some((name) => name === 'skill_list' || name === 'skill_get') && httpOff.status === 200 && httpOff.json?.data?.length === 0 && getOff.json?.result?.isError === true,
+    JSON.stringify({ enabled: off.json?.enabled, names: namesOff.slice(0, 6), get: getOff.json?.result?.content?.[0]?.text }).slice(0, 320)
+  )
+  const on = await api('PATCH', '/api/skills', { enabled: true })
+  check('重新启用 Skills 仓库', on.status === 200 && on.json?.enabled === true)
+  const del = await api('DELETE', `/api/skills/${sk2.id}`)
+  created.skills = created.skills.filter((id) => id !== sk2.id)
+  const listAfter = await api('GET', '/v1/skills', undefined, { Authorization: `Bearer ${key}` })
+  check(
+    'DELETE /api/skills/:id 删除后不再出现在列表与分发接口',
+    del.status === 200 && del.json?.skills?.length === 1 && (listAfter.json?.data || []).length === 1 && listAfter.json.data[0]?.id === sk1.id,
+    JSON.stringify({ skills: del.json?.skills?.length, data: listAfter.json?.data?.map((skill) => skill.slug) }).slice(0, 200)
+  )
+}
+
+async function testToolPermissions(key) {
+  section('MCP 网关 · 工具级权限')
+  const gwState = await api('GET', '/api/mcp/gateway')
+  const slugA = gwState.json?.servers?.find((server) => server.name === `Smoke Gateway A ${SUFFIX}`)?.slug
+  const slugB = gwState.json?.servers?.find((server) => server.name === `Smoke Gateway B ${SUFFIX}`)?.slug
+  check('前置：Smoke Gateway A/B 服务器 slug 可用', Boolean(slugA && slugB), JSON.stringify({ slugA, slugB }))
+  const keyRes = await api('POST', '/api/gateway/keys', { name: `smoke-tool-scope-${SUFFIX}`, mcpAccess: 'all' })
+  const scopedKey = keyRes.json?.key
+  const scopedInfo = keyRes.json?.keyInfo
+  if (scopedInfo?.id) created.keys.push(scopedInfo.id)
+  const scopedName = `smoke-tool-scope-${SUFFIX}`
+  const allow = ['web_search', `${slugB}__echo`]
+  const patch = await api('PATCH', `/api/gateway/keys/${scopedInfo.id}`, { mcpTools: allow })
+  check('PATCH /api/gateway/keys/:id 设置 mcpTools 工具白名单', patch.status === 200 && Array.isArray(patch.json?.keyInfo?.mcpTools) && patch.json.keyInfo.mcpTools.join(',') === allow.join(','), JSON.stringify(patch.json?.keyInfo?.mcpTools))
+  const badPatch = await api('PATCH', `/api/gateway/keys/${scopedInfo.id}`, { mcpTools: 123 })
+  check('非法 mcpTools 值返回 400', badPatch.status === 400 && badPatch.json?.error === 'invalid_input')
+
+  const list = await mcpRequest(scopedKey, 'tools/list')
+  const names = (list.json?.result?.tools || []).map((tool) => tool.name).sort()
+  check('工具白名单生效：tools/list 只返回被允许的内置与服务器工具', list.status === 200 && names.length === 2 && names.includes('web_search') && names.includes(`${slugB}__echo`), JSON.stringify(names))
+  const callAllowedUpstream = await mcpRequest(scopedKey, 'tools/call', { name: `${slugB}__echo`, arguments: { text: '权限测试' } })
+  check('白名单内的服务器工具可正常调用', callAllowedUpstream.status === 200 && !callAllowedUpstream.json?.result?.isError && callAllowedUpstream.json?.result?.content?.[0]?.text === '回声：权限测试', JSON.stringify(callAllowedUpstream.json).slice(0, 220))
+  const callDeniedUpstream = await mcpRequest(scopedKey, 'tools/call', { name: `${slugB}__roll_dice`, arguments: { sides: 6 } })
+  check('同服务器未列出的工具被拒绝（isError 与可读提示）', callDeniedUpstream.status === 200 && callDeniedUpstream.json?.result?.isError === true && /未被授权调用工具/.test(callDeniedUpstream.json?.result?.content?.[0]?.text || ''), JSON.stringify(callDeniedUpstream.json?.result?.content?.[0]?.text).slice(0, 220))
+  const callDeniedBuiltin = await mcpRequest(scopedKey, 'tools/call', { name: 'web_fetch', arguments: { url: 'https://example.com' } })
+  check('未列出的内置工具同样被拒绝', callDeniedBuiltin.status === 200 && callDeniedBuiltin.json?.result?.isError === true && /未被授权调用工具/.test(callDeniedBuiltin.json?.result?.content?.[0]?.text || ''), JSON.stringify(callDeniedBuiltin.json?.result?.content?.[0]?.text).slice(0, 200))
+
+  await api('PATCH', `/api/gateway/keys/${scopedInfo.id}`, { mcpTools: [] })
+  const noneList = await mcpRequest(scopedKey, 'tools/list')
+  const noneNames = (noneList.json?.result?.tools || []).map((tool) => tool.name)
+  const noneCall = await mcpRequest(scopedKey, 'tools/call', { name: 'web_search', arguments: { query: 'x' } })
+  check('mcpTools 为空数组时不允许任何工具', noneList.status === 200 && noneNames.length === 0 && noneCall.json?.result?.isError === true, JSON.stringify({ names: noneNames, call: noneCall.json?.result?.content?.[0]?.text }).slice(0, 220))
+
+  const clear = await api('PATCH', `/api/gateway/keys/${scopedInfo.id}`, { mcpTools: null })
+  const allList = await mcpRequest(scopedKey, 'tools/list')
+  const allNames = (allList.json?.result?.tools || []).map((tool) => tool.name)
+  check(
+    'mcpTools=null 清除白名单后恢复全部工具',
+    clear.status === 200 && clear.json?.keyInfo?.mcpTools === null && allNames.includes('web_search') && allNames.includes(`${slugA}__echo`) && allNames.length > 5,
+    JSON.stringify({ mcpTools: clear.json?.keyInfo?.mcpTools, count: allNames.length })
+  )
+  const logs = await api('GET', '/api/mcp/gateway')
+  const deniedLogs = (logs.json?.logs || []).filter((log) => log.keyName === scopedName && log.status === 'error' && /未被授权调用该工具/.test(log.error || ''))
+  check('越权工具调用写入聚合网关日志（错误原因可读）', deniedLogs.length >= 3 && deniedLogs.some((log) => log.target === `${slugB}__roll_dice`), JSON.stringify(deniedLogs.slice(0, 2).map((log) => [log.target, log.error])).slice(0, 320))
+}
+
+async function testGovernance(key, keyInfo, openaiProvider) {
+  section('模型路由与治理（别名 / 重试 / 回退 / 配额 / 用量费用 / 审计）')
+  const auth = { Authorization: `Bearer ${key}` }
+  const r0 = await api('GET', '/api/routing')
+  check(
+    'GET /api/routing 返回默认别名与路由设置',
+    r0.status === 200 && Array.isArray(r0.json?.aliases) && r0.json.aliases.length === 0 && r0.json?.settings?.retries === 0 && r0.json?.settings?.fallbackEnabled === false && Array.isArray(r0.json?.settings?.fallbackModels) && Array.isArray(r0.json?.settings?.pricing),
+    JSON.stringify(r0.json).slice(0, 260)
+  )
+  const badAlias = await api('POST', '/api/aliases', { alias: 'bad alias:name', target: 'mock-chat' })
+  check('非法别名（含空格 / 冒号）返回 400', badAlias.status === 400 && badAlias.json?.error === 'invalid_input', JSON.stringify(badAlias.json).slice(0, 180))
+  const badTarget = await api('POST', '/api/aliases', { alias: `alias-bad-${SUFFIX}`, target: 'nope-model' })
+  check('别名目标不存在返回 400 model_not_found', badTarget.status === 400 && badTarget.json?.error === 'model_not_found', JSON.stringify(badTarget.json).slice(0, 200))
+  const aliasName = `claude-sonnet-4-5-${SUFFIX}`
+  const createdRes = await api('POST', '/api/aliases', { alias: aliasName, target: 'mock-chat' })
+  const aliasRec = createdRes.json?.aliases?.find((item) => item.alias === aliasName)
+  if (aliasRec?.id) created.aliasIds.push(aliasRec.id)
+  check('POST /api/aliases 创建模型别名', createdRes.status === 201 && /^alias_/.test(aliasRec?.id || '') && aliasRec?.target === 'mock-chat', JSON.stringify(createdRes.json).slice(0, 260))
+  const dupAlias = await api('POST', '/api/aliases', { alias: aliasName, target: 'mock-chat' })
+  check('重复别名返回 409 already_exists', dupAlias.status === 409 && dupAlias.json?.error === 'already_exists', JSON.stringify(dupAlias.json).slice(0, 160))
+  const targetAlias = await api('POST', '/api/aliases', { alias: `alias-chain-${SUFFIX}`, target: aliasName })
+  check('别名目标指向另一个别名被拒绝（400 invalid_input）', targetAlias.status === 400 && targetAlias.json?.error === 'invalid_input', JSON.stringify(targetAlias.json).slice(0, 200))
+
+  const viaAlias = await api('POST', '/v1/chat/completions', { model: aliasName, messages: [{ role: 'user', content: '别名测试' }] }, auth)
+  check('通过模型别名调用 /v1/chat/completions 成功', viaAlias.status === 200 && viaAlias.json?.choices?.[0]?.message?.content?.includes('Mock 回复'), JSON.stringify(viaAlias.json).slice(0, 240))
+  const gwLogsAfterAlias = await api('GET', '/api/gateway')
+  const aliasLog = (gwLogsAfterAlias.json?.logs || []).find((log) => log.api !== 'anthropic' && log.api !== 'responses' && log.modelRequested === aliasName && log.status === 'success')
+  check('日志记录原始请求模型、别名与实际解析模型', aliasLog?.modelResolved === 'mock-chat' && aliasLog?.alias === aliasName && aliasLog?.providerId === openaiProvider.id, JSON.stringify(aliasLog).slice(0, 320))
+  const viaAliasAnthropic = await api('POST', '/v1/messages', { model: aliasName, max_tokens: 64, messages: [{ role: 'user', content: '别名测试' }] }, auth)
+  check('通过模型别名调用 /v1/messages 成功', viaAliasAnthropic.status === 200 && viaAliasAnthropic.json?.content?.[0]?.text?.includes('Mock 回复'), JSON.stringify(viaAliasAnthropic.json).slice(0, 240))
+  const patchedAlias = await api('PATCH', `/api/aliases/${aliasRec.id}`, { alias: `${aliasName}-v2` })
+  check('PATCH /api/aliases/:id 修改别名', patchedAlias.status === 200 && patchedAlias.json?.aliases?.some((item) => item.id === aliasRec.id && item.alias === `${aliasName}-v2` && item.target === 'mock-chat'))
+  const oldAliasCall = await api('POST', '/v1/chat/completions', { model: aliasName, messages: [{ role: 'user', content: 'x' }] }, auth)
+  check('旧别名失效返回 404 model_not_found', oldAliasCall.status === 404 && oldAliasCall.json?.error?.code === 'model_not_found', JSON.stringify(oldAliasCall.json).slice(0, 200))
+  const deletedAlias = await api('DELETE', `/api/aliases/${aliasRec.id}`)
+  created.aliasIds = created.aliasIds.filter((id) => id !== aliasRec.id)
+  check('DELETE /api/aliases/:id 删除别名', deletedAlias.status === 200 && !deletedAlias.json?.aliases?.some((item) => item.id === aliasRec.id))
+
+  // Retry & fallback
+  await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: false, fallbackModels: [] })
+  mockUpstreamCalls.length = 0
+  const failOnly = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: 'trigger-500 基础失败' }] }, auth)
+  check('未开启重试 / 回退时上游 500 直接失败并返回 502', failOnly.status === 502 && mockUpstreamCalls.length === 1, JSON.stringify({ status: failOnly.status, calls: mockUpstreamCalls.length }))
+  const badRetries = await api('PATCH', '/api/routing', { retries: 9 })
+  check('非法 retries 返回 400', badRetries.status === 400 && badRetries.json?.error === 'invalid_input', JSON.stringify(badRetries.json).slice(0, 160))
+  const badFallback = await api('PATCH', '/api/routing', { fallbackModels: ['nope-model'] })
+  check('回退模型不可用返回 400 model_not_found', badFallback.status === 400 && badFallback.json?.error === 'model_not_found', JSON.stringify(badFallback.json).slice(0, 200))
+
+  mockUpstreamCalls.length = 0
+  const retryOn = await api('PATCH', '/api/routing', { retries: 1, fallbackEnabled: false, fallbackModels: [] })
+  const retryCall = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: 'trigger-500 重试' }] }, auth)
+  const logsAfterRetry = await api('GET', '/api/gateway')
+  const retryLog = (logsAfterRetry.json?.logs || []).find((log) => log.modelRequested === 'mock-chat' && log.status === 'error' && log.httpStatus === 502 && log.attempts === 2)
+  check('开启 retries=1 后 5xx 重试一次（上游收到 2 次请求并记录 attempts=2）', retryCall.status === 502 && retryOn.status === 200 && mockUpstreamCalls.length === 2 && Boolean(retryLog), JSON.stringify({ status: retryCall.status, calls: mockUpstreamCalls.length }).slice(0, 240))
+
+  mockUpstreamCalls.length = 0
+  const fbOn = await api('PATCH', '/api/routing', { retries: 1, fallbackEnabled: true, fallbackModels: ['gemini-mock'] })
+  const fbCall = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: 'trigger-500 回退' }] }, auth)
+  const logsAfterFb = await api('GET', '/api/gateway')
+  const fbLog = (logsAfterFb.json?.logs || [])[0]
+  check(
+    '主模型重试后仍失败时回退到 gemini-mock（响应成功、日志 fallbackUsed / attempts / 实际模型）',
+    fbOn.status === 200 &&
+      fbCall.status === 200 &&
+      fbCall.json?.choices?.[0]?.message?.content === 'Gemini 回复' &&
+      mockUpstreamCalls.length === 2 &&
+      fbLog?.status === 'success' &&
+      fbLog?.fallbackUsed === true &&
+      fbLog?.attempts === 3 &&
+      fbLog?.modelResolved === 'gemini-mock' &&
+      String(fbLog?.providerName || '').startsWith('Smoke Gemini') &&
+      fbLog?.modelRequested === 'mock-chat',
+    JSON.stringify({ status: fbCall.status, calls: mockUpstreamCalls.length, log: fbLog }).slice(0, 460)
+  )
+  const fbAnthropic = await api('POST', '/v1/messages', { model: 'mock-chat', max_tokens: 64, messages: [{ role: 'user', content: 'trigger-500 回退' }] }, auth)
+  check('/v1/messages 同样走重试 + 回退链路', fbAnthropic.status === 200 && fbAnthropic.json?.content?.[0]?.text === 'Gemini 回复', JSON.stringify(fbAnthropic.json).slice(0, 260))
+  const unknownWithFb = await api('POST', '/v1/chat/completions', { model: 'nope-model', messages: [{ role: 'user', content: 'hi' }] }, auth)
+  check('主模型解析失败（未知模型）不会触发回退，直接返回 404', unknownWithFb.status === 404 && unknownWithFb.json?.error?.code === 'model_not_found', JSON.stringify(unknownWithFb.json).slice(0, 200))
+  await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: false, fallbackModels: [] })
+
+  // Quotas
+  const qKeyRes = await api('POST', '/api/gateway/keys', { name: `smoke-quota-${SUFFIX}` })
+  const qKey = qKeyRes.json?.key
+  const qInfo = qKeyRes.json?.keyInfo
+  if (qInfo?.id) created.keys.push(qInfo.id)
+  const qAuth = { Authorization: `Bearer ${qKey}` }
+  const qPatch = await api('PATCH', `/api/gateway/keys/${qInfo.id}`, { limits: { dailyRequests: 2, monthlyTokens: 1000 } })
+  check(
+    'PATCH 密钥 limits 设置每日请求与每月 Token 配额',
+    qPatch.status === 200 && qPatch.json?.keyInfo?.limits?.dailyRequests === 2 && qPatch.json?.keyInfo?.limits?.monthlyTokens === 1000 && qPatch.json?.keyInfo?.quotaUsage?.dayRequests === 0,
+    JSON.stringify(qPatch.json?.keyInfo).slice(0, 260)
+  )
+  const qBad = await api('PATCH', `/api/gateway/keys/${qInfo.id}`, { limits: { dailyRequests: -5 } })
+  check('非法配额返回 400', qBad.status === 400 && qBad.json?.error === 'invalid_input')
+  const q1 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '配额 1' }] }, qAuth)
+  const q2 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '配额 2' }] }, qAuth)
+  const q3 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '配额 3' }] }, qAuth)
+  check(
+    '超过每日请求配额后返回 429 quota_exceeded',
+    q1.status === 200 && q2.status === 200 && q3.status === 429 && q3.json?.error?.code === 'quota_exceeded' && /配额/.test(q3.json?.error?.message || ''),
+    JSON.stringify({ s1: q1.status, s2: q2.status, s3: q3.status, err: q3.json?.error }).slice(0, 320)
+  )
+  const qState = await api('GET', '/api/gateway')
+  const qKeyInfo = qState.json?.keys?.find((item) => item.id === qInfo.id)
+  check('密钥配额用量实时统计（dayRequests=2、monthTokens=24）且 429 请求不计入', qKeyInfo?.quotaUsage?.dayRequests === 2 && qKeyInfo?.quotaUsage?.monthTokens === 24, JSON.stringify(qKeyInfo?.quotaUsage))
+  await api('PATCH', `/api/gateway/keys/${qInfo.id}`, { limits: { dailyRequests: 0, monthlyTokens: 24 } })
+  const q4 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '配额 月度' }] }, qAuth)
+  check('超过每月 Token 配额返回 429（提示 Token 配额）', q4.status === 429 && q4.json?.error?.code === 'quota_exceeded' && /Token/.test(q4.json?.error?.message || ''), JSON.stringify(q4.json?.error).slice(0, 260))
+  const qLimits = await api('PATCH', `/api/gateway/keys/${qInfo.id}`, { limits: { dailyRequests: 0, monthlyTokens: 0 } })
+  const q5 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '配额 解除' }] }, qAuth)
+  check('清除配额（0 / null）后恢复调用', qLimits.status === 200 && !qLimits.json?.keyInfo?.limits && q5.status === 200, JSON.stringify({ limits: qLimits.json?.keyInfo?.limits, status: q5.status }))
+
+  // Usage dashboard & pricing
+  const usage0 = await api('GET', '/api/usage')
+  const chatBucket = (usage0.json?.byModel || []).find((item) => item.model === `${openaiProvider.id}:mock-chat`)
+  const nowDate = new Date()
+  const pad2 = (value) => String(value).padStart(2, '0')
+  const todayKey = `${nowDate.getFullYear()}-${pad2(nowDate.getMonth() + 1)}-${pad2(nowDate.getDate())}`
+  check(
+    'GET /api/usage 返回累计请求 / Token、按模型与按日统计',
+    usage0.status === 200 &&
+      usage0.json?.totals?.requests > 10 &&
+      usage0.json?.totals?.promptTokens > 0 &&
+      Boolean(chatBucket) &&
+      chatBucket.requests >= 2 &&
+      chatBucket.promptTokens > 0 &&
+      (usage0.json?.byDay || []).some((item) => item.day === todayKey && item.requests > 0) &&
+      typeof usage0.json?.cost === 'number',
+    JSON.stringify({ totals: usage0.json?.totals, chat: chatBucket }).slice(0, 340)
+  )
+  const pricePatch = await api('PATCH', '/api/routing', { pricingCurrency: 'USD', pricing: [{ model: 'mock-chat', inputPer1M: 1000, outputPer1M: 2000 }] })
+  const usage1 = await api('GET', '/api/usage')
+  const pricedBucket = (usage1.json?.byModel || []).find((item) => item.model === `${openaiProvider.id}:mock-chat`)
+  const expectedCost = Math.round((((chatBucket?.promptTokens || 0) / 1e6) * 1000 + ((chatBucket?.completionTokens || 0) / 1e6) * 2000) * 1e5) / 1e5
+  check(
+    '配置模型单价后用量看板计算费用（输入 / 输出每百万 Token）',
+    pricePatch.status === 200 && pricedBucket?.cost > 0 && usage1.json?.cost > 0 && Math.abs(pricedBucket.cost - expectedCost) < 0.0002 && usage1.json?.currency === 'USD',
+    JSON.stringify({ cost: pricedBucket?.cost, expectedCost }).slice(0, 220)
+  )
+  const priceClear = await api('PATCH', '/api/routing', { pricing: [], pricingCurrency: 'USD' })
+  check('清空单价配置后费用归零', priceClear.status === 200 && priceClear.json?.settings?.pricing?.length === 0, JSON.stringify(priceClear.json?.settings?.pricing))
+
+  // Overview & audit
+  const overview = await api('GET', '/api/overview')
+  check(
+    'GET /api/overview 汇总各服务计数、用量与最近审计',
+    overview.status === 200 &&
+      overview.json?.counts?.providers >= 1 &&
+      overview.json?.counts?.enabledModels >= 5 &&
+      overview.json?.counts?.gatewayEnabled === true &&
+      overview.json?.counts?.aliases === 0 &&
+      overview.json?.counts?.skills >= 1 &&
+      typeof overview.json?.counts?.mcpServers === 'number' &&
+      typeof overview.json?.counts?.knowledgeChunks === 'number' &&
+      overview.json?.usage?.totals?.requests > 0 &&
+      Array.isArray(overview.json?.audit),
+    JSON.stringify(overview.json?.counts).slice(0, 320)
+  )
+  const audit = await api('GET', '/api/audit')
+  const auditLogs = audit.json?.logs || []
+  check(
+    '管理写操作写入审计日志（操作者、路径、状态；未授权的写请求也会记录）',
+    audit.status === 200 &&
+      auditLogs.some((log) => log.method === 'POST' && log.path === '/api/aliases' && log.ok === true && log.actor === 'admin-token') &&
+      auditLogs.some((log) => log.method === 'PATCH' && log.path.startsWith('/api/gateway/keys/') && log.ok === true) &&
+      auditLogs.some((log) => log.method === 'POST' && log.path === '/api/gateway/keys' && log.ok === false && log.status === 401 && log.actor === 'anonymous'),
+    JSON.stringify(auditLogs.slice(0, 3).map((log) => [log.method, log.path, log.status, log.actor])).slice(0, 320)
+  )
+  const cleared = await api('DELETE', '/api/audit/logs')
+  const auditAfter = await api('GET', '/api/audit')
+  check(
+    'DELETE /api/audit/logs 清空审计日志（仅保留本次清空操作自身）',
+    cleared.status === 200 && (auditAfter.json?.logs || []).every((log) => log.method === 'DELETE' && log.path === '/api/audit/logs') && (auditAfter.json?.logs || []).length <= 1,
+    JSON.stringify({ cleared: cleared.status, after: auditAfter.json?.logs }).slice(0, 260)
+  )
+}
+
+// ---------------------------------------------------------------------------
+// P3 extras: PDF extraction, IM channels, Mini Apps, backup / WebDAV
+// ---------------------------------------------------------------------------
+
+async function testPdfExtract(key) {
+  section('PDF 文本层提取')
+  const pdf = makePdf('Hello PDF Cherry')
+  const ok = await api('POST', '/v1/documents/extract', { filename: 'sample.pdf', content_base64: pdf.toString('base64') }, { Authorization: `Bearer ${key}` })
+  check(
+    'POST /v1/documents/extract 解析 PDF 文本层（pdfjs-dist）',
+    ok.status === 200 && ok.json?.format === 'pdf' && String(ok.json?.text || '').includes('Hello PDF Cherry') && ok.json?.chars === ok.json?.text?.length,
+    JSON.stringify(ok.json).slice(0, 280)
+  )
+  const bad = await api('POST', '/api/documents/extract', { filename: 'broken.pdf', content_base64: Buffer.from('this is not a pdf').toString('base64') })
+  check('损坏的 PDF 返回 400 invalid_document', bad.status === 400 && bad.json?.error === 'invalid_document', JSON.stringify(bad.json).slice(0, 240))
+
+  const png = makeOcrPng('Hello OCR 2026')
+  const imgOk = await api('POST', '/v1/documents/extract', { filename: 'note.png', content_base64: png.toString('base64'), ocr_lang: 'eng' }, { Authorization: `Bearer ${key}` })
+  check(
+    'POST /v1/documents/extract 对图片执行 OCR（PNG → 英文文本）',
+    imgOk.status === 200 && imgOk.json?.format === 'image' && imgOk.json?.ocr === true && String(imgOk.json?.text || '').includes('Hello OCR 2026') && imgOk.json?.chars === imgOk.json?.text?.length,
+    JSON.stringify(imgOk.json).slice(0, 280)
+  )
+  const multiLang = await api('POST', '/api/documents/extract', { filename: 'note.png', content_base64: png.toString('base64'), ocrLang: 'eng+chi_sim' })
+  check(
+    '多语言 OCR（eng+chi_sim）可同时加载并识别英文',
+    multiLang.status === 200 && multiLang.json?.ocr === true && /Hello\s+OCR\s+2026/i.test(multiLang.json?.text || ''),
+    JSON.stringify(multiLang.json).slice(0, 240)
+  )
+  const scanned = makeScannedPdf('Scanned OCR PDF 2026')
+  const scanRes = await api('POST', '/api/documents/extract', { filename: 'scan.pdf', content_base64: scanned.toString('base64'), ocrLang: 'eng' })
+  check(
+    '扫描版 PDF（无文本层）自动栅格化并 OCR',
+    scanRes.status === 200 && scanRes.json?.format === 'pdf' && scanRes.json?.ocr === true && scanRes.json?.pageCount === 1 && /Scanned\s+OCR\s+PDF\s+2026/i.test(scanRes.json?.text || ''),
+    JSON.stringify(scanRes.json).slice(0, 280)
+  )
+  const badLang = await api('POST', '/api/documents/extract', { filename: 'note.png', content_base64: png.toString('base64'), ocrLang: 'klingon' })
+  check('不支持的 OCR 语言返回 400 unsupported_ocr_language', badLang.status === 400 && badLang.json?.error === 'unsupported_ocr_language', JSON.stringify(badLang.json).slice(0, 220))
+}
+
+async function testChannels(mockUrl) {
+  section('IM 双向频道（Webhook / Telegram）')
+  const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms))
+  const st0 = await api('GET', '/api/channels')
+  check('GET /api/channels 初始为空', st0.status === 200 && Array.isArray(st0.json?.channels) && st0.json.channels.length === 0, JSON.stringify(st0.json).slice(0, 160))
+  const noName = await api('POST', '/api/channels', { type: 'webhook', model: 'mock-chat' })
+  check('频道名称为空返回 400', noName.status === 400, JSON.stringify(noName.json).slice(0, 160))
+  const noToken = await api('POST', '/api/channels', { name: `tg-no-token-${SUFFIX}`, type: 'telegram', model: 'mock-chat' })
+  check('Telegram 频道缺少 Bot Token 返回 400 invalid_input', noToken.status === 400 && noToken.json?.error === 'invalid_input', JSON.stringify(noToken.json).slice(0, 200))
+  const badModel = await api('POST', '/api/channels', { name: `bad-model-${SUFFIX}`, type: 'webhook', model: 'nope-model' })
+  check('频道模型不可用返回 400 model_not_found', badModel.status === 400 && badModel.json?.error === 'model_not_found', JSON.stringify(badModel.json).slice(0, 200))
+
+  const hookName = `webhook-${SUFFIX}`
+  const hookCreated = await api('POST', '/api/channels', { name: hookName, type: 'webhook', model: 'mock-chat', systemPrompt: '你是 IM 助手。', enabled: true })
+  const hookCh = hookCreated.json?.channels?.find((c) => c.name === hookName)
+  if (hookCh?.id) created.channels.push(hookCh.id)
+  check('POST /api/channels 创建 Webhook 频道（令牌 + 系统提示词）', hookCreated.status === 201 && /^ch_/.test(hookCh?.id || '') && /^cht_/.test(hookCh?.webhookToken || '') && hookCh?.type === 'webhook' && hookCh?.messageCount === 0, JSON.stringify(hookCreated.json).slice(0, 320))
+
+  const m1 = await api('POST', `/channels/${hookCh.webhookToken}/message`, { text: '你好，频道', sessionId: 's1' })
+  check('POST /channels/:token/message 调模型并返回回复', m1.status === 200 && m1.json?.ok === true && m1.json?.sessionId === 's1' && m1.json?.reply?.includes('Mock 回复') && m1.json?.reply?.includes('你是 IM 助手') && m1.json?.reply?.includes('你好，频道'), JSON.stringify(m1.json).slice(0, 320))
+  const m2 = await api('POST', `/channels/${hookCh.webhookToken}/message`, { text: '第二轮追问', sessionId: 's1' })
+  check('同一 sessionId 复用历史上下文', m2.status === 200 && m2.json?.reply?.includes('第二轮追问') && m2.json?.reply?.includes('你好，频道'), String(m2.json?.reply || '').slice(0, 240))
+  const m3 = await api('POST', `/channels/${hookCh.webhookToken}/message`, { text: '全新的会话', sessionId: 's2' })
+  check('不同 sessionId 之间上下文隔离', m3.status === 200 && m3.json?.reply?.includes('全新的会话') && !m3.json?.reply?.includes('第二轮追问'), String(m3.json?.reply || '').slice(0, 240))
+  const stateAfter = await api('GET', '/api/channels')
+  const hookView = stateAfter.json?.channels?.find((c) => c.id === hookCh.id)
+  check('频道累计消息数、最近回复与时间更新', hookView?.messageCount === 3 && Boolean(hookView?.lastMessageAt) && String(hookView?.lastReply || '').includes('Mock 回复') && !hookView?.lastError, JSON.stringify({ count: hookView?.messageCount, reply: hookView?.lastReply }).slice(0, 240))
+
+  const badToken = await api('POST', '/channels/cht_not-a-real-token/message', { text: 'hi' })
+  check('无效频道令牌返回 404 invalid_channel_token', badToken.status === 404 && badToken.json?.error === 'invalid_channel_token', JSON.stringify(badToken.json).slice(0, 200))
+  const emptyText = await api('POST', `/channels/${hookCh.webhookToken}/message`, { text: '   ' })
+  check('空消息返回 400 invalid_input', emptyText.status === 400 && emptyText.json?.error === 'invalid_input', JSON.stringify(emptyText.json).slice(0, 200))
+  await api('PATCH', `/api/channels/${hookCh.id}`, { enabled: false })
+  const disabledRes = await api('POST', `/channels/${hookCh.webhookToken}/message`, { text: '停用后' })
+  check('停用的频道返回 403 channel_disabled', disabledRes.status === 403 && disabledRes.json?.error === 'channel_disabled', JSON.stringify(disabledRes.json).slice(0, 200))
+  await api('PATCH', `/api/channels/${hookCh.id}`, { enabled: true })
+
+  // Telegram polling via mock Bot API
+  mockTelegram.updates.push({ update_id: 1001, message: { chat: { id: 42 }, text: '你好 Telegram' } })
+  const tgName = `telegram-${SUFFIX}`
+  const tgCreated = await api('POST', '/api/channels', { name: tgName, type: 'telegram', botToken: 'test-bot-token', apiBaseUrl: `${mockUrl}/telegram`, model: 'mock-chat', systemPrompt: 'TG 助手', enabled: true })
+  const tgCh = tgCreated.json?.channels?.find((c) => c.name === tgName)
+  if (tgCh?.id) created.channels.push(tgCh.id)
+  check('POST /api/channels 创建 Telegram 频道并开始轮询', tgCreated.status === 201 && tgCh?.type === 'telegram' && tgCh?.telegram?.botToken === 'test-bot-token' && tgCh?.telegram?.apiBaseUrl === `${mockUrl}/telegram` && tgCh?.status === 'polling', JSON.stringify(tgCh).slice(0, 300))
+  let sent = null
+  let tgView = null
+  for (let i = 0; i < 40; i++) {
+    await wait(100)
+    if (mockTelegram.sent.length === 0) continue
+    const st = await api('GET', '/api/channels')
+    tgView = st.json?.channels?.find((c) => c.id === tgCh.id)
+    if (tgView?.messageCount >= 1) {
+      sent = mockTelegram.sent[0]
+      break
+    }
+  }
+  check(
+    'Telegram 轮询收到消息 → 调模型 → sendMessage 回复并更新频道状态',
+    Boolean(sent) && sent.chat_id === 42 && String(sent.text || '').includes('Mock 回复') && String(sent.text || '').includes('你好 Telegram') && String(sent.text || '').includes('TG 助手') && tgView?.messageCount >= 1 && Boolean(tgView?.lastMessageAt) && !tgView?.lastError && tgView?.status === 'polling',
+    JSON.stringify({ sent, tgView }).slice(0, 420)
+  )
+  await api('PATCH', `/api/channels/${tgCh.id}`, { enabled: false, systemPrompt: 'TG 助手（更新）' })
+  const tgStopped = (await api('GET', '/api/channels')).json?.channels?.find((c) => c.id === tgCh.id)
+  check('停用 Telegram 频道后停止轮询并保存修改', tgStopped?.enabled === false && tgStopped?.status === 'idle' && tgStopped?.systemPrompt === 'TG 助手（更新）', JSON.stringify({ enabled: tgStopped?.enabled, status: tgStopped?.status }).slice(0, 160))
+
+  const gw = await api('GET', '/api/gateway')
+  const channelLogs = (gw.json?.logs || []).filter((log) => String(log.keyName || '').includes(hookName))
+  check(
+    '频道模型调用写入 /v1 网关日志（keyName 含频道名）',
+    gw.status === 200 && channelLogs.length >= 3 && channelLogs.every((log) => log.modelRequested === 'mock-chat' && log.status === 'success'),
+    JSON.stringify({ total: channelLogs.length, sample: channelLogs[0] }).slice(0, 320)
+  )
+}
+
+async function testMiniApps() {
+  section('Mini Apps（沙箱托管）')
+  const st0 = await api('GET', '/api/apps')
+  check('GET /api/apps 初始为空且默认启用', st0.status === 200 && st0.json?.enabled === true && st0.json?.apps?.length === 0, JSON.stringify(st0.json).slice(0, 160))
+  const badHtml = await api('POST', '/api/apps', { name: `no-html-${SUFFIX}`, html: '   ' })
+  check('HTML 为空返回 400 invalid_input', badHtml.status === 400 && badHtml.json?.error === 'invalid_input', JSON.stringify(badHtml.json).slice(0, 160))
+  const appName = `Chat 小工具 ${SUFFIX}`
+  const html1 = '<!doctype html><html><head><title>Mini</title></head><body><h1>Hello Mini App</h1><script>window.__x = 1</script></body></html>'
+  const c1 = await api('POST', '/api/apps', { name: appName, description: '简单聊天页面', html: html1 })
+  const app1 = c1.json?.apps?.find((a) => a.name === appName)
+  if (app1?.id) created.apps.push(app1.id)
+  check('POST /api/apps 创建 Mini App（slug 取名称 ASCII 部分）', c1.status === 201 && /^app_/.test(app1?.id || '') && app1?.slug === `chat-${SUFFIX}` && app1?.enabled === true && app1?.description === '简单聊天页面', JSON.stringify(c1.json).slice(0, 280))
+  const dup = await api('POST', '/api/apps', { name: appName, html: '<html></html>' })
+  check('同名 Mini App 返回 409 already_exists', dup.status === 409 && dup.json?.error === 'already_exists', JSON.stringify(dup.json).slice(0, 160))
+  const pub = await api('GET', `/apps/${app1.slug}`)
+  check(
+    'GET /apps/:slug 公开返回 HTML 并带 CSP sandbox（不含 allow-same-origin）',
+    pub.status === 200 && /text\/html/.test(pub.headers.get('content-type') || '') && pub.text.includes('Hello Mini App') && /sandbox/.test(pub.headers.get('content-security-policy') || '') && !/allow-same-origin/.test(pub.headers.get('content-security-policy') || ''),
+    JSON.stringify({ status: pub.status, csp: pub.headers.get('content-security-policy') }).slice(0, 240)
+  )
+  const patch = await api('PATCH', `/api/apps/${app1.id}`, { description: '更新后的描述' })
+  const app1b = patch.json?.apps?.find((a) => a.id === app1.id)
+  check('PATCH /api/apps/:id 更新描述并保持 slug', patch.status === 200 && app1b?.description === '更新后的描述' && app1b?.slug === app1.slug, JSON.stringify(app1b).slice(0, 220))
+  const off = await api('PATCH', '/api/apps', { enabled: false })
+  const offPub = await api('GET', `/apps/${app1.slug}`)
+  check('停用 Mini Apps 后公开地址返回 404', off.status === 200 && off.json?.enabled === false && offPub.status === 404)
+  await api('PATCH', '/api/apps', { enabled: true })
+  const name2 = `Release Notes ${SUFFIX}`
+  const c2 = await api('POST', '/api/apps', { name: name2, html: '<html><body>v2</body></html>', enabled: false })
+  const app2 = c2.json?.apps?.find((a) => a.name === name2)
+  if (app2?.id) created.apps.push(app2.id)
+  const disabledPub = await api('GET', `/apps/${app2.slug}`)
+  const del = await api('DELETE', `/api/apps/${app2.id}`)
+  created.apps = created.apps.filter((id) => id !== app2.id)
+  check('停用的单个 Mini App 不可公开访问；删除后列表移除', c2.status === 201 && app2?.slug === `release-notes-${SUFFIX}` && disabledPub.status === 404 && del.status === 200 && !del.json?.apps?.some((a) => a.id === app2.id))
+  const unknown = await api('GET', '/apps/no-such-app')
+  check('不存在的 Mini App 返回 404', unknown.status === 404)
+  const noAdmin = await api('POST', '/api/apps', { name: 'x', html: '<html></html>' }, {}, { noAdmin: true })
+  check('未带管理员令牌创建 Mini App 返回 401', noAdmin.status === 401 && noAdmin.json?.error === 'admin_auth_required')
+}
+
+async function testBackup(mockUrl) {
+  section('备份 / 恢复与 WebDAV')
+  const b0 = await api('GET', '/api/backup')
+  check('GET /api/backup 初始未配置 WebDAV', b0.status === 200 && b0.json?.webdav?.configured === false && b0.json?.lastBackupAt === null, JSON.stringify(b0.json).slice(0, 200))
+  const badUrl = await api('PATCH', '/api/backup', { webdav: { url: 'ftp://bad' } })
+  check('非法 WebDAV 地址返回 400', badUrl.status === 400 && badUrl.json?.error === 'invalid_input', JSON.stringify(badUrl.json).slice(0, 200))
+  const badFile = await api('PATCH', '/api/backup', { webdav: { filename: '../evil.json' } })
+  check('非法备份文件名返回 400', badFile.status === 400, JSON.stringify(badFile.json).slice(0, 180))
+  const cfg = await api('PATCH', '/api/backup', { webdav: { url: `${mockUrl}/webdav`, username: 'dav-user', password: 'dav-pass', filename: 'cherry-studio-web-backup.json' } })
+  check('PATCH /api/backup 保存 WebDAV 配置（不回显密码）', cfg.status === 200 && cfg.json?.webdav?.configured === true && cfg.json?.webdav?.hasPassword === true && cfg.json?.webdav?.url === `${mockUrl}/webdav` && cfg.json?.webdav?.password === undefined, JSON.stringify(cfg.json).slice(0, 260))
+
+  const exported = await api('GET', '/api/backup/export')
+  const snapshot = exported.json
+  check(
+    'GET /api/backup/export 返回完整快照（含明文密钥，供离线保存）',
+    exported.status === 200 &&
+      snapshot?.format === 'cherry-studio-web-backup' &&
+      snapshot?.version === 1 &&
+      Array.isArray(snapshot?.data?.providers) &&
+      snapshot.data.providers.some((p) => p.apiKey === 'test-key') &&
+      Array.isArray(snapshot?.data?.gateway?.keys) &&
+      Array.isArray(snapshot?.data?.gateway?.logs) &&
+      snapshot.data.gateway.logs.length > 0 &&
+      Array.isArray(snapshot?.data?.tasks) &&
+      Array.isArray(snapshot?.data?.channels) &&
+      Array.isArray(snapshot?.data?.miniApps?.apps) &&
+      Array.isArray(snapshot?.data?.governance?.aliases),
+    JSON.stringify({ format: snapshot?.format, providers: snapshot?.data?.providers?.length, keys: snapshot?.data?.gateway?.keys?.length }).slice(0, 260)
+  )
+
+  const upload = await api('POST', '/api/backup/webdav/upload')
+  const b1 = await api('GET', '/api/backup')
+  check('POST /api/backup/webdav/upload 上传到 WebDAV 并记录时间与结果', upload.status === 200 && upload.json?.ok === true && upload.json?.status === 201 && /已上传/.test(upload.json?.message || '') && Boolean(b1.json?.lastBackupAt) && b1.json?.lastBackupResult?.ok === true && mockWebdavFile.includes('cherry-studio-web-backup'), JSON.stringify(upload.json).slice(0, 240))
+
+  // Mutate state after the backup, then restore from WebDAV and verify the mutation is gone.
+  const tempAlias = `backup-temp-${SUFFIX}`
+  const addTemp = await api('POST', '/api/aliases', { alias: tempAlias, target: 'mock-chat' })
+  check('备份后新增临时别名', addTemp.status === 201 && addTemp.json?.aliases?.some((a) => a.alias === tempAlias))
+  const restore = await api('POST', '/api/backup/webdav/download')
+  const routingAfter = await api('GET', '/api/routing')
+  const b2 = await api('GET', '/api/backup')
+  check(
+    'POST /api/backup/webdav/download 恢复快照（临时别名被移除、其余配置保留、记录恢复时间）',
+    restore.status === 200 &&
+      restore.json?.ok === true &&
+      Boolean(restore.json?.restored) &&
+      restore.json.restored.providers >= 1 &&
+      restore.json.restored.channels >= 1 &&
+      !(routingAfter.json?.aliases || []).some((a) => a.alias === tempAlias) &&
+      Boolean(b2.json?.lastRestoreAt),
+    JSON.stringify({ restore: restore.json?.restored, aliases: routingAfter.json?.aliases?.map((a) => a.alias) }).slice(0, 360)
+  )
+
+  const badImport = await api('POST', '/api/backup/import', { snapshot: { format: 'other', version: 1, data: {} } })
+  check('非法备份快照导入返回 400 invalid_backup', badImport.status === 400 && badImport.json?.error === 'invalid_backup', JSON.stringify(badImport.json).slice(0, 200))
+  const snapshot2 = (await api('GET', '/api/backup/export')).json
+  const logsBeforeImport = snapshot2?.data?.gateway?.logs?.length || 0
+  await api('DELETE', '/api/gateway/logs')
+  await api('POST', '/api/aliases', { alias: tempAlias, target: 'mock-chat' })
+  const directImport = await api('POST', '/api/backup/import', { snapshot: snapshot2 })
+  const routingAfterImport = await api('GET', '/api/routing')
+  const gatewayAfterImport = await api('GET', '/api/gateway')
+  check(
+    'POST /api/backup/import 直接导入快照恢复配置与网关对话日志',
+    directImport.status === 200 &&
+      directImport.json?.ok === true &&
+      directImport.json?.restored?.gatewayKeys >= 1 &&
+      !(routingAfterImport.json?.aliases || []).some((a) => a.alias === tempAlias) &&
+      logsBeforeImport > 0 &&
+      (gatewayAfterImport.json?.logs?.length || 0) === logsBeforeImport,
+    JSON.stringify({ restored: directImport.json?.restored, logsBeforeImport, logsAfter: gatewayAfterImport.json?.logs?.length }).slice(0, 300)
+  )
+
+  const cleared = await api('PATCH', '/api/backup', { webdav: { url: '' } })
+  check('清空 WebDAV 地址后回到未配置状态', cleared.status === 200 && cleared.json?.webdav?.configured === false, JSON.stringify(cleared.json?.webdav).slice(0, 200))
+}
+
+async function cleanup() {
+  section('清理测试数据')
+  for (const id of created.tasks) await api('DELETE', `/api/tasks/${id}`)
+  for (const id of created.prompts) await api('DELETE', `/api/prompts/${id}`)
+  for (const id of created.skills) await api('DELETE', `/api/skills/${id}`)
+  for (const id of created.channels) await api('DELETE', `/api/channels/${id}`)
+  for (const id of created.apps) await api('DELETE', `/api/apps/${id}`)
+  for (const id of created.aliasIds) await api('DELETE', `/api/aliases/${id}`)
+  for (const id of created.memory.ids) await api('DELETE', `/api/memory/records/${id}`)
+  for (const id of created.mcp) await api('DELETE', `/api/mcp/servers/${id}`)
+  for (const id of created.knowledgeBases) await api('DELETE', `/api/knowledge/bases/${id}`)
+  if (created.knowledge.prevEmbeddingModel !== null) {
+    await api('PATCH', '/api/knowledge', { embeddingModel: created.knowledge.prevEmbeddingModel })
+  }
+  for (const id of created.providers) await api('DELETE', `/api/providers/${id}`)
+  for (const id of created.keys) await api('DELETE', `/api/gateway/keys/${id}`)
+  const logs = await api('DELETE', '/api/gateway/logs')
+  const providers = await api('GET', '/api/providers')
+  const servers = await api('GET', '/api/mcp/servers')
+  const gw = await api('GET', '/api/gateway')
+  check(
+    '测试数据已清理',
+    logs.status === 200 &&
+      !(providers.json?.providers || []).some((p) => created.providers.includes(p.id)) &&
+      !(servers.json?.servers || []).some((s) => created.mcp.includes(s.id)) &&
+      !(gw.json?.keys || []).some((k) => created.keys.includes(k.id))
+  )
+}
+
+function getFreePort() {
+  return new Promise((resolvePort, reject) => {
+    const probe = createServer()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address()
+      probe.close(() => resolvePort(port))
+    })
+  })
+}
+
+async function startOwnServer(adminToken) {
+  const port = await getFreePort()
+  const dataDir = mkdtempSync(join(tmpdir(), 'csw-smoke-'))
+  const child = spawn(process.execPath, [resolve(PROJECT_ROOT, 'node_modules/tsx/dist/cli.mjs'), 'server/index.ts'], {
+    cwd: PROJECT_ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      CHERRY_WEB_DATA_DIR: dataDir,
+      NODE_ENV: 'development',
+      WEB_TOOLS_ALLOW_PRIVATE: '1',
+      TASK_TICK_MS: '150',
+      CHANNEL_POLL_MS: '100',
+      ...(adminToken ? { CHERRY_WEB_ADMIN_TOKEN: adminToken } : {})
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true
+  })
+  let output = ''
+  child.stdout.on('data', (chunk) => (output = (output + chunk).slice(-4000)))
+  child.stderr.on('data', (chunk) => (output = (output + chunk).slice(-4000)))
+  return { port, dataDir, child, getOutput: () => output }
+}
+
+async function main() {
+  let own = null
+  if (!BASE) {
+    if (!ADMIN_TOKEN) ADMIN_TOKEN = `smoke-admin-${SUFFIX}`
+    own = await startOwnServer(ADMIN_TOKEN)
+    BASE = `http://127.0.0.1:${own.port}`
+  }
+  console.log(`\nCherry Studio Web 冒烟测试 → ${BASE}${own ? '（已自动启动独立后端与临时数据目录）' : ''}`)
+  const ready = await waitForServer()
+  if (!ready) {
+    console.error('\n后端启动失败或无法连接。' + (own ? `\n--- server output ---\n${own.getOutput()}` : '请先启动服务（pnpm dev:server 或 pnpm start）。') + '\n')
+    if (own) {
+      own.child.kill()
+      rmSync(own.dataDir, { recursive: true, force: true })
+    }
+    process.exit(1)
+  }
+  const { server: mockServer, url: mockUrl } = await mockUpstream()
+  try {
+    await testAdminAuth()
+    await testCatalog()
+    const providers = await testProviders(mockUrl)
+    const gatewayKeys = await testGateway(mockUrl, providers)
+    await testAnthropicMessages(gatewayKeys.key)
+    await testMcp()
+    await testMcpGateway(gatewayKeys.key, gatewayKeys.keyInfo, mockUrl)
+    await testKnowledge(gatewayKeys.key, providers.openaiProvider)
+    await testMemory(gatewayKeys.key)
+    await testTasks(mockUrl)
+    await testMediaRerank(gatewayKeys.key, providers.openaiProvider)
+    await testDocExtract(gatewayKeys.key)
+    await testPromptLibrary(gatewayKeys.key)
+    await testWebhookFormats(mockUrl)
+    await testResponses(gatewayKeys.key)
+    await testSkills(gatewayKeys.key)
+    await testToolPermissions(gatewayKeys.key)
+    await testGovernance(gatewayKeys.key, gatewayKeys.keyInfo, providers.openaiProvider)
+    await testPdfExtract(gatewayKeys.key)
+    await testChannels(mockUrl)
+    await testMiniApps()
+    await testBackup(mockUrl)
+  } catch (error) {
+    failed++
+    failures.push(`uncaught: ${error?.stack || error}`)
+    console.error('\n测试执行异常：', error)
+  } finally {
+    await cleanup()
+    await waitForClose(mockServer)
+    if (own) {
+      await new Promise((resolveExit) => {
+        own.child.once('exit', resolveExit)
+        own.child.kill()
+        setTimeout(resolveExit, 3000)
+      })
+      try {
+        rmSync(own.dataDir, { recursive: true, force: true })
+      } catch {
+        // temp dir cleanup is best-effort
+      }
+    }
+  }
+  console.log(`\n结果：${passed} 通过，${failed} 失败`)
+  if (failed) {
+    if (own) console.log(`\n--- server output (tail) ---\n${own.getOutput()}`)
+    console.log('失败项：\n - ' + failures.join('\n - '))
+    process.exit(1)
+  }
+}
+
+main()

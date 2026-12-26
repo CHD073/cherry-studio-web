@@ -1,0 +1,683 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type {
+  AuditLogEntry,
+  BackupState,
+  ChannelRecord,
+  GatewayLog,
+  KnowledgeBase,
+  KnowledgeChunk,
+  KnowledgeDocument,
+  McpGatewayLog,
+  McpKeyAccess,
+  McpServerConfig,
+  McpTransport,
+  MemoryRecord,
+  MiniAppRecord,
+  ModelAlias,
+  ModelConfig,
+  PromptTemplate,
+  Protocol,
+  ProviderConfig,
+  RoutingSettings,
+  ScheduledTask,
+  SkillRecord,
+  SkillsState,
+  TaskRun,
+  UsageBucket,
+  WebSearchProvider,
+  WebToolsConfig
+} from '../shared/types'
+import { DATA_DIR, decryptSecret, encryptSecret } from './security'
+
+export interface GatewayKeyRecord {
+  id: string
+  name: string
+  prefix: string
+  keyHash: string
+  enabled: boolean
+  createdAt: string
+  lastUsedAt?: string | null
+  requestCount: number
+  /** MCP gateway scope; legacy records without it are treated as `all`. */
+  mcpAccess?: McpKeyAccess
+  mcpRequestCount?: number
+  mcpLastUsedAt?: string | null
+  /** Optional MCP tool allowlist (exposed tool names); undefined = unrestricted. */
+  mcpTools?: string[]
+  /** Optional `/v1` request quotas; absent or 0 = unlimited. */
+  limits?: { dailyRequests?: number; monthlyTokens?: number }
+}
+
+export interface GovernanceState {
+  aliases: ModelAlias[]
+  settings: RoutingSettings
+  usage: {
+    totals: UsageBucket
+    byModel: Record<string, UsageBucket & { providerId?: string; modelId?: string }>
+    byDay: Record<string, UsageBucket>
+  }
+  keyUsage: Record<string, { day: string; dayRequests: number; month: string; monthTokens: number }>
+  audit: AuditLogEntry[]
+}
+
+export interface RuntimeState {
+  providers: ProviderConfig[]
+  gateway: {
+    enabled: boolean
+    keys: GatewayKeyRecord[]
+  }
+  logs: GatewayLog[]
+  mcpServers: McpServerConfig[]
+  mcpGateway: {
+    enabled: boolean
+    logs: McpGatewayLog[]
+  }
+  webTools: WebToolsConfig
+  knowledge: {
+    enabled: boolean
+    embeddingModel: string
+    bases: KnowledgeBase[]
+    documents: KnowledgeDocument[]
+    chunks: KnowledgeChunk[]
+  }
+  memory: {
+    enabled: boolean
+    records: MemoryRecord[]
+  }
+  tasks: {
+    tasks: ScheduledTask[]
+    logs: TaskRun[]
+  }
+  promptLibrary: {
+    enabled: boolean
+    prompts: PromptTemplate[]
+  }
+  governance: GovernanceState
+  skills: SkillsState
+  channels: ChannelRecord[]
+  miniApps: { enabled: boolean; apps: MiniAppRecord[] }
+  backup: {
+    webdav: { url: string; username: string; password: string; filename: string }
+    lastBackupAt: string | null
+    lastRestoreAt: string | null
+    lastBackupResult: { ok: boolean; message: string; status?: number; at: string } | null
+  }
+}
+
+interface StoredBackup {
+  webdav?: { url?: string; username?: string; passwordEnc?: string; filename?: string }
+  lastBackupAt?: string | null
+  lastRestoreAt?: string | null
+  lastBackupResult?: { ok: boolean; message: string; status?: number; at: string } | null
+}
+
+interface StoredTasks {
+  tasks: ScheduledTask[]
+  logs: TaskRun[]
+}
+
+interface StoredMemory {
+  enabled: boolean
+  records: MemoryRecord[]
+}
+
+interface StoredKnowledge {
+  enabled: boolean
+  embeddingModel: string
+  bases: KnowledgeBase[]
+  documents: KnowledgeDocument[]
+  chunks: KnowledgeChunk[]
+}
+
+interface StoredWebTools {
+  enabled: boolean
+  search: { provider: WebSearchProvider; apiKeyEnc: string; baseUrl: string }
+}
+
+interface StoredProvider extends Omit<ProviderConfig, 'apiKey'> {
+  apiKeyEnc: string
+}
+
+interface StoredMcpServer extends Omit<McpServerConfig, 'env' | 'headers'> {
+  envEnc: string
+  headersEnc: string
+}
+
+interface StoredState {
+  version: 1
+  providers: StoredProvider[]
+  gateway: { enabled: boolean; keys: GatewayKeyRecord[] }
+  logs: GatewayLog[]
+  mcpServers: StoredMcpServer[]
+  mcpGateway?: { enabled: boolean; logs: McpGatewayLog[] }
+  webTools?: StoredWebTools
+  knowledge?: StoredKnowledge
+  memory?: StoredMemory
+  tasks?: StoredTasks
+  promptLibrary?: { enabled: boolean; prompts: PromptTemplate[] }
+  governance?: Partial<GovernanceState>
+  skills?: SkillsState
+  channels?: ChannelRecord[]
+  miniApps?: { enabled: boolean; apps: MiniAppRecord[] }
+  backup?: StoredBackup
+}
+
+const DB_FILE = join(DATA_DIR, 'db.json')
+const MAX_LOGS = 500
+const MAX_MCP_LOGS = 200
+const MAX_TASK_LOGS = 100
+const MAX_AUDIT_LOGS = 500
+
+function emptyUsage(): UsageBucket {
+  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0 }
+}
+
+export function localDayKey(date = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+export function localMonthKey(date = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}`
+}
+
+const state: RuntimeState = {
+  providers: [],
+  gateway: { enabled: true, keys: [] },
+  logs: [],
+  mcpServers: [],
+  mcpGateway: { enabled: true, logs: [] },
+  webTools: { enabled: true, search: { provider: 'tavily', apiKey: '', baseUrl: '' } },
+  knowledge: { enabled: true, embeddingModel: '', bases: [], documents: [], chunks: [] },
+  memory: { enabled: true, records: [] },
+  tasks: { tasks: [], logs: [] },
+  promptLibrary: { enabled: true, prompts: [] },
+  governance: {
+    aliases: [],
+    settings: { retries: 0, fallbackEnabled: false, fallbackModels: [], pricingCurrency: 'USD', pricing: [] },
+    usage: { totals: emptyUsage(), byModel: {}, byDay: {} },
+    keyUsage: {},
+    audit: []
+  },
+  skills: { enabled: true, skills: [] },
+  channels: [],
+  miniApps: { enabled: true, apps: [] },
+  backup: {
+    webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
+    lastBackupAt: null,
+    lastRestoreAt: null,
+    lastBackupResult: null
+  }
+}
+
+function normalizeStoredMcpAccess(value: unknown): McpKeyAccess {
+  if (value === 'none') return 'none'
+  if (Array.isArray(value)) {
+    const ids = [...new Set(value.filter((item): item is string => typeof item === 'string' && item.length > 0))]
+    return ids.length > 0 ? ids : 'none'
+  }
+  return 'all'
+}
+
+function toStored(): StoredState {
+  return {
+    version: 1,
+    providers: state.providers.map(({ apiKey, ...rest }) => ({ ...rest, apiKeyEnc: encryptSecret(apiKey || '') })),
+    gateway: { enabled: state.gateway.enabled, keys: state.gateway.keys },
+    logs: state.logs,
+    mcpServers: state.mcpServers.map(({ env, headers, ...rest }) => ({
+      ...rest,
+      envEnc: encryptSecret(JSON.stringify(env || {})),
+      headersEnc: encryptSecret(JSON.stringify(headers || {}))
+    })),
+    mcpGateway: { enabled: state.mcpGateway.enabled, logs: state.mcpGateway.logs },
+    webTools: {
+      enabled: state.webTools.enabled,
+      search: {
+        provider: state.webTools.search.provider,
+        apiKeyEnc: encryptSecret(state.webTools.search.apiKey || ''),
+        baseUrl: state.webTools.search.baseUrl || ''
+      }
+    },
+    knowledge: {
+      enabled: state.knowledge.enabled,
+      embeddingModel: state.knowledge.embeddingModel,
+      bases: state.knowledge.bases,
+      documents: state.knowledge.documents,
+      chunks: state.knowledge.chunks
+    },
+    memory: { enabled: state.memory.enabled, records: state.memory.records },
+    tasks: { tasks: state.tasks.tasks, logs: state.tasks.logs },
+    promptLibrary: { enabled: state.promptLibrary.enabled, prompts: state.promptLibrary.prompts },
+    governance: state.governance,
+    skills: state.skills,
+    channels: state.channels,
+    miniApps: state.miniApps,
+    backup: {
+      webdav: {
+        url: state.backup.webdav.url,
+        username: state.backup.webdav.username,
+        passwordEnc: encryptSecret(state.backup.webdav.password || ''),
+        filename: state.backup.webdav.filename
+      },
+      lastBackupAt: state.backup.lastBackupAt,
+      lastRestoreAt: state.backup.lastRestoreAt,
+      lastBackupResult: state.backup.lastBackupResult
+    }
+  }
+}
+
+/** Current local-day / local-month quota counters for a key, resetting on day / month rollover. */
+export function getKeyUsage(keyId: string, now = new Date()): { day: string; dayRequests: number; month: string; monthTokens: number } {
+  const day = localDayKey(now)
+  const month = localMonthKey(now)
+  let record = state.governance.keyUsage[keyId]
+  if (!record) {
+    record = { day, dayRequests: 0, month, monthTokens: 0 }
+    state.governance.keyUsage[keyId] = record
+  }
+  if (record.day !== day) {
+    record.day = day
+    record.dayRequests = 0
+  }
+  if (record.month !== month) {
+    record.month = month
+    record.monthTokens = 0
+  }
+  return record
+}
+
+/** Append an audit entry (mutating admin operations); keeps the newest MAX_AUDIT_LOGS entries. */
+export function addAuditLog(entry: AuditLogEntry): void {
+  state.governance.audit.unshift(entry)
+  if (state.governance.audit.length > MAX_AUDIT_LOGS) state.governance.audit.length = MAX_AUDIT_LOGS
+}
+
+function parseProvider(raw: any): ProviderConfig | null {
+  if (!raw || typeof raw !== 'object' || !raw.id) return null
+  const protocol: Protocol = ['openai', 'anthropic', 'gemini'].includes(raw.protocol) ? raw.protocol : 'openai'
+  return {
+    id: String(raw.id),
+    presetId: raw.presetId || undefined,
+    name: String(raw.name || raw.id),
+    protocol,
+    baseUrl: String(raw.baseUrl || ''),
+    apiKey: decryptSecret(raw.apiKeyEnc ?? raw.apiKey ?? ''),
+    enabled: Boolean(raw.enabled),
+    website: raw.website,
+    docsUrl: raw.docsUrl,
+    apiKeyUrl: raw.apiKeyUrl,
+    color: raw.color,
+    local: Boolean(raw.local),
+    models: Array.isArray(raw.models)
+      ? raw.models
+          .filter((m: any) => m && typeof m.id === 'string' && m.id.trim())
+          .map(
+            (m: any): ModelConfig => ({
+              id: m.id,
+              name: typeof m.name === 'string' && m.name.trim() ? m.name : m.id,
+              enabled: m.enabled !== false,
+              capabilities: Array.isArray(m.capabilities) ? m.capabilities : undefined,
+              contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
+              source: m.source
+            })
+          )
+      : [],
+    createdAt: raw.createdAt || new Date().toISOString(),
+    updatedAt: raw.updatedAt || new Date().toISOString()
+  }
+}
+
+function parseMcpServer(raw: any): McpServerConfig | null {
+  if (!raw || typeof raw !== 'object' || !raw.id) return null
+  const transport: McpTransport = ['stdio', 'sse', 'http'].includes(raw.transport) ? raw.transport : 'stdio'
+  let env: Record<string, string> = {}
+  let headers: Record<string, string> = {}
+  try {
+    const parsedEnv = JSON.parse(decryptSecret(raw.envEnc ?? '') || '{}')
+    if (parsedEnv && typeof parsedEnv === 'object') env = parsedEnv
+  } catch {
+    env = {}
+  }
+  try {
+    const parsedHeaders = JSON.parse(decryptSecret(raw.headersEnc ?? '') || '{}')
+    if (parsedHeaders && typeof parsedHeaders === 'object') headers = parsedHeaders
+  } catch {
+    headers = {}
+  }
+  return {
+    id: String(raw.id),
+    name: String(raw.name || 'MCP Server'),
+    transport,
+    command: raw.command || undefined,
+    args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+    cwd: raw.cwd || undefined,
+    env,
+    url: raw.url || undefined,
+    headers,
+    enabled: raw.enabled !== false,
+    createdAt: raw.createdAt || new Date().toISOString(),
+    updatedAt: raw.updatedAt || new Date().toISOString()
+  }
+}
+
+export function loadState(): RuntimeState {
+  state.providers = []
+  state.gateway = { enabled: true, keys: [] }
+  state.logs = []
+  state.mcpServers = []
+  state.mcpGateway = { enabled: true, logs: [] }
+  state.webTools = { enabled: true, search: { provider: 'tavily', apiKey: '', baseUrl: '' } }
+  state.knowledge = { enabled: true, embeddingModel: '', bases: [], documents: [], chunks: [] }
+  state.memory = { enabled: true, records: [] }
+  state.tasks = { tasks: [], logs: [] }
+  state.promptLibrary = { enabled: true, prompts: [] }
+  state.governance = {
+    aliases: [],
+    settings: { retries: 0, fallbackEnabled: false, fallbackModels: [], pricingCurrency: 'USD', pricing: [] },
+    usage: { totals: emptyUsage(), byModel: {}, byDay: {} },
+    keyUsage: {},
+    audit: []
+  }
+  state.skills = { enabled: true, skills: [] }
+  state.channels = []
+  state.miniApps = { enabled: true, apps: [] }
+  state.backup = {
+    webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
+    lastBackupAt: null,
+    lastRestoreAt: null,
+    lastBackupResult: null
+  }
+  if (!existsSync(DB_FILE)) return state
+  try {
+    const parsed = JSON.parse(readFileSync(DB_FILE, 'utf8')) as Partial<StoredState>
+    state.providers = (parsed.providers || []).map(parseProvider).filter(Boolean) as ProviderConfig[]
+    state.gateway.enabled = parsed.gateway?.enabled !== false
+    state.gateway.keys = Array.isArray(parsed.gateway?.keys)
+      ? (parsed.gateway!.keys as GatewayKeyRecord[]).map((key) => ({
+          ...key,
+          mcpAccess: normalizeStoredMcpAccess(key.mcpAccess),
+          mcpTools: Array.isArray(key.mcpTools) ? key.mcpTools.map(String) : undefined,
+          limits:
+            key.limits && typeof key.limits === 'object'
+              ? {
+                  ...(Number.isFinite(Number(key.limits.dailyRequests)) && Number(key.limits.dailyRequests) > 0 ? { dailyRequests: Math.floor(Number(key.limits.dailyRequests)) } : {}),
+                  ...(Number.isFinite(Number(key.limits.monthlyTokens)) && Number(key.limits.monthlyTokens) > 0 ? { monthlyTokens: Math.floor(Number(key.limits.monthlyTokens)) } : {})
+                }
+              : undefined,
+          mcpRequestCount: typeof key.mcpRequestCount === 'number' ? key.mcpRequestCount : 0,
+          mcpLastUsedAt: key.mcpLastUsedAt || null
+        }))
+      : []
+    state.logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, MAX_LOGS) : []
+    state.mcpServers = (parsed.mcpServers || []).map(parseMcpServer).filter(Boolean) as McpServerConfig[]
+    state.mcpGateway.enabled = parsed.mcpGateway?.enabled !== false
+    state.mcpGateway.logs = Array.isArray(parsed.mcpGateway?.logs) ? parsed.mcpGateway!.logs.slice(0, MAX_MCP_LOGS) : []
+    state.webTools.enabled = parsed.webTools?.enabled !== false
+    const storedSearch = parsed.webTools?.search
+    const storedProvider = (['tavily', 'exa', 'bocha', 'brave', 'searxng'] as string[]).includes(String(storedSearch?.provider))
+      ? (storedSearch!.provider as WebSearchProvider)
+      : 'tavily'
+    state.webTools.search = {
+      provider: storedProvider,
+      apiKey: decryptSecret(storedSearch?.apiKeyEnc ?? ''),
+      baseUrl: typeof storedSearch?.baseUrl === 'string' ? storedSearch.baseUrl : ''
+    }
+    const storedKnowledge = parsed.knowledge
+    state.knowledge = {
+      enabled: storedKnowledge?.enabled !== false,
+      embeddingModel: typeof storedKnowledge?.embeddingModel === 'string' ? storedKnowledge.embeddingModel : '',
+      bases: Array.isArray(storedKnowledge?.bases)
+        ? storedKnowledge!.bases.filter((base) => base && typeof base.id === 'string' && typeof base.name === 'string')
+        : [],
+      documents: Array.isArray(storedKnowledge?.documents)
+        ? storedKnowledge!.documents.filter((doc) => doc && typeof doc.id === 'string' && typeof doc.baseId === 'string')
+        : [],
+      chunks: Array.isArray(storedKnowledge?.chunks)
+        ? storedKnowledge!.chunks.filter(
+            (chunk) =>
+              chunk &&
+              typeof chunk.id === 'string' &&
+              typeof chunk.docId === 'string' &&
+              typeof chunk.baseId === 'string' &&
+              typeof chunk.text === 'string' &&
+              Array.isArray(chunk.embedding)
+          )
+        : []
+    }
+    const storedMemory = parsed.memory
+    state.memory = {
+      enabled: storedMemory?.enabled !== false,
+      records: Array.isArray(storedMemory?.records)
+        ? storedMemory!.records
+            .filter(
+              (record) =>
+                record &&
+                typeof record.id === 'string' &&
+                typeof record.content === 'string' &&
+                typeof record.namespace === 'string' &&
+                Array.isArray(record.embedding)
+            )
+            .map((record) => ({
+              id: record.id,
+              namespace: record.namespace,
+              content: record.content,
+              tags: Array.isArray(record.tags) ? record.tags.map(String).slice(0, 10) : [],
+              embedding: record.embedding.map(Number),
+              createdAt: record.createdAt || new Date().toISOString(),
+              updatedAt: record.updatedAt || record.createdAt || new Date().toISOString()
+            }))
+        : []
+    }
+    const storedTasks = parsed.tasks
+    state.tasks = {
+      tasks: Array.isArray(storedTasks?.tasks)
+        ? storedTasks!.tasks
+            .filter((task) => task && typeof task.id === 'string' && typeof task.name === 'string' && typeof task.schedule === 'string')
+            .map((task) => ({
+              id: task.id,
+              name: task.name,
+              schedule: task.schedule,
+              enabled: task.enabled !== false,
+              model: typeof task.model === 'string' ? task.model : '',
+              systemPrompt: typeof task.systemPrompt === 'string' && task.systemPrompt ? task.systemPrompt : undefined,
+              userPrompt: typeof task.userPrompt === 'string' ? task.userPrompt : '',
+              maxTokens: Number.isFinite(Number(task.maxTokens)) && Number(task.maxTokens) > 0 ? Math.floor(Number(task.maxTokens)) : 1024,
+              webhookUrl: typeof task.webhookUrl === 'string' && task.webhookUrl ? task.webhookUrl : undefined,
+              webhookFormat: task.webhookFormat === 'dingtalk' || task.webhookFormat === 'wecom' || task.webhookFormat === 'feishu' ? task.webhookFormat : 'json',
+              webhookEnabled: task.webhookEnabled === true,
+              hookToken: typeof task.hookToken === 'string' && task.hookToken ? task.hookToken : `whk_${task.id}`,
+              createdAt: task.createdAt || new Date().toISOString(),
+              updatedAt: task.updatedAt || new Date().toISOString(),
+              lastRunAt: task.lastRunAt || null,
+              lastStatus: task.lastStatus === 'success' || task.lastStatus === 'error' ? task.lastStatus : null,
+              lastError: typeof task.lastError === 'string' ? task.lastError : undefined,
+              lastOutput: typeof task.lastOutput === 'string' ? task.lastOutput : undefined,
+              lastDurationMs: typeof task.lastDurationMs === 'number' ? task.lastDurationMs : undefined,
+              runCount: typeof task.runCount === 'number' ? task.runCount : 0,
+              nextRunAt: typeof task.nextRunAt === 'string' ? task.nextRunAt : null
+            }))
+        : [],
+      logs: Array.isArray(storedTasks?.logs)
+        ? storedTasks!.logs.filter((log) => log && typeof log.id === 'string' && typeof log.taskId === 'string').slice(0, MAX_TASK_LOGS)
+        : []
+    }
+    const storedPrompts = parsed.promptLibrary
+    state.promptLibrary = {
+      enabled: storedPrompts?.enabled !== false,
+      prompts: Array.isArray(storedPrompts?.prompts)
+        ? storedPrompts!.prompts
+            .filter((prompt) => prompt && typeof prompt.id === 'string' && typeof prompt.name === 'string' && typeof prompt.content === 'string')
+            .map((prompt) => ({
+              id: prompt.id,
+              name: prompt.name,
+              description: typeof prompt.description === 'string' && prompt.description ? prompt.description : undefined,
+              content: prompt.content,
+              tags: Array.isArray(prompt.tags) ? prompt.tags.map(String).slice(0, 8) : [],
+              variables: Array.isArray(prompt.variables) ? prompt.variables.map(String).slice(0, 30) : [],
+              createdAt: prompt.createdAt || new Date().toISOString(),
+              updatedAt: prompt.updatedAt || prompt.createdAt || new Date().toISOString()
+            }))
+        : []
+    }
+    const storedGov = parsed.governance
+    const storedSettings = storedGov?.settings
+    state.governance = {
+      aliases: Array.isArray(storedGov?.aliases)
+        ? storedGov!.aliases.filter((item) => item && typeof item.id === 'string' && typeof item.alias === 'string' && typeof item.target === 'string')
+        : [],
+      settings: {
+        retries: Number.isFinite(Number(storedSettings?.retries)) ? Math.max(0, Math.min(5, Math.floor(Number(storedSettings?.retries)))) : 0,
+        fallbackEnabled: storedSettings?.fallbackEnabled === true,
+        fallbackModels: Array.isArray(storedSettings?.fallbackModels) ? storedSettings!.fallbackModels.map(String).slice(0, 10) : [],
+        pricingCurrency: typeof storedSettings?.pricingCurrency === 'string' && storedSettings.pricingCurrency ? storedSettings.pricingCurrency.slice(0, 12) : 'USD',
+        pricing: Array.isArray(storedSettings?.pricing)
+          ? storedSettings!.pricing
+              .filter((item) => item && typeof item.id === 'string' && typeof item.model === 'string')
+              .map((item) => ({ id: item.id, model: item.model, inputPer1M: Number(item.inputPer1M) || 0, outputPer1M: Number(item.outputPer1M) || 0 }))
+          : []
+      },
+      usage: {
+        totals: { ...emptyUsage(), ...(storedGov?.usage?.totals || {}) },
+        byModel: storedGov?.usage?.byModel && typeof storedGov.usage.byModel === 'object' ? storedGov.usage.byModel : {},
+        byDay: storedGov?.usage?.byDay && typeof storedGov.usage.byDay === 'object' ? storedGov.usage.byDay : {}
+      },
+      keyUsage: storedGov?.keyUsage && typeof storedGov.keyUsage === 'object' ? storedGov.keyUsage : {},
+      audit: Array.isArray(storedGov?.audit) ? storedGov!.audit.slice(0, MAX_AUDIT_LOGS) : []
+    }
+    const storedSkills = parsed.skills
+    state.skills = {
+      enabled: storedSkills?.enabled !== false,
+      skills: Array.isArray(storedSkills?.skills)
+        ? storedSkills!.skills
+            .filter((skill) => skill && typeof skill.id === 'string' && typeof skill.name === 'string' && typeof skill.content === 'string')
+            .map((skill) => ({
+              id: skill.id,
+              name: skill.name,
+              slug: typeof skill.slug === 'string' && skill.slug ? skill.slug : skill.id,
+              description: typeof skill.description === 'string' && skill.description ? skill.description : undefined,
+              tags: Array.isArray(skill.tags) ? skill.tags.map(String).slice(0, 10) : [],
+              content: skill.content,
+              createdAt: skill.createdAt || new Date().toISOString(),
+              updatedAt: skill.updatedAt || skill.createdAt || new Date().toISOString()
+            }))
+        : []
+    }
+    state.channels = Array.isArray(parsed.channels)
+      ? parsed.channels
+          .filter((channel) => channel && typeof channel.id === 'string' && typeof channel.name === 'string')
+          .map((channel) => ({
+            id: channel.id,
+            name: channel.name,
+            type: channel.type === 'telegram' ? ('telegram' as const) : ('webhook' as const),
+            enabled: channel.enabled !== false,
+            model: typeof channel.model === 'string' ? channel.model : '',
+            ...(typeof channel.systemPrompt === 'string' && channel.systemPrompt ? { systemPrompt: channel.systemPrompt } : {}),
+            ...(channel.telegram && typeof channel.telegram.botToken === 'string'
+              ? { telegram: { botToken: channel.telegram.botToken, apiBaseUrl: typeof channel.telegram.apiBaseUrl === 'string' && channel.telegram.apiBaseUrl ? channel.telegram.apiBaseUrl : 'https://api.telegram.org' } }
+              : {}),
+            webhookToken: typeof channel.webhookToken === 'string' && channel.webhookToken ? channel.webhookToken : `cht_${channel.id}`,
+            createdAt: channel.createdAt || new Date().toISOString(),
+            updatedAt: channel.updatedAt || new Date().toISOString(),
+            messageCount: typeof channel.messageCount === 'number' ? channel.messageCount : 0,
+            lastMessageAt: channel.lastMessageAt || null,
+            ...(typeof channel.lastError === 'string' && channel.lastError ? { lastError: channel.lastError } : {}),
+            ...(typeof channel.lastReply === 'string' && channel.lastReply ? { lastReply: channel.lastReply } : {})
+          }))
+      : []
+    state.miniApps = {
+      enabled: parsed.miniApps?.enabled !== false,
+      apps: Array.isArray(parsed.miniApps?.apps)
+        ? parsed.miniApps!.apps
+            .filter((app) => app && typeof app.id === 'string' && typeof app.name === 'string' && typeof app.html === 'string')
+            .map((app) => ({
+              id: app.id,
+              name: app.name,
+              slug: typeof app.slug === 'string' && app.slug ? app.slug : app.id,
+              ...(typeof app.description === 'string' && app.description ? { description: app.description } : {}),
+              html: app.html,
+              enabled: app.enabled !== false,
+              createdAt: app.createdAt || new Date().toISOString(),
+              updatedAt: app.updatedAt || app.createdAt || new Date().toISOString()
+            }))
+        : []
+    }
+    const storedBackup = parsed.backup
+    state.backup = {
+      webdav: {
+        url: typeof storedBackup?.webdav?.url === 'string' ? storedBackup.webdav.url : '',
+        username: typeof storedBackup?.webdav?.username === 'string' ? storedBackup.webdav.username : '',
+        password: decryptSecret(storedBackup?.webdav?.passwordEnc ?? ''),
+        filename: typeof storedBackup?.webdav?.filename === 'string' && storedBackup.webdav.filename ? storedBackup.webdav.filename : 'cherry-studio-web-backup.json'
+      },
+      lastBackupAt: storedBackup?.lastBackupAt || null,
+      lastRestoreAt: storedBackup?.lastRestoreAt || null,
+      lastBackupResult: storedBackup?.lastBackupResult || null
+    }
+  } catch (error) {
+    console.error('[store] Failed to parse data/db.json, starting fresh:', error)
+  }
+  return state
+}
+
+export function getState(): RuntimeState {
+  return state
+}
+
+export function persist(): void {
+  try {
+    const tmp = `${DB_FILE}.tmp`
+    writeFileSync(tmp, JSON.stringify(toStored(), null, 2), 'utf8')
+    renameSync(tmp, DB_FILE)
+  } catch (error) {
+    console.error('[store] Failed to persist state:', error)
+  }
+}
+
+export function addLog(log: GatewayLog): void {
+  state.logs.unshift(log)
+  if (state.logs.length > MAX_LOGS) state.logs.length = MAX_LOGS
+  // Update cumulative usage counters (all gateway endpoints funnel through here).
+  const usage = state.governance.usage
+  const promptTokens = Math.max(0, log.promptTokens || 0)
+  const completionTokens = Math.max(0, log.completionTokens || 0)
+  const succeeded = log.status === 'success' ? 1 : 0
+  const bump = (bucket: UsageBucket) => {
+    bucket.requests += 1
+    bucket.successRequests += succeeded
+    bucket.promptTokens += promptTokens
+    bucket.completionTokens += completionTokens
+  }
+  bump(usage.totals)
+  const modelKey = `${log.providerId || 'unknown'}:${log.modelResolved || log.modelRequested || 'unknown'}`
+  const modelBucket =
+    usage.byModel[modelKey] ||
+    (usage.byModel[modelKey] = {
+      ...emptyUsage(),
+      providerId: log.providerId,
+      modelId: log.modelResolved || log.modelRequested
+    })
+  bump(modelBucket)
+  const day = localDayKey()
+  const dayBucket = usage.byDay[day] || (usage.byDay[day] = emptyUsage())
+  bump(dayBucket)
+  const dayKeys = Object.keys(usage.byDay)
+  if (dayKeys.length > 90) {
+    dayKeys.sort()
+    for (const stale of dayKeys.slice(0, dayKeys.length - 90)) delete usage.byDay[stale]
+  }
+  if (log.keyId) {
+    const quota = getKeyUsage(log.keyId)
+    quota.dayRequests += 1
+    quota.monthTokens += promptTokens + completionTokens
+  }
+}
+
+export function addMcpGatewayLog(log: McpGatewayLog): void {
+  state.mcpGateway.logs.unshift(log)
+  if (state.mcpGateway.logs.length > MAX_MCP_LOGS) state.mcpGateway.logs.length = MAX_MCP_LOGS
+}
+
+loadState()
