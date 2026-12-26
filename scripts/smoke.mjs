@@ -11,6 +11,7 @@
  */
 import { createCanvas, PDFDocument } from '@napi-rs/canvas'
 import { spawn } from 'node:child_process'
+import { createHash, createHmac, createPublicKey, randomUUID, verify as verifySignature } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import { createServer } from 'node:net'
@@ -3247,6 +3248,475 @@ async function cleanup() {
   )
 }
 
+/**
+ * Mock Cherry Cloud API server for the web OAuth + signed request smoke tests.
+ * Verifies the client HMAC, PKCE exchange, Ed25519 device signatures, bearer tokens,
+ * refresh-token rotation, idempotent replay handling and quota refusal responses.
+ */
+function mockCherryCloud() {
+  const CLIENT_SECRET = '5e09e5bdef86da0e7af95fad56cc16e920fcbf9914eb2b2eb2f8a57afb63f1bf'
+  const state = {
+    auth: null,
+    lastAuthBody: null,
+    exchangeCount: 0,
+    generation: 0,
+    accessToken: '',
+    refreshToken: '',
+    sessionId: '00000000-0000-4000-8000-000000000011',
+    devicePublicKey: '',
+    machineCode: '',
+    deviceId: '00000000-0000-4000-8000-000000000002',
+    accountId: '00000000-0000-4000-8000-000000000001',
+    planId: '00000000-0000-4000-8000-000000000003',
+    verifyErrors: [],
+    counters: { create: 0, exchange: 0, refresh: 0, account: 0, catalog: 0, chat: 0, revoke: 0, replay: 0, authRequired: 0, quota: 0 },
+    chatCalls: [],
+    refreshCalls: [],
+    forceAuthRequired: false,
+    forceReplay: false,
+    forceQuota: false,
+    replayKey: '',
+    lastReplayMatched: false
+  }
+  let cloudUrl = ''
+  const entitledIds = ['deepseek-v4.1-flash-1214', 'glm-5.3-flash', 'qwen3.8-flash']
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost')
+    const raw = await readBody(req)
+    let body = {}
+    try {
+      body = raw ? JSON.parse(raw) : {}
+    } catch {
+      body = {}
+    }
+    const send = (status, payload, headers = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...headers })
+      res.end(JSON.stringify(payload))
+    }
+    const verifyClient = () => {
+      const cid = req.headers['x-client-id']
+      const timestamp = String(req.headers['x-timestamp'] || '')
+      const provided = String(req.headers['x-signature'] || '')
+      const canonical = [req.method.toUpperCase(), url.pathname, url.search.slice(1), 'cherry-studio', timestamp, raw].join('\n')
+      const expected = createHmac('sha256', CLIENT_SECRET).update(canonical).digest('hex')
+      const ok = cid === 'cherry-studio' && /^\d+$/.test(timestamp) && provided === expected
+      if (!ok) state.verifyErrors.push(`client HMAC mismatch ${req.method} ${url.pathname}`)
+      return ok
+    }
+    const verifyDevice = () => {
+      if (!state.devicePublicKey) {
+        state.verifyErrors.push(`missing device public key for ${url.pathname}`)
+        return false
+      }
+      const bodyHash = createHash('sha256').update(raw).digest('hex')
+      const canonical = [
+        'cherry-device-signature-v2',
+        req.method.toUpperCase(),
+        `${url.pathname}${url.search}`,
+        String(req.headers['cherry-timestamp'] || ''),
+        String(req.headers['cherry-request-id'] || ''),
+        bodyHash,
+        String(req.headers['idempotency-key'] || ''),
+        String(req.headers['cherry-machine-code'] || '')
+      ].join('\n')
+      let verified = false
+      try {
+        const rawKey = Buffer.from(state.devicePublicKey, 'base64url')
+        const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), rawKey])
+        const publicKey = createPublicKey({ key: spki, format: 'der', type: 'spki' })
+        verified = verifySignature(null, Buffer.from(canonical, 'utf8'), publicKey, Buffer.from(String(req.headers['cherry-signature'] || ''), 'base64url'))
+      } catch {
+        verified = false
+      }
+      const ok =
+        verified &&
+        req.headers['cherry-signature-version'] === '2' &&
+        req.headers['cherry-body-sha256'] === bodyHash &&
+        req.headers['cherry-machine-code'] === state.machineCode &&
+        req.headers['cherry-device-id'] === state.deviceId
+      if (!ok) state.verifyErrors.push(`device signature mismatch ${req.method} ${url.pathname}`)
+      return ok
+    }
+    const bearerOk = () => req.headers.authorization === `Bearer ${state.accessToken}`
+
+    const tokenSet = () => ({
+      token_type: 'Bearer',
+      access_token: state.accessToken,
+      expires_in: 3600,
+      refresh_token: state.refreshToken,
+      session_id: state.sessionId,
+      session_expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+    })
+    const accountSnapshot = () => ({
+      account: { id: state.accountId, display_name: 'Smoke Tester' },
+      session: { id: state.sessionId, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() },
+      device: { id: state.deviceId },
+      entitlements: [
+        {
+          plan_id: state.planId,
+          plan_name: 'Cherry Plus',
+          is_free: false,
+          status: 'active',
+          model_ids: entitledIds
+        }
+      ],
+      quota_pools: [{ model_ids: entitledIds, windows: [{ limit_units: 1000, used_units: 10 }] }]
+    })
+    const catalogModels = [
+      { id: 'deepseek-v4.1-flash-1214', display_name: 'DeepSeek V4.1 Flash 1214', endpoint_type: 'openai-chat-completions', context_window: 1000000, max_output_tokens: 393216, capabilities: ['function-call', 'reasoning', 'image-recognition'], available_features: ['chat', 'translate', 'agent'] },
+      { id: 'glm-5.3-flash', display_name: 'GLM 5.3 Flash', endpoint_type: 'openai-chat-completions', context_window: 1000000, max_output_tokens: 128000, capabilities: ['function-call', 'reasoning', 'video-recognition'], available_features: ['chat', 'translate'] },
+      { id: 'qwen3.8-flash', display_name: 'Qwen 3.8 Flash', endpoint_type: 'openai-chat-completions', context_window: 1000000, max_output_tokens: 128000, capabilities: ['function-call'], available_features: ['chat', 'translate'] },
+      { id: 'deepseek-v4.1-flash(free)', display_name: 'DeepSeek V4.1 Flash 1214 Free', endpoint_type: 'openai-chat-completions', context_window: 1000000, max_output_tokens: 384000, capabilities: ['function-call', 'reasoning'], available_features: ['chat'], standalone: true, requires_login: false },
+      { id: 'paid-not-entitled', display_name: 'Locked Paid Model', endpoint_type: 'openai-chat-completions', context_window: 128000, max_output_tokens: 8192, available_features: ['chat'] },
+      { id: 'amd-locked', display_name: 'AMD Locked Model', endpoint_type: 'openai-chat-completions', context_window: 128000, max_output_tokens: 8192, provider: 'amd', activation_required: true, available_features: ['chat'] },
+      { id: 'claude-anthropic-endpoint', display_name: 'Claude Anthropic Endpoint', endpoint_type: 'anthropic-messages', context_window: 200000, max_output_tokens: 8192, available_features: ['chat'] }
+    ]
+
+    // ---- Login: authorize / exchange ----
+    if (url.pathname === '/api/v1/desktop/authorizations' && req.method === 'POST') {
+      if (!verifyClient()) return send(401, { error: { message: 'invalid client signature' } })
+      state.counters.create++
+      const authorizationId = randomUUID()
+      state.auth = {
+        authorization_id: authorizationId,
+        state: body.state,
+        code_challenge: body.code_challenge,
+        code_challenge_method: body.code_challenge_method,
+        device_public_key: body.device_public_key,
+        machine_code: body.machine_code,
+        platform: body.platform,
+        client_version: body.client_version,
+        callback_port: body.callback_port
+      }
+      state.lastAuthBody = body
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+      return send(200, {
+        authorization_id: authorizationId,
+        authorization_url: `${cloudUrl}/authorize?authorization_id=${authorizationId}&state=${encodeURIComponent(body.state || '')}`,
+        expires_at: expiresAt
+      })
+    }
+    const exchangeMatch = /^\/api\/v1\/desktop\/authorizations\/([^/]+)\/exchange$/.exec(url.pathname)
+    if (exchangeMatch && req.method === 'POST') {
+      if (!verifyClient()) return send(401, { error: { message: 'invalid client signature' } })
+      const auth = state.auth
+      if (!auth || auth.authorization_id !== decodeURIComponent(exchangeMatch[1])) {
+        return send(400, { error: { message: 'authorization not found' } }, { 'Cherry-Error-Code': 'AUTHORIZATION_INVALID' })
+      }
+      const expectedChallenge = createHash('sha256').update(String(body.code_verifier || ''), 'ascii').digest('base64url')
+      if (body.state !== auth.state || expectedChallenge !== auth.code_challenge || body.handoff_code !== 'handoff-smoke') {
+        return send(400, { error: { message: 'authorization rejected' } }, { 'Cherry-Error-Code': 'AUTHORIZATION_INVALID' })
+      }
+      state.counters.exchange++
+      state.exchangeCount = state.counters.exchange
+      state.generation += 1
+      state.accessToken = `cloud-access-${state.generation}`
+      state.refreshToken = `cloud-refresh-${state.generation}`
+      state.devicePublicKey = auth.device_public_key
+      state.machineCode = auth.machine_code
+      return send(200, { token_set: tokenSet(), account: accountSnapshot() })
+    }
+
+    // ---- Session refresh (device-signed, no bearer) ----
+    if (url.pathname === '/api/v1/product-sessions/refresh' && req.method === 'POST') {
+      if (!verifyDevice()) return send(401, { error: { message: 'invalid device signature' } })
+      state.refreshCalls.push(body)
+      if (body.session_id !== state.sessionId || body.refresh_token !== state.refreshToken) {
+        return send(401, { error: { message: 'session expired' } }, { 'Cherry-Error-Code': 'SESSION_EXPIRED' })
+      }
+      state.counters.refresh++
+      state.generation += 1
+      state.accessToken = `cloud-access-${state.generation}`
+      state.refreshToken = `cloud-refresh-${state.generation}`
+      return send(200, { token_set: tokenSet() })
+    }
+
+    if (url.pathname === '/api/v1/account' && req.method === 'GET') {
+      if (!verifyDevice()) return send(401, { error: { message: 'invalid device signature' } })
+      if (!bearerOk()) return send(401, { error: { message: 'invalid access token' } }, { 'Cherry-Error-Code': 'AUTH_REQUIRED' })
+      state.counters.account++
+      return send(200, accountSnapshot())
+    }
+
+    if (url.pathname === '/v1/models' && req.method === 'GET') {
+      if (!verifyDevice()) return send(401, { error: { message: 'invalid device signature' } })
+      if (!bearerOk()) return send(401, { error: { message: 'invalid access token' } }, { 'Cherry-Error-Code': 'AUTH_REQUIRED' })
+      state.counters.catalog++
+      return send(200, { data: catalogModels })
+    }
+
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
+      const deviceOk = verifyDevice()
+      const authOk = bearerOk()
+      if (!deviceOk || !authOk) return send(401, { error: { message: 'invalid device signature or access token' } }, { 'Cherry-Error-Code': 'AUTH_REQUIRED' })
+      const idempotencyKey = String(req.headers['idempotency-key'] || '')
+      if (state.forceAuthRequired) {
+        state.forceAuthRequired = false
+        state.counters.authRequired++
+        return send(401, { error: { message: 'access token expired' } }, { 'Cherry-Error-Code': 'AUTH_REQUIRED' })
+      }
+      if (state.forceReplay) {
+        state.forceReplay = false
+        state.counters.replay++
+        state.replayKey = idempotencyKey
+        return send(409, { error: { message: 'request replayed' } }, { 'Cherry-Error-Code': 'REQUEST_REPLAYED' })
+      }
+      if (state.forceQuota) {
+        state.forceQuota = false
+        state.counters.quota++
+        return send(429, { error: { message: 'Cherry Cloud quota exhausted (mock)' } }, { 'Cherry-Error-Code': 'QUOTA_EXHAUSTED' })
+      }
+      state.counters.chat++
+      const replayMatched = Boolean(state.replayKey) && state.replayKey === idempotencyKey
+      if (state.replayKey) state.replayKey = ''
+      state.lastReplayMatched = replayMatched
+      const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
+      const userText = typeof lastUser?.content === 'string' ? lastUser.content : ''
+      state.chatCalls.push({ model: body.model, stream: Boolean(body.stream), idempotencyKey, replayMatched, userText })
+      if (!idempotencyKey) return send(400, { error: { message: 'Idempotency-Key required' } })
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        const chunk = (delta, finish) =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-cloud',
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: body.model,
+            choices: finish === 'usage' ? [] : [{ index: 0, delta, finish_reason: finish ?? null }]
+          })}\n\n`
+        res.write(chunk({ role: 'assistant', content: '' }))
+        res.write(chunk({ content: 'Cherry Plus ' }))
+        res.write(chunk({ content: '流式回复' }))
+        res.write(chunk({}, 'stop'))
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-cloud',
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: body.model,
+            choices: [],
+            usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15 }
+          })}\n\n`
+        )
+        res.write('data: [DONE]\n\n')
+        return res.end()
+      }
+      return send(200, {
+        id: 'chatcmpl-cloud',
+        object: 'chat.completion',
+        created: 1700000000,
+        model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: `Cherry Plus 回复：${userText}` }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 }
+      })
+    }
+
+    if (url.pathname === '/api/v1/product-sessions/current' && req.method === 'DELETE') {
+      if (!verifyDevice()) return send(401, { error: { message: 'invalid device signature' } })
+      if (!bearerOk()) return send(401, { error: { message: 'invalid access token' } }, { 'Cherry-Error-Code': 'SESSION_EXPIRED' })
+      state.counters.revoke++
+      return send(200, { ok: true })
+    }
+
+    return send(404, { error: { message: `mock cherry cloud: no route ${req.method} ${url.pathname}` } })
+  })
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      cloudUrl = `http://127.0.0.1:${address.port}`
+      resolve({ server, url: cloudUrl, state })
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Cherry Plus / Cherry Cloud OAuth + signed model calls
+// ---------------------------------------------------------------------------
+
+async function testCherryCloud(gatewayKey, cloud) {
+  section('Cherry Plus / Cherry Cloud 网页 OAuth 登录')
+  const state = cloud.state
+  const st0 = await api('GET', '/api/cherry-cloud')
+  check('GET /api/cherry-cloud 初始未登录', st0.status === 200 && st0.json?.phase === 'signed-out' && st0.json?.connected === false && Array.isArray(st0.json?.models) && st0.json.models.length === 0, JSON.stringify(st0.json).slice(0, 240))
+
+  const start = await api('POST', '/api/cherry-cloud/login/start', {})
+  const auth = state.auth
+  check(
+    'POST /api/cherry-cloud/login/start 生成授权地址与本地回调端口',
+    start.status === 200 &&
+      start.json?.phase === 'pending' &&
+      typeof start.json?.login?.authorizationUrl === 'string' &&
+      start.json.login.authorizationUrl.startsWith(`${cloud.url}/authorize?`) &&
+      start.json.login.region === 'cn' &&
+      Boolean(auth) &&
+      auth.code_challenge_method === 'S256' &&
+      typeof auth.callback_port === 'number' &&
+      auth.callback_port > 0 &&
+      ['windows', 'linux', 'macos'].includes(auth.platform) &&
+      typeof auth.client_version === 'string',
+    JSON.stringify({ status: start.status, phase: start.json?.phase, auth }).slice(0, 360)
+  )
+  check(
+    '授权请求通过客户端 HMAC 校验并携带设备公钥与机器码',
+    state.verifyErrors.length === 0 && state.counters.create === 1 && /^[A-Za-z0-9_-]{43}$/.test(auth?.device_public_key || '') && /^[A-Za-z0-9_-]{43}$/.test(auth?.machine_code || '') && auth?.code_challenge_method === 'S256',
+    JSON.stringify({ errors: state.verifyErrors, create: state.counters.create }).slice(0, 300)
+  )
+
+  const pendingStatus = await api('GET', '/api/cherry-cloud')
+  check('pending 状态只返回脱敏授权信息', pendingStatus.status === 200 && pendingStatus.json?.phase === 'pending' && !JSON.stringify(pendingStatus.json).includes('refreshToken') && !JSON.stringify(pendingStatus.json).includes('devicePrivateKey'), JSON.stringify(pendingStatus.json).slice(0, 280))
+
+  const callbackUrl = `http://127.0.0.1:${auth.callback_port}/cloud-auth/callback?authorization_id=${auth.authorization_id}&state=${encodeURIComponent(auth.state)}&handoff_code=handoff-smoke`
+  const callbackRes = await fetch(callbackUrl, { redirect: 'manual' })
+  await callbackRes.body?.cancel().catch(() => undefined)
+  check(
+    '本地回调完成 PKCE 换票并 303 重定向回管理界面',
+    callbackRes.status === 303 && String(callbackRes.headers.get('location') || '').includes('/#/providers?cherry=success') && state.counters.exchange === 1,
+    JSON.stringify({ status: callbackRes.status, location: callbackRes.headers.get('location'), exchange: state.counters.exchange }).slice(0, 320)
+  )
+
+  const st1 = await api('GET', '/api/cherry-cloud')
+  const modelIds = (st1.json?.models || []).map((model) => model.id)
+  check(
+    '登录后状态为 signed-in 并同步 4 个已授权模型',
+    st1.status === 200 &&
+      st1.json?.phase === 'signed-in' &&
+      st1.json?.connected === true &&
+      st1.json?.account?.displayName === 'Smoke Tester' &&
+      st1.json?.plan?.name === 'Cherry Plus' &&
+      modelIds.length === 4 &&
+      ['deepseek-v4.1-flash-1214', 'glm-5.3-flash', 'qwen3.8-flash', 'deepseek-v4.1-flash(free)'].every((id) => modelIds.includes(id)) &&
+      !modelIds.includes('paid-not-entitled') &&
+      !modelIds.includes('amd-locked') &&
+      !modelIds.includes('claude-anthropic-endpoint'),
+    JSON.stringify({ phase: st1.json?.phase, modelIds, plan: st1.json?.plan, error: st1.json?.lastError }).slice(0, 400)
+  )
+  check(
+    '账号与模型目录请求通过 Bearer + Ed25519 设备签名校验',
+    state.verifyErrors.length === 0 && state.counters.account >= 1 && state.counters.catalog >= 1,
+    JSON.stringify({ errors: state.verifyErrors, counters: state.counters }).slice(0, 300)
+  )
+  check('状态接口不回传私钥 / refreshToken / accessToken', !JSON.stringify(st1.json).includes('devicePrivateKey') && !JSON.stringify(st1.json).includes('refreshToken') && !JSON.stringify(st1.json).includes('accessToken'), JSON.stringify(st1.json).slice(0, 260))
+
+  const gw = await api('GET', '/api/gateway')
+  const cloudModels = (gw.json?.models || []).filter((model) => model.providerId === 'cherryai-subscription')
+  check(
+    'Cherry Plus 模型自动接入网关模型列表',
+    cloudModels.length === 4 && cloudModels.some((model) => model.qualified === 'cherryai-subscription:deepseek-v4.1-flash-1214') && cloudModels.some((model) => model.id === 'deepseek-v4.1-flash(free)'),
+    JSON.stringify(cloudModels.map((model) => model.qualified)).slice(0, 300)
+  )
+
+  const chat1 = await api('POST', '/v1/chat/completions', { model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: '你好 Cherry Plus' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  const lastCall1 = state.chatCalls[state.chatCalls.length - 1]
+  check(
+    'POST /v1/chat/completions 通过设备签名调用 Cherry Plus 模型',
+    chat1.status === 200 &&
+      chat1.json?.choices?.[0]?.message?.content === 'Cherry Plus 回复：你好 Cherry Plus' &&
+      chat1.json?.usage?.total_tokens === 18 &&
+      lastCall1?.model === 'deepseek-v4.1-flash-1214' &&
+      lastCall1?.stream === false &&
+      Boolean(lastCall1?.idempotencyKey),
+    JSON.stringify({ status: chat1.status, content: chat1.json?.choices?.[0]?.message?.content, call: lastCall1 }).slice(0, 360)
+  )
+
+  const chatStream = await api('POST', '/v1/chat/completions', { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: '流式测试' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  const lastCallStream = state.chatCalls[state.chatCalls.length - 1]
+  const chatLogs = (await api('GET', '/api/gateway')).json?.logs || []
+  const streamLog = chatLogs.find((log) => log.stream && log.providerId === 'cherryai-subscription' && log.modelResolved === 'glm-5.3-flash')
+  check(
+    'Cherry Plus 流式对话透传 SSE 并记录 Token / 日志',
+    chatStream.status === 200 && chatStream.text.includes('Cherry Plus ') && chatStream.text.includes('流式回复') && lastCallStream?.stream === true && !state.verifyErrors.length && Boolean(streamLog) && streamLog?.totalTokens === 15,
+    JSON.stringify({ status: chatStream.status, preview: chatStream.text.slice(0, 120), log: streamLog && { totalTokens: streamLog.totalTokens, provider: streamLog.providerId } }).slice(0, 360)
+  )
+
+  const refreshBefore = state.counters.refresh
+  state.forceAuthRequired = true
+  const chatRetry = await api('POST', '/v1/chat/completions', { model: 'qwen3.8-flash', messages: [{ role: 'user', content: '刷新后重试' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  check(
+    'Cherry Cloud 返回 401 AUTH_REQUIRED 时自动刷新 accessToken 并重放',
+    chatRetry.status === 200 &&
+      chatRetry.json?.choices?.[0]?.message?.content === 'Cherry Plus 回复：刷新后重试' &&
+      state.counters.authRequired === 1 &&
+      state.counters.refresh === refreshBefore + 1 &&
+      state.verifyErrors.length === 0,
+    JSON.stringify({ status: chatRetry.status, counters: state.counters, errors: state.verifyErrors }).slice(0, 340)
+  )
+
+  state.forceReplay = true
+  const chatReplay = await api('POST', '/v1/chat/completions', { model: 'deepseek-v4.1-flash(free)', messages: [{ role: 'user', content: '重放测试' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  check(
+    'Cherry Cloud 返回 409 REQUEST_REPLAYED 时用相同 Idempotency-Key 重放',
+    chatReplay.status === 200 &&
+      chatReplay.json?.choices?.[0]?.message?.content === 'Cherry Plus 回复：重放测试' &&
+      state.counters.replay === 1 &&
+      state.lastReplayMatched === true &&
+      state.chatCalls[state.chatCalls.length - 1]?.replayMatched === true,
+    JSON.stringify({ status: chatReplay.status, replay: state.counters.replay, matched: state.lastReplayMatched }).slice(0, 300)
+  )
+
+  state.forceQuota = true
+  const chatQuota = await api('POST', '/v1/chat/completions', { model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: '额度测试' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  check(
+    'Cherry Cloud 429 QUOTA_EXHAUSTED 返回可读的配额错误',
+    chatQuota.status === 429 && state.counters.quota === 1 && JSON.stringify(chatQuota.json).includes('QUOTA_EXHAUSTED') && JSON.stringify(chatQuota.json).includes('quota exhausted'),
+    JSON.stringify({ status: chatQuota.status, body: chatQuota.json }).slice(0, 340)
+  )
+
+  const manualRefresh = await api('POST', '/api/cherry-cloud/refresh', {})
+  check('POST /api/cherry-cloud/refresh 刷新登录并同步模型', manualRefresh.status === 200 && manualRefresh.json?.phase === 'signed-in' && manualRefresh.json?.models?.length === 4 && manualRefresh.json?.lastError === null && state.verifyErrors.length === 0, JSON.stringify({ status: manualRefresh.status, models: manualRefresh.json?.models?.length, error: manualRefresh.json?.lastError }).slice(0, 280))
+
+  const disabled = await api('PATCH', '/api/cherry-cloud', { enabled: false })
+  const gwDisabled = await api('GET', '/api/gateway')
+  const enabled = await api('PATCH', '/api/cherry-cloud', { enabled: true })
+  check(
+    '停用 Cherry Plus 后模型从网关移除，重新启用后恢复',
+    disabled.status === 200 &&
+      disabled.json?.enabled === false &&
+      !(gwDisabled.json?.models || []).some((model) => model.providerId === 'cherryai-subscription') &&
+      enabled.status === 200 &&
+      enabled.json?.enabled === true &&
+      (await api('GET', '/api/gateway')).json?.models?.some((model) => model.providerId === 'cherryai-subscription'),
+    JSON.stringify({ disabled: disabled.json?.enabled, gwModels: (gwDisabled.json?.models || []).length }).slice(0, 260)
+  )
+
+  const revokeBefore = state.counters.revoke
+  const logout = await api('DELETE', '/api/cherry-cloud')
+  const gwAfterLogout = await api('GET', '/api/gateway')
+  check(
+    'DELETE /api/cherry-cloud 清除本地会话并尽力撤销远端会话',
+    logout.status === 200 &&
+      logout.json?.phase === 'signed-out' &&
+      logout.json?.connected === false &&
+      state.counters.revoke === revokeBefore + 1 &&
+      !(gwAfterLogout.json?.models || []).some((model) => model.providerId === 'cherryai-subscription'),
+    JSON.stringify({ phase: logout.json?.phase, revoke: state.counters.revoke, gwModels: (gwAfterLogout.json?.models || []).length }).slice(0, 300)
+  )
+
+  // Remote deployment fallback: complete login by pasting the callback URL instead of hitting loopback.
+  const startRemote = await api('POST', '/api/cherry-cloud/login/start', {})
+  const remoteAuth = state.auth
+  const badComplete = await api('POST', '/api/cherry-cloud/login/complete', { callbackUrl: 'http://127.0.0.1:1/cloud-auth/callback?authorization_id=bad&state=bad&handoff_code=handoff-smoke' })
+  check('手动回调地址不匹配时返回 400 且保持 pending', badComplete.status === 400 && badComplete.json?.error === 'cherry_cloud_callback_mismatch' && (await api('GET', '/api/cherry-cloud')).json?.phase === 'pending', JSON.stringify(badComplete.json).slice(0, 240))
+  const manualCallback = `http://127.0.0.1:${remoteAuth.callback_port}/cloud-auth/callback?authorization_id=${remoteAuth.authorization_id}&state=${encodeURIComponent(remoteAuth.state)}&handoff_code=handoff-smoke`
+  const manualComplete = await api('POST', '/api/cherry-cloud/login/complete', { callbackUrl: manualCallback })
+  check(
+    'POST /api/cherry-cloud/login/complete 支持手动粘贴回调地址完成登录',
+    startRemote.status === 200 &&
+      manualComplete.status === 200 &&
+      manualComplete.json?.phase === 'signed-in' &&
+      manualComplete.json?.models?.length === 4 &&
+      state.verifyErrors.length === 0,
+    JSON.stringify({ status: manualComplete.status, phase: manualComplete.json?.phase, models: manualComplete.json?.models?.length }).slice(0, 300)
+  )
+  await api('DELETE', '/api/cherry-cloud')
+
+  const startCancel = await api('POST', '/api/cherry-cloud/login/start', {})
+  const cancel = await api('POST', '/api/cherry-cloud/login/cancel', {})
+  check('POST /api/cherry-cloud/login/cancel 取消等待中的登录', startCancel.status === 200 && cancel.status === 200 && cancel.json?.phase === 'signed-out' && !cancel.json?.login, JSON.stringify({ status: cancel.status, phase: cancel.json?.phase }).slice(0, 220))
+}
+
 function getFreePort() {
   return new Promise((resolvePort, reject) => {
     const probe = createServer()
@@ -3258,7 +3728,7 @@ function getFreePort() {
   })
 }
 
-async function startOwnServer(adminToken) {
+async function startOwnServer(adminToken, cherryCloudUrl) {
   const port = await getFreePort()
   const dataDir = mkdtempSync(join(tmpdir(), 'csw-smoke-'))
   const child = spawn(process.execPath, [resolve(PROJECT_ROOT, 'node_modules/tsx/dist/cli.mjs'), 'server/index.ts'], {
@@ -3272,6 +3742,7 @@ async function startOwnServer(adminToken) {
       WEB_TOOLS_ALLOW_PRIVATE: '1',
       TASK_TICK_MS: '150',
       CHANNEL_POLL_MS: '100',
+      ...(cherryCloudUrl ? { CHERRY_CLOUD_API_ORIGIN: cherryCloudUrl, CHERRY_CLOUD_REGION: 'cn' } : {}),
       ...(adminToken ? { CHERRY_WEB_ADMIN_TOKEN: adminToken } : {})
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -3285,9 +3756,11 @@ async function startOwnServer(adminToken) {
 
 async function main() {
   let own = null
+  let cloudMock = null
   if (!BASE) {
     if (!ADMIN_TOKEN) ADMIN_TOKEN = `smoke-admin-${SUFFIX}`
-    own = await startOwnServer(ADMIN_TOKEN)
+    cloudMock = await mockCherryCloud()
+    own = await startOwnServer(ADMIN_TOKEN, cloudMock.url)
     BASE = `http://127.0.0.1:${own.port}`
   }
   console.log(`\nCherry Studio Web 冒烟测试 → ${BASE}${own ? '（已自动启动独立后端与临时数据目录）' : ''}`)
@@ -3324,6 +3797,7 @@ async function main() {
     await testChannels(mockUrl)
     await testMiniApps()
     await testBackup(mockUrl)
+    if (cloudMock) await testCherryCloud(gatewayKeys.key, cloudMock)
   } catch (error) {
     failed++
     failures.push(`uncaught: ${error?.stack || error}`)
@@ -3331,6 +3805,7 @@ async function main() {
   } finally {
     await cleanup()
     await waitForClose(mockServer)
+    if (cloudMock) await waitForClose(cloudMock.server)
     if (own) {
       await new Promise((resolveExit) => {
         own.child.once('exit', resolveExit)

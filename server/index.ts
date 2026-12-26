@@ -114,6 +114,17 @@ import {
 } from './services/channels'
 import { buildMiniAppsState, createMiniApp, deleteMiniApp, findPublicMiniApp, updateMiniApp, updateMiniAppsSettings } from './services/miniApps'
 import { applyBackupSnapshot, buildBackupSnapshot, buildBackupState, restoreBackupFromWebDav, updateBackupConfig, uploadBackupToWebDav } from './services/backup'
+import {
+  cancelCherryCloudLogin,
+  completeCherryCloudLogin,
+  getCherryCloudStatus,
+  initCherryCloudOnStartup,
+  logoutCherryCloud,
+  refreshCherryCloud,
+  setCherryCloudEnabled,
+  shutdownCherryCloud,
+  startCherryCloudLogin
+} from './services/cherryCloud'
 import { normalizeWebSearchProvider, testWebSearch } from './services/webTools'
 import { addAuditLog, getState, persist, type GatewayKeyRecord } from './store'
 
@@ -1162,6 +1173,33 @@ app.post('/api/documents/extract', async (c) => {
 })
 
 // ---------------------------------------------------------------------------
+// Cherry Plus / Cherry Cloud OAuth login (admin API)
+// ---------------------------------------------------------------------------
+
+app.get('/api/cherry-cloud', (c) => c.json(getCherryCloudStatus()))
+
+app.post('/api/cherry-cloud/login/start', async (c) => {
+  return c.json(await startCherryCloudLogin(c.req.header('origin')))
+})
+
+app.post('/api/cherry-cloud/login/cancel', (c) => c.json(cancelCherryCloudLogin()))
+
+app.post('/api/cherry-cloud/login/complete', async (c) => {
+  const body = await readJson(c)
+  return c.json(await completeCherryCloudLogin(body.callbackUrl ?? body.callback_url))
+})
+
+app.post('/api/cherry-cloud/refresh', async (c) => c.json(await refreshCherryCloud()))
+
+app.patch('/api/cherry-cloud', async (c) => {
+  const body = await readJson(c)
+  if (typeof body.enabled !== 'boolean') throw new GatewayError('请提供布尔值 enabled', 400, 'invalid_input')
+  return c.json(setCherryCloudEnabled(body.enabled))
+})
+
+app.delete('/api/cherry-cloud', async (c) => c.json(await logoutCherryCloud()))
+
+// ---------------------------------------------------------------------------
 // Knowledge base (admin API)
 // ---------------------------------------------------------------------------
 
@@ -1469,6 +1507,8 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: HOSTNAME }, (info
   startTaskScheduler()
   // Start Telegram polling for enabled IM channels.
   startAllChannels()
+  // Refresh a persisted Cherry Cloud session and sync its entitled models in the background.
+  initCherryCloudOnStartup()
 })
 
 let shuttingDown = false
@@ -1478,6 +1518,7 @@ async function shutdown(signal: string) {
   console.log(`\n[server] ${signal} received, closing MCP connections…`)
   stopTaskScheduler()
   shutdownChannels()
+  shutdownCherryCloud()
   try {
     await shutdownMcp()
   } catch {

@@ -4,6 +4,9 @@ import type {
   AuditLogEntry,
   BackupState,
   ChannelRecord,
+  CherryCloudCredentials,
+  CherryCloudPlan,
+  CherryCloudRuntimeState,
   GatewayLog,
   KnowledgeBase,
   KnowledgeChunk,
@@ -97,12 +100,22 @@ export interface RuntimeState {
   skills: SkillsState
   channels: ChannelRecord[]
   miniApps: { enabled: boolean; apps: MiniAppRecord[] }
+  cherryCloud: CherryCloudRuntimeState
   backup: {
     webdav: { url: string; username: string; password: string; filename: string }
     lastBackupAt: string | null
     lastRestoreAt: string | null
     lastBackupResult: { ok: boolean; message: string; status?: number; at: string } | null
   }
+}
+
+interface StoredCherryCloud {
+  credentialsEnc?: string
+  enabled?: boolean
+  models?: ModelConfig[]
+  lastSyncAt?: string | null
+  lastError?: string | null
+  plan?: CherryCloudPlan | null
 }
 
 interface StoredBackup {
@@ -160,6 +173,7 @@ interface StoredState {
   skills?: SkillsState
   channels?: ChannelRecord[]
   miniApps?: { enabled: boolean; apps: MiniAppRecord[] }
+  cherryCloud?: StoredCherryCloud
   backup?: StoredBackup
 }
 
@@ -204,6 +218,7 @@ const state: RuntimeState = {
   skills: { enabled: true, skills: [] },
   channels: [],
   miniApps: { enabled: true, apps: [] },
+  cherryCloud: { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null },
   backup: {
     webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
     lastBackupAt: null,
@@ -255,6 +270,37 @@ function toStored(): StoredState {
     skills: state.skills,
     channels: state.channels,
     miniApps: state.miniApps,
+    cherryCloud: (() => {
+      const cloud = state.cherryCloud
+      const creds = cloud.credentials
+      const persistableCreds = creds
+        ? {
+            version: 1,
+            device: creds.device,
+            machineId: creds.machineId,
+            machineCode: creds.machineCode,
+            session: creds.session
+              ? {
+                  apiOrigin: creds.session.apiOrigin,
+                  refreshToken: creds.session.refreshToken,
+                  sessionId: creds.session.sessionId,
+                  sessionExpiresAt: creds.session.sessionExpiresAt,
+                  deviceId: creds.session.deviceId,
+                  accountId: creds.session.accountId,
+                  displayName: creds.session.displayName
+                }
+              : null
+          }
+        : null
+      return {
+        enabled: cloud.enabled,
+        models: cloud.models,
+        lastSyncAt: cloud.lastSyncAt,
+        lastError: cloud.lastError,
+        plan: cloud.plan,
+        ...(persistableCreds ? { credentialsEnc: encryptSecret(JSON.stringify(persistableCreds)) } : {})
+      }
+    })(),
     backup: {
       webdav: {
         url: state.backup.webdav.url,
@@ -363,6 +409,51 @@ function parseMcpServer(raw: any): McpServerConfig | null {
   }
 }
 
+function parseCherryCloudCredentials(enc: unknown): CherryCloudCredentials | null {
+  if (typeof enc !== 'string' || !enc) return null
+  try {
+    const parsed = JSON.parse(decryptSecret(enc)) as any
+    if (!parsed || parsed.version !== 1) return null
+    const device = parsed.device
+    if (!device || typeof device.publicKey !== 'string' || typeof device.privateKey !== 'string') return null
+    if (typeof parsed.machineId !== 'string' || typeof parsed.machineCode !== 'string') return null
+    const s = parsed.session
+    let session: CherryCloudCredentials['session'] = null
+    if (s && typeof s === 'object') {
+      if (
+        typeof s.apiOrigin !== 'string' ||
+        typeof s.refreshToken !== 'string' ||
+        typeof s.sessionId !== 'string' ||
+        typeof s.deviceId !== 'string' ||
+        typeof s.accountId !== 'string' ||
+        !Number.isFinite(Number(s.sessionExpiresAt))
+      ) {
+        return null
+      }
+      session = {
+        apiOrigin: s.apiOrigin,
+        accessToken: '',
+        accessExpiresAt: 0,
+        refreshToken: s.refreshToken,
+        sessionId: s.sessionId,
+        sessionExpiresAt: Number(s.sessionExpiresAt),
+        deviceId: s.deviceId,
+        accountId: s.accountId,
+        displayName: typeof s.displayName === 'string' ? s.displayName : null
+      }
+    }
+    return {
+      version: 1,
+      device: { publicKey: device.publicKey, privateKey: device.privateKey },
+      machineId: parsed.machineId,
+      machineCode: parsed.machineCode,
+      session
+    }
+  } catch {
+    return null
+  }
+}
+
 export function loadState(): RuntimeState {
   state.providers = []
   state.gateway = { enabled: true, keys: [] }
@@ -384,6 +475,7 @@ export function loadState(): RuntimeState {
   state.skills = { enabled: true, skills: [] }
   state.channels = []
   state.miniApps = { enabled: true, apps: [] }
+  state.cherryCloud = { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null }
   state.backup = {
     webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
     lastBackupAt: null,
@@ -605,6 +697,32 @@ export function loadState(): RuntimeState {
         : []
     }
     const storedBackup = parsed.backup
+    const storedCloud = parsed.cherryCloud
+    const cloudModels = Array.isArray(storedCloud?.models)
+      ? storedCloud!.models
+          .filter((model) => model && typeof model.id === 'string')
+          .map((model): ModelConfig => ({
+            id: String(model.id),
+            name: String(model.name || model.id),
+            enabled: model.enabled !== false,
+            ...(Array.isArray(model.capabilities) ? { capabilities: model.capabilities.map(String) } : {}),
+            ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
+            ...(typeof model.maxOutputTokens === 'number' ? { maxOutputTokens: model.maxOutputTokens } : {}),
+            source: 'fetched'
+          }))
+      : []
+    const storedPlan = storedCloud?.plan
+    state.cherryCloud = {
+      credentials: parseCherryCloudCredentials(storedCloud?.credentialsEnc),
+      enabled: storedCloud?.enabled !== false,
+      models: cloudModels,
+      lastSyncAt: storedCloud?.lastSyncAt || null,
+      lastError: typeof storedCloud?.lastError === 'string' && storedCloud.lastError ? storedCloud.lastError : null,
+      plan:
+        storedPlan && typeof storedPlan.name === 'string'
+          ? { name: storedPlan.name, isFree: storedPlan.isFree === true, status: storedPlan.status === 'expired' ? 'expired' : storedPlan.status === 'inactive' ? 'inactive' : 'active' }
+          : null
+    }
     state.backup = {
       webdav: {
         url: typeof storedBackup?.webdav?.url === 'string' ? storedBackup.webdav.url : '',

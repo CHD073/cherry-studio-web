@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { GatewayError } from '../errors'
+import { cherryCloudChatFetch } from './cherryCloud'
 import type { FetchModelsResult, Protocol, ProviderConfig, TestResult } from '../../shared/types'
+
+export { GatewayError }
 
 export interface Usage {
   promptTokens: number
@@ -24,17 +28,6 @@ export interface AdapterResult {
 
 export interface AdapterOptions {
   signal?: AbortSignal
-}
-
-/** Error with a user-facing message and a suggested HTTP status for gateway responses. */
-export class GatewayError extends Error {
-  status: number
-  code: string
-  constructor(message: string, status = 400, code = 'invalid_request_error') {
-    super(message)
-    this.status = status
-    this.code = code
-  }
 }
 
 export function makeTracker(): Tracker {
@@ -278,6 +271,34 @@ async function callOpenAI(provider: ProviderConfig, modelId: string, body: any, 
     return { ok: true, status: 200, json, tracker }
   }
   if (!res.body) return { ok: false, status: 502, error: '上游未返回流式响应体' }
+  const tracker = makeTracker()
+  return { ok: true, status: 200, stream: tapOpenAISSE(res.body, tracker), tracker }
+}
+
+async function callCherryCloud(provider: ProviderConfig, modelId: string, body: any, signal?: AbortSignal): Promise<AdapterResult> {
+  const stream = Boolean(body.stream)
+  const payload: any = { ...body, model: modelId }
+  if (stream) payload.stream_options = { ...(body.stream_options || {}), include_usage: true }
+  const res = await cherryCloudChatFetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
+    body: JSON.stringify(payload),
+    signal
+  })
+  if (!res.ok) {
+    const code = res.headers.get('cherry-error-code') || ''
+    const error = await responseError(res)
+    return { ok: false, status: res.status, error: code && !error.includes(code) ? `${error} · ${code}` : error }
+  }
+  if (!stream) {
+    const json = await res.json()
+    const tracker = makeTracker()
+    const text = json?.choices?.[0]?.message?.content
+    if (typeof text === 'string') tracker.preview = truncatePreview(text)
+    setTrackerUsage(tracker, readOpenAIUsage(json?.usage))
+    return { ok: true, status: 200, json, tracker }
+  }
+  if (!res.body) return { ok: false, status: 502, error: 'Cherry Cloud 未返回流式响应体' }
   const tracker = makeTracker()
   return { ok: true, status: 200, stream: tapOpenAISSE(res.body, tracker), tracker }
 }
@@ -1030,6 +1051,7 @@ export async function createChatCompletion(
   options: AdapterOptions = {}
 ): Promise<AdapterResult> {
   try {
+    if (provider.protocol === 'cherry-cloud') return await callCherryCloud(provider, modelId, body, options.signal)
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
     if (provider.protocol === 'anthropic') return await callAnthropic(provider, modelId, body, options.signal)
@@ -1060,6 +1082,9 @@ export async function createEmbeddings(
   options: AdapterOptions = {}
 ): Promise<EmbeddingsResult> {
   try {
+    if (provider.protocol === 'cherry-cloud') {
+      throw new GatewayError('Cherry Plus 不支持 Embeddings，请为 Embedding 模型使用 OpenAI 兼容或 Gemini 协议的供应商', 400, 'embeddings_unsupported')
+    }
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
     if (provider.protocol === 'anthropic') {

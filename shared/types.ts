@@ -1,4 +1,4 @@
-export type Protocol = 'openai' | 'anthropic' | 'gemini'
+export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'cherry-cloud'
 
 export interface SuggestedModel {
   id: string
@@ -27,6 +27,7 @@ export interface ModelConfig {
   enabled: boolean
   capabilities?: string[]
   contextWindow?: number
+  maxOutputTokens?: number
   source?: 'preset' | 'manual' | 'fetched'
 }
 
@@ -568,6 +569,74 @@ export interface MiniAppRecord {
 export interface MiniAppsState {
   enabled: boolean
   apps: MiniAppRecord[]
+}
+
+export type CherryCloudPhase = 'signed-out' | 'pending' | 'signed-in'
+export type CherryCloudEdition = 'cn' | 'global'
+
+export interface CherryCloudDevice {
+  publicKey: string
+  /** PKCS#8 DER, base64 (same format as Cherry Studio's cherry-account.json). */
+  privateKey: string
+}
+
+export interface CherryCloudSession {
+  apiOrigin: string
+  accessToken: string
+  accessExpiresAt: number
+  refreshToken: string
+  sessionId: string
+  sessionExpiresAt: number
+  deviceId: string
+  accountId: string
+  displayName: string | null
+}
+
+export interface CherryCloudCredentials {
+  version: 1
+  device: CherryCloudDevice
+  /** Stable machine identity used to derive the Cherry Cloud machine code. */
+  machineId: string
+  machineCode: string
+  session: CherryCloudSession | null
+}
+
+export interface CherryCloudPlan {
+  name: string
+  isFree: boolean
+  status: 'active' | 'inactive' | 'expired'
+}
+
+export interface CherryCloudRuntimeState {
+  credentials: CherryCloudCredentials | null
+  enabled: boolean
+  models: ModelConfig[]
+  lastSyncAt: string | null
+  lastError: string | null
+  plan: CherryCloudPlan | null
+}
+
+export interface CherryCloudStatus {
+  phase: CherryCloudPhase
+  connected: boolean
+  enabled: boolean
+  edition: CherryCloudEdition
+  apiOrigin: string
+  account?: {
+    displayName: string | null
+    accountId: string
+    deviceId: string
+    sessionExpiresAt: number
+  }
+  plan?: CherryCloudPlan | null
+  login?: {
+    authorizationUrl: string
+    expiresAt: string
+    region: CherryCloudEdition
+  }
+  models: ModelConfig[]
+  lastSyncAt: string | null
+  lastError: string | null
 }
 
 export interface BackupState {

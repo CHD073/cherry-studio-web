@@ -1,6 +1,7 @@
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelConfig, ProviderConfig } from '../../shared/types'
 import { newId, sha256 } from '../security'
 import { addLog, getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
+import { getCherryCloudProvider } from './cherryCloud'
 import {
   callOpenAIJson,
   callOpenAISpeech,
@@ -57,17 +58,23 @@ export function errorBody(error: unknown): { status: number; json: any } {
   return { status: 500, json: openaiError(error instanceof Error ? error.message : 'Internal error', 500, 'internal_error').json }
 }
 
+function effectiveProviders(): ProviderConfig[] {
+  const providers = getState().providers
+  const cloud = getCherryCloudProvider()
+  return cloud ? [...providers, cloud] : providers
+}
+
 export function listGatewayModels(): GatewayModel[] {
-  const state = getState()
+  const providers = effectiveProviders()
   const counters = new Map<string, number>()
-  for (const provider of state.providers) {
+  for (const provider of providers) {
     if (!provider.enabled) continue
     for (const model of provider.models) {
       if (model.enabled) counters.set(model.id, (counters.get(model.id) || 0) + 1)
     }
   }
   const models: GatewayModel[] = []
-  for (const provider of state.providers) {
+  for (const provider of providers) {
     if (!provider.enabled) continue
     for (const model of provider.models) {
       if (!model.enabled) continue
@@ -108,7 +115,7 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
       }
     }
   }
-  const providers = state.providers
+  const providers = effectiveProviders()
 
   const colon = wanted.indexOf(':')
   if (colon > 0) {

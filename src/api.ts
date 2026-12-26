@@ -2,6 +2,7 @@ import type {
   AuditLogEntry,
   BackupState,
   ChannelsState,
+  CherryCloudStatus,
   FetchModelsResult,
   GatewayLog,
   GatewayState,
@@ -148,6 +149,16 @@ export const api = {
     ),
   bulkModels: (id: string, action: 'enable-all' | 'disable-all' | 'remove-disabled') =>
     request<{ provider: ProviderConfig }>('POST', `/api/providers/${encodeURIComponent(id)}/models/bulk`, { action }),
+
+  // Cherry Plus (Cherry Cloud OAuth login)
+  getCherryCloud: () => request<CherryCloudStatus>('GET', '/api/cherry-cloud'),
+  startCherryCloudLogin: () => request<CherryCloudStatus>('POST', '/api/cherry-cloud/login/start', {}),
+  cancelCherryCloudLogin: () => request<CherryCloudStatus>('POST', '/api/cherry-cloud/login/cancel', {}),
+  completeCherryCloudLogin: (callbackUrl: string) =>
+    request<CherryCloudStatus>('POST', '/api/cherry-cloud/login/complete', { callbackUrl }),
+  refreshCherryCloud: () => request<CherryCloudStatus>('POST', '/api/cherry-cloud/refresh', {}),
+  setCherryCloudEnabled: (enabled: boolean) => request<CherryCloudStatus>('PATCH', '/api/cherry-cloud', { enabled }),
+  logoutCherryCloud: () => request<CherryCloudStatus>('DELETE', '/api/cherry-cloud'),
 
   // Gateway
   getGateway: () => request<GatewayState>('GET', '/api/gateway'),

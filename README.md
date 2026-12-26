@@ -2,7 +2,7 @@
 
 一个只保留十四个核心能力的 Cherry Studio 网页版独立应用：
 
-1. **模型服务**：管理各家模型供应商的 API Key、Base URL 与模型列表
+1. **模型服务**：管理各家模型供应商的 API Key、Base URL 与模型列表，并支持通过网页 OAuth 登录 Cherry Cloud 使用 Cherry Plus 订阅模型
 2. **API 网关**：把已启用的模型统一封装成 OpenAI 兼容（Chat / Embeddings / Images / Speech / Transcriptions / Rerank / Responses）、Anthropic Messages 兼容（`/v1/messages`）、文档文本提取（`/v1/documents/extract`，含 PDF 文本层与 OCR）与模型列表接口，并支持模型别名、失败重试与回退
 3. **MCP 服务器**：连接、检查并调用 MCP 的工具、资源与 Prompt
 4. **MCP 聚合网关**：把已启用并连接的 MCP 服务器聚合为一个 Streamable HTTP 端点 `/mcp`，按网关密钥限定可访问的服务器与具体工具，并附带内置联网工具（`web_search` / `web_fetch`）、知识库工具（`knowledge_list` / `knowledge_search`）、记忆工具（`memory_*`）、技能工具（`skill_list` / `skill_get`）与提示词库 MCP Prompts
@@ -34,6 +34,13 @@
 - 模型管理：从上游拉取模型并多选添加、手动批量添加、单个 / 批量启用停用、删除、搜索筛选
 - 测试连接：使用当前表单中的地址与密钥探测上游，并返回发现的模型数量与耗时
 - 本地供应商（如 Ollama）允许不填 API Key
+- **Cherry Plus（Cherry Cloud 网页 OAuth 登录）**：
+  - 在「模型服务」页顶部的 Cherry Plus 卡片点击「登录 Cherry Cloud」，浏览器打开 Cherry Cloud 官方授权页；登录 / 扫码授权完成后自动回到本页面
+  - 授权流程与 Cherry Studio 桌面端一致：PKCE（S256）+ Ed25519 设备密钥 + 机器码；服务端在本机 `127.0.0.1` 随机端口启动一次性回调接收器。若部署在远程服务器导致浏览器无法访问回调端口，可复制地址栏中的完整回调 URL，在页面内「手动粘贴回调地址完成登录」
+  - 登录成功后自动拉取账号权益与模型目录，把已授权的 Cherry Plus 模型接入网关（虚拟供应商 `cherryai-subscription`，显示名「Cherry Plus」）；Playground、`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、定时任务、IM 频道与模型路由都可直接使用
+  - 聊天请求通过 Cherry Cloud `/v1/chat/completions` 发出，携带 Bearer accessToken 与 Ed25519 设备签名（签名版本 v2、`Cherry-*` 请求头、`Idempotency-Key`）；accessToken 临近过期时自动用 refreshToken 轮换，`401 AUTH_REQUIRED` 自动刷新重放，`409 REQUEST_REPLAYED` 使用同一 Idempotency-Key 重放，`429 QUOTA_EXHAUSTED` 返回可读错误
+  - 设备私钥、refreshToken、accessToken 只保存在服务端并整体 AES-256-GCM 加密，不返回给浏览器、不写入日志；可在卡片中停用 Cherry Plus（保留登录）、同步模型、退出登录（清除本地会话并尽力撤销远端会话）
+  - 当前仅同步 `endpoint_type = openai-chat-completions` 的已授权模型；Cherry Plus 不提供 Embeddings；不支持导入 Cherry Studio 桌面端已有的 `cherry-account.json`（必须通过本应用网页 OAuth 登录）
 
 ### 2. API 网关
 
@@ -181,7 +188,7 @@
 ### 14. 备份与同步
 
 - 快照格式：`{ format: "cherry-studio-web-backup", version: 1, exportedAt, data }`，包含供应商、API 网关（开关、密钥含哈希 / 权限 / 配额、最近 500 条网关对话日志）、MCP 服务器、MCP 聚合网关开关、内置联网工具、知识库（文档 / 切片 / 向量）、记忆、定时任务（含最近运行结果）、提示词库、Skills、路由策略与别名、IM 频道（含 Bot Token / 频道令牌）、Mini Apps 及开关
-- 不包含：WebDAV 配置与备份历史、管理审计日志、累计用量计数、任务运行日志、MCP 调用日志；导入后这些内容保持不变
+- 不包含：WebDAV 配置与备份历史、管理审计日志、累计用量计数、任务运行日志、MCP 调用日志、Cherry Cloud 登录凭据；导入后这些内容保持不变（Cherry Cloud 恢复备份后需重新网页登录）
 - 本地快照：`GET /api/backup/export`（下载完整 JSON，密钥为明文，请妥善保管）、`POST /api/backup/import`（传 `{ snapshot }` 或直接传快照；校验格式与版本，逐字段清洗并覆盖本机配置，随后重启 Telegram 频道轮询）
 - WebDAV 同步：`GET /api/backup` 返回配置状态与最近上传 / 恢复时间（不返回密码）；`PATCH /api/backup` 更新 `{ webdav: { url, username?, password?, filename? } }`，密码 AES-256-GCM 加密保存，`filename` 不能包含路径分隔符或 `..`（≤ 120 字符）
 - 手动上传 / 恢复：`POST /api/backup/webdav/upload` 以 PUT 上传到 `<url>/<filename>`（配置了用户名 / 密码时使用 HTTP Basic，超时 20 秒）；`POST /api/backup/webdav/download` 下载并导入后恢复配置、重启频道轮询；结果与时间记录在 `lastBackupResult` / `lastBackupAt` / `lastRestoreAt`
@@ -192,6 +199,7 @@
 ## 技术栈
 
 - 后端：Node.js + TypeScript（`tsx` 直接运行）、[Hono](https://hono.dev/) + `@hono/node-server`
+- Cherry Plus 登录：Node.js 内置 `crypto`（Ed25519、PKCE、HMAC-SHA256）与本地一次性 HTTP 回调接收器，无额外第三方依赖
 - 前端：React 19 + Vite 8 + Tailwind CSS v4 + `lucide-react`
 - MCP：[`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk)
 - 供应商目录：`@cherrystudio/provider-registry`
@@ -205,9 +213,11 @@ cherry-studio-web/
 │  ├─ catalog.ts           # 预设供应商、模型 ID 规则与排序
 │  ├─ store.ts             # JSON 持久化
 │  ├─ security.ts          # AES-256-GCM 加解密、网关密钥生成、管理员令牌校验
+│  ├─ errors.ts            # GatewayError
 │  ├─ demo-mcp.mjs         # 离线演示 MCP 服务器
 │  ├─ services/
-│  │  ├─ llm.ts            # OpenAI / Anthropic / Gemini 协议适配
+│  │  ├─ llm.ts            # OpenAI / Anthropic / Gemini / Cherry Cloud 协议适配
+│  │  ├─ cherryCloud.ts    # Cherry Plus（Cherry Cloud 网页 OAuth、设备签名、模型同步、聊天请求）
 │  │  ├─ gateway.ts        # 网关鉴权、模型解析、日志
 │  │  ├─ anthropic.ts      # Anthropic Messages 兼容（/v1/messages、流式事件转换、count_tokens）
 │  │  ├─ mcp.ts            # MCP 连接、工具、资源、Prompt、导入
@@ -266,7 +276,7 @@ pnpm start
 
 ### 5 分钟上手建议
 
-1. 在「模型服务」点击 **添加提供商**，选择预设或「自定义提供商」，填写 API Key（本地 Ollama 可留空）与 Base URL，保存后可 **测试连接**、**从上游获取** 模型
+1. 在「模型服务」点击 **添加提供商**，选择预设或「自定义提供商」，填写 API Key（本地 Ollama 可留空）与 Base URL，保存后可 **测试连接**、**从上游获取** 模型；如需使用 Cherry Plus 订阅模型，可在同页顶部的 Cherry Plus 卡片点击 **登录 Cherry Cloud**，在浏览器中完成网页授权后自动同步已授权模型
 2. 在「API 网关」点击 **创建密钥**，复制只显示一次的明文密钥；在 **Playground** 里选择模型即可直接对话，或切到 **多模型对比** 并排比较 2-4 个模型，也可以在 **快速接入** 中复制 cURL / JS 示例
 3. 在「MCP 服务器」点击 **一键添加演示服务器**，连接成功后打开 **详情与调用**，试用 `roll_dice` 工具、读取 `demo://about` 资源、获取 `code_review` Prompt
 4. 在同一页顶部的 **MCP 聚合网关** 卡片复制 `/mcp` 端点，按需调整密钥的 MCP 访问范围，把 Claude Code 或通用 `mcpServers` JSON 示例粘贴到本地 Agent 即可通过网关调用演示服务器的 `echo`、`roll_dice` 等工具
@@ -679,6 +689,39 @@ curl http://127.0.0.1:8787/mcp `
 
 ---
 
+## Docker 部署
+
+项目自带多阶段 `Dockerfile`、`docker-compose.yml` 与 `.env.example`，使用 `node:22-bookworm-slim`（Debian 12 slim，glibc）作为构建与运行基础镜像，原生依赖 `@napi-rs/canvas` 直接使用 `linux-x64-gnu` 预编译包，适合 PDF 栅格化与 OCR。
+
+```powershell
+# 1. 准备环境变量（.env 已在 .gitignore 中，不会被提交）
+Copy-Item .env.example .env
+# 编辑 .env：至少设置 CSW_BIND、CSW_PORT；对外开放时务必设置 CHERRY_WEB_ADMIN_TOKEN
+
+# 2. 构建并启动
+docker compose up -d --build
+
+# 3. 查看状态与日志
+docker compose ps
+docker compose logs -f --tail 100
+
+# 4. 停止 / 更新
+docker compose down
+docker compose up -d --build
+```
+
+要点：
+
+- 镜像构建分三个阶段：`deps`（完整依赖 + `pnpm build`）→ `prod-deps`（`pnpm prune --prod`）→ 运行镜像（只保留生产依赖、`dist/`、`server/`、`shared/`、`package.json`、`tsconfig.json`）
+- 运行镜像以非 root 的 `node` 用户（uid 1000）运行；数据目录绑定为 `./data:/data`，请确保宿主机 `./data` 对 uid 1000 可写（Linux 上可执行 `chown -R 1000:1000 ./data`；Windows Docker Desktop 通常无需处理）
+- 容器内固定 `NODE_ENV=production`、`HOST=0.0.0.0`、`PORT=8787`、`CHERRY_WEB_DATA_DIR=/data`；Compose 将端口发布到 `${CSW_BIND}:${CSW_PORT}`，默认 `127.0.0.1:8787`（仅本机），对外开放可设 `CSW_BIND=0.0.0.0`
+- 远程部署时设置 `CHERRY_WEB_PUBLIC_URL=http://你的域名:端口`，让 Cherry Cloud OAuth 回调跳转回可访问的前端地址
+- `docker-compose.yml` 添加了 `host.docker.internal:host-gateway`，方便容器访问宿主机上的服务（如本地 WebDAV / 代理）；Linux 上由 Docker 自动映射到宿主机网关
+- MCP 的 `stdio` 模板在容器内只能直接运行镜像里已有的命令（`node` / `npx`）；依赖 `uvx` / Python 的服务器需要自行扩展镜像或改用远程 HTTP / SSE MCP
+- 停止并删除容器（保留 `./data`）：`docker compose down`；连同数据一起清理需手动删除 `./data` 或使用命名卷并 `docker compose down -v`
+
+---
+
 ## 配置项
 
 | 环境变量 | 默认值 | 说明 |
@@ -688,6 +731,11 @@ curl http://127.0.0.1:8787/mcp `
 | `CHERRY_WEB_ADMIN_TOKEN` | 未设置 | 设置后启用管理 API 鉴权：除 `/api/health`、`/api/auth/*` 外的所有 `/api/*` 请求必须携带 `Authorization: Bearer <令牌>` 或 `x-admin-token`，界面会显示登录页；未设置时管理接口不鉴权（仅建议监听 `127.0.0.1` 时使用） |
 | `CHERRY_WEB_DATA_DIR` | `./data`（相对启动目录） | 数据目录，存放 `db.json` 与 `.secret.key` |
 | `CHERRY_WEB_SECRET` | 未设置 | 设置后由它派生 AES-256-GCM 密钥，不再读写 `data/.secret.key`；修改后旧密文将无法解密 |
+| `CHERRY_CLOUD_REGION` | 自动解析 | Cherry Plus 登录区域：`cn`（`cloud.cherryai.com.cn`）或 `global`（`cloud.cherryai.com`）。未设置时调用 `config.cherry-ai.com/v1/resolve` 并按本机时区推断 |
+| `CHERRY_CLOUD_CLIENT_VERSION` | `2.2.8` | 登录授权请求中声明的 Cherry Studio 客户端版本，用于兼容 Cherry Cloud 服务端版本校验；如官方要求更高版本可调整 |
+| `CHERRY_WEB_PUBLIC_URL` | 未设置 | 可选：Cherry Cloud OAuth 完成后浏览器跳转回的前端公开地址（`http://` 或 `https://`，取其 origin）；未设置时使用登录请求的 `Origin`，否则回退 `http://127.0.0.1:<PORT>` |
+| `CHERRY_CLOUD_MACHINE_ID` | 未设置 | 可选：指定机器 ID（32 位十六进制或 UUID）用于生成 Cherry Cloud 机器码；未设置时读取系统机器 ID（Windows MachineGuid / Linux machine-id / macOS IOPlatformUUID），都取不到时首次登录生成随机 ID 并随凭据保存 |
+| `CHERRY_CLOUD_API_ORIGIN` | 未设置 | **仅开发 / 冒烟测试**：覆盖 Cherry Cloud API origin（例如本地 mock 服务）；生产环境请勿设置，否则登录与模型请求会发往该地址 |
 | `BACKEND_URL` | `http://127.0.0.1:8787` | 仅开发模式：Vite 代理目标 |
 | `MCP_GATEWAY_WAIT_MS` | `20000` | MCP 聚合网关处理列表请求时，等待已启用但尚未连接完成的服务器的最长时间（毫秒） |
 | `WEB_TOOLS_ALLOW_PRIVATE` | 未设置 | 设为 `1` 时允许 `web_fetch` 抓取本机 / 内网地址。**仅供本地开发或冒烟测试使用，切勿在开放环境中启用**（会关闭 SSRF 防护） |
@@ -714,7 +762,7 @@ pnpm typecheck   # TypeScript 类型检查
 pnpm smoke       # 端到端冒烟测试
 ```
 
-`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV mock 服务完成 385 项检查（管理鉴权、供应商、模型拉取、连接测试、网关密钥、流式与非流式对话、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）等），结束后自动清理，不触碰真实的 `data/`。
+`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 405 项检查（管理鉴权、供应商、模型拉取、连接测试、网关密钥、流式与非流式对话、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销）等），结束后自动清理，不触碰真实的 `data/`。
 
 如需测试正在运行的实例：
 
@@ -731,7 +779,8 @@ pnpm smoke
 ## 安全说明与已知限制
 
 - **管理鉴权**：未设置 `CHERRY_WEB_ADMIN_TOKEN` 时管理界面与管理 API 没有登录鉴权（视为本机可信环境），默认只监听 `127.0.0.1`。准备监听 `0.0.0.0` 或开放远程访问时，请设置足够强的 `CHERRY_WEB_ADMIN_TOKEN` 启用管理登录与 `/api/*` 令牌校验，并在前面加 HTTPS 反向代理或 VPN；`/v1/*` 与 `/mcp` 始终使用各自的网关密钥鉴权并开启 CORS。注意管理员令牌与网关密钥均以明文随请求头传输，不要在不可信网络直接暴露纯 HTTP 端口。
-- **凭据加密**：供应商 API Key、MCP 环境变量与请求头使用 AES-256-GCM 加密后写入 `db.json`；密钥来自 `CHERRY_WEB_SECRET` 或自动生成的 `data/.secret.key`。请妥善保管数据目录；`/api/providers` 等管理接口会向本机界面回传密钥用于编辑，但 MCP 详情只显示掩码。
+- **凭据加密**：供应商 API Key、MCP 环境变量与请求头、Cherry Cloud 设备私钥 / refreshToken / accessToken 使用 AES-256-GCM 加密后写入 `db.json`；密钥来自 `CHERRY_WEB_SECRET` 或自动生成的 `data/.secret.key`。请妥善保管数据目录；`/api/providers` 等管理接口会向本机界面回传密钥用于编辑，但 MCP 详情只显示掩码。
+- **Cherry Plus 登录**：`GET /api/cherry-cloud` 只返回脱敏状态、账号显示名、套餐与模型目录，绝不返回私钥、refreshToken 或 accessToken；管理端登录/回调/刷新/退出接口受 `CHERRY_WEB_ADMIN_TOKEN` 保护，审计日志不记录请求体（回调地址中的 `handoff_code` 不会落盘）。设备私钥与 refreshToken 等同于账号登录凭据：获取 `data/db.json` 与 `.secret.key` 即可离线刷新会话，请限制数据目录权限。退出登录会清除本地会话并尽力调用 Cherry Cloud 撤销当前会话；如怀疑泄露，请在 Cherry Cloud 账号中撤销设备会话。远程部署时手动粘贴的回调 URL 含一次性 `handoff_code`，请勿分享或保留在浏览器历史之外的不可信位置。
 - **网关密钥**：仅在创建时返回一次明文，服务端只保存 SHA-256 哈希，遗失后只能删除重建。清空 `/v1` 网关日志会清零各密钥的模型调用计数；清空 MCP 日志会清零 MCP 调用计数。
 - **MCP 聚合网关授权**：所有既有网关密钥在升级后默认 `mcpAccess = all`，即可以经 `/mcp` 访问全部已启用的 MCP 服务器；如给不同 Agent 发放不同密钥，请在「MCP 服务器」页顶部卡片按密钥收紧为「指定服务器」或「禁止访问」。聚合网关只暴露已启用且已连接的服务器，停用服务器或停用密钥立即生效。
 - **MCP 聚合网关行为**：`/mcp` 为无状态模式（每个请求独立处理，不保留会话），工具调用会原样转发上游的 `content` / `isError` / `structuredContent`，不转发上游的进度通知与采样请求；资源 URI 会被改写为 `cherry-mcp://` 形式，工具 / Prompt / 资源名称按服务器前缀加命名空间；调用日志只保存目标、状态、耗时、错误与最多 300 字符的结果预览，不保存完整参数。
@@ -750,6 +799,6 @@ pnpm smoke
 - **MCP 连接**：需要本机可用的 `node` / `npx` / `uvx` 等命令；使用 `npx` 的模板首次启动需要联网下载包。部分服务器需要配置环境变量（如 `GITHUB_PERSONAL_ACCESS_TOKEN`），可在模板或手动配置中填写。
 - **数据存储**：所有数据保存在单个 JSON 文件，适合个人本地使用，不适合多实例并发写入或大规模多人共享。
 - **模型目录**：预设模型来自 `@cherrystudio/provider-registry` 的内置目录，仅作为推荐与默认值；不同账号实际可用模型以上游为准，可通过「从上游获取」或手动添加补充。
-- **兼容范围**：网关提供 OpenAI Chat Completions、Responses（`/v1/responses`）、Embeddings、Images、Speech、Transcriptions、Rerank、文档文本提取与模型列表接口，Anthropic Messages 兼容的 `/v1/messages` 与 `/v1/messages/count_tokens`，以及 `/v1/skills` 分发接口；不包含 Moderations、Files、Batch 等其它 OpenAI 端点。文档提取支持 PDF 文本层与 OCR（扫描件 / 图片，依赖 `tesseract.js` 与内置英中语言包；PDF OCR 仅前 6 页，不保留版式 / 表格 / 公式，精度受图片质量影响）。Responses 接口不支持服务端会话状态（`store` / `previous_response_id`）与内置非 function 工具。MCP 聚合网关提供 Streamable HTTP（无状态、JSON 响应）的工具 / 资源 / Prompt，不包含资源订阅、采样、elicitation 与服务端主动通知。IM 频道只支持 Telegram Bot 长轮询与通用入站 Webhook，不包含企业微信 / 飞书 / 钉钉双向机器人协议；备份同步只支持手动快照与 WebDAV 单文件覆盖上传，不包含定时自动同步、增量同步或多设备冲突合并。
+- **兼容范围**：网关提供 OpenAI Chat Completions、Responses（`/v1/responses`）、Embeddings、Images、Speech、Transcriptions、Rerank、文档文本提取与模型列表接口，Anthropic Messages 兼容的 `/v1/messages` 与 `/v1/messages/count_tokens`，以及 `/v1/skills` 分发接口；不包含 Moderations、Files、Batch 等其它 OpenAI 端点。文档提取支持 PDF 文本层与 OCR（扫描件 / 图片，依赖 `tesseract.js` 与内置英中语言包；PDF OCR 仅前 6 页，不保留版式 / 表格 / 公式，精度受图片质量影响）。Responses 接口不支持服务端会话状态（`store` / `previous_response_id`）与内置非 function 工具。MCP 聚合网关提供 Streamable HTTP（无状态、JSON 响应）的工具 / 资源 / Prompt，不包含资源订阅、采样、elicitation 与服务端主动通知。IM 频道只支持 Telegram Bot 长轮询与通用入站 Webhook，不包含企业微信 / 飞书 / 钉钉双向机器人协议；备份同步只支持手动快照与 WebDAV 单文件覆盖上传，不包含定时自动同步、增量同步或多设备冲突合并。Cherry Plus 网页登录使用 Cherry Cloud 桌面授权协议（客户端版本 `2.2.8`），属于非公开接口，可能随官方客户端升级而变化；当前只同步 `openai-chat-completions` 端点的已授权模型，不支持 Anthropic Messages 端点模型与 Embeddings，模型额度与可用性以 Cherry Cloud 账号权益为准。
 
 重置数据：停止服务后删除 `data/db.json`（以及希望轮换加密密钥时的 `data/.secret.key`）即可。

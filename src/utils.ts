@@ -54,6 +54,7 @@ export function relativeTime(iso?: string | null): string {
 export function protocolLabel(protocol: string): string {
   if (protocol === 'anthropic') return 'Anthropic'
   if (protocol === 'gemini') return 'Gemini'
+  if (protocol === 'cherry-cloud') return 'Cherry Plus'
   return 'OpenAI 兼容'
 }
 

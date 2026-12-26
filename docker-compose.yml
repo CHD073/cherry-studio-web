@@ -1,0 +1,37 @@
+services:
+  cherry-studio-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cherry-studio-web:local
+    container_name: cherry-studio-web
+    restart: unless-stopped
+    ports:
+      - "${CSW_BIND:-127.0.0.1}:${CSW_PORT:-8787}:8787"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 8787
+      CHERRY_WEB_DATA_DIR: /data
+      CHERRY_WEB_ADMIN_TOKEN: ${CHERRY_WEB_ADMIN_TOKEN:-}
+      CHERRY_WEB_SECRET: ${CHERRY_WEB_SECRET:-}
+      CHERRY_WEB_PUBLIC_URL: ${CHERRY_WEB_PUBLIC_URL:-}
+      CHERRY_CLOUD_REGION: ${CHERRY_CLOUD_REGION:-}
+      CHERRY_CLOUD_CLIENT_VERSION: ${CHERRY_CLOUD_CLIENT_VERSION:-2.2.8}
+      CHERRY_WEB_OCR_LANGS: ${CHERRY_WEB_OCR_LANGS:-eng+chi_sim}
+      TASK_TICK_MS: ${TASK_TICK_MS:-10000}
+      CHANNEL_POLL_MS: ${CHANNEL_POLL_MS:-2000}
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

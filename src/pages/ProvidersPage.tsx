@@ -15,6 +15,7 @@ import {
   useToast
 } from '../components/ui'
 import { AddProviderModal } from './providers/AddProviderModal'
+import { CherryCloudCard } from './providers/CherryCloudCard'
 import { ProviderDetail } from './providers/ProviderDetail'
 
 const QUICK_ADD_IDS = ['openai', 'anthropic', 'gemini', 'deepseek', 'silicon', 'dashscope', 'moonshot', 'ollama']
@@ -119,6 +120,8 @@ export function ProvidersPage({ onOpenGateway }: { onOpenGateway: () => void }) 
           </>
         }
       />
+
+      <CherryCloudCard onOpenGateway={onOpenGateway} />
 
       {loading && providers.length === 0 ? (
         <Card className="flex flex-col items-center justify-center gap-3 py-20">
