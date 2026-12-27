@@ -19,7 +19,7 @@ import {
   Zap
 } from 'lucide-react'
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, GatewayState } from '../../shared/types'
-import { api, errorMessage } from '../api'
+import { api, errorMessage, getAdminToken } from '../api'
 import { cn, copyText, formatDuration, formatNumber, formatTime, relativeTime, truncate } from '../utils'
 import {
   Badge,
@@ -53,6 +53,29 @@ interface CreatedKey {
 
 function randomId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+/** Playground uses raw fetch for streaming; it still needs the admin token when admin auth is enabled. */
+function playgroundChatHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const adminToken = getAdminToken()
+  if (adminToken) headers.Authorization = `Bearer ${adminToken}`
+  return headers
+}
+
+async function playgroundChatError(res: Response): Promise<string> {
+  let message = `请求失败（HTTP ${res.status}）`
+  try {
+    const data = await res.json()
+    const code = data?.error?.code || (typeof data?.error === 'string' ? data.error : undefined)
+    if (res.status === 401 && (code === 'admin_auth_required' || code === 'admin_token_invalid')) {
+      window.dispatchEvent(new CustomEvent('csw-auth-required'))
+    }
+    message = data?.error?.message || data?.message || message
+  } catch {
+    // keep the generic HTTP message
+  }
+  return message
 }
 
 export function GatewayPage({ onOpenProviders }: { onOpenProviders: () => void }) {
@@ -1120,20 +1143,11 @@ function PlaygroundPanel({
       try {
         const res = await fetch('/api/gateway/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: playgroundChatHeaders(),
           body: JSON.stringify({ model: model.qualified, messages: requestMessages, stream: true }),
           signal: controller.signal
         })
-        if (!res.ok) {
-          let message = `请求失败（HTTP ${res.status}）`
-          try {
-            const data = await res.json()
-            message = data?.error?.message || data?.message || message
-          } catch {
-            // keep the generic HTTP message
-          }
-          throw new Error(message)
-        }
+        if (!res.ok) throw new Error(await playgroundChatError(res))
         if (!res.body) throw new Error('当前浏览器不支持读取流式响应')
         const reader = res.body.getReader()
         const decoder = new TextDecoder()
@@ -1247,21 +1261,12 @@ function PlaygroundPanel({
     try {
       const res = await fetch('/api/gateway/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: playgroundChatHeaders(),
         body: JSON.stringify({ model: modelValue, messages: requestMessages, stream }),
         signal: controller.signal
       })
 
-      if (!res.ok) {
-        let message = `请求失败（HTTP ${res.status}）`
-        try {
-          const data = await res.json()
-          message = data?.error?.message || data?.message || message
-        } catch {
-          // keep the generic HTTP message
-        }
-        throw new Error(message)
-      }
+      if (!res.ok) throw new Error(await playgroundChatError(res))
 
       if (stream) {
         if (!res.body) throw new Error('当前浏览器不支持读取流式响应')
