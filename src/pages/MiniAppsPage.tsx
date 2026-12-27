@@ -20,24 +20,22 @@ import {
   Card,
   ConfirmModal,
   CopyButton,
+  Disclosure,
   EmptyState,
   Field,
   Input,
   Modal,
   Notice,
   PageHeader,
-  SectionTitle,
-  Spinner,
+  PageState,
   Switch,
   Textarea,
   useToast
 } from '../components/ui'
 
 /**
- * Build a data: URL for the in-page preview. data: documents get an opaque origin (no access to the
- * admin UI's localStorage / DOM, same as the public CSP-sandboxed page); this avoids a Chromium quirk
- * where nested iframes with a sandbox attribute or CSP sandbox response report a doubled viewport.
- * The public /apps/<slug> page still enforces the full CSP sandbox response header.
+ * Build a data: URL for the in-page preview. data: documents get an opaque origin (no access to
+ * the admin UI's localStorage / DOM, same as the public CSP-sandboxed page).
  */
 function buildPreviewUrl(html: string): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
@@ -127,8 +125,7 @@ const STARTER_HTML = `<!doctype html>
 </html>`
 
 /**
- * Mini Apps page: single-file HTML widgets hosted at public `/apps/<slug>` behind a CSP sandbox
- * (opaque origin, no cookies / localStorage), managed entirely from the admin UI.
+ * Mini Apps page: single-file HTML widgets hosted at public `/apps/<slug>` behind a CSP sandbox.
  */
 export function MiniAppsPage() {
   const { toast } = useToast()
@@ -223,8 +220,9 @@ export function MiniAppsPage() {
   return (
     <div>
       <PageHeader
+        eyebrow="自动化与扩展"
         title="Mini Apps"
-        description="在线创建单文件 HTML 小工具，托管在公开地址 /apps/<slug>。每个应用都带 CSP sandbox 响应头，以不透明源运行，无法读取管理界面的 Cookie 或 localStorage；可直接从浏览器调用本机 /v1 模型接口。"
+        description="托管单文件 HTML 小工具到公开地址 /apps/<slug>，以 CSP 沙箱隔离运行。"
         actions={
           <>
             <Button
@@ -244,70 +242,60 @@ export function MiniAppsPage() {
       />
 
       {loading && !data ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-20">
-          <Spinner className="h-6 w-6 text-brand" />
-          <div className="text-sm text-ink-2">正在载入 Mini Apps…</div>
-        </Card>
+        <PageState kind="loading" message="正在载入 Mini Apps…" />
       ) : !data && loadError ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
-            <CircleAlert className="h-6 w-6" />
-          </span>
-          <div className="text-base font-semibold text-ink">加载失败</div>
-          <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{loadError}</div>
-          <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()}>
-            重试
-          </Button>
-        </Card>
+        <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : data ? (
         <div className="space-y-5">
-          <Card>
-            <SectionTitle
-              icon={<LayoutGrid className="h-4 w-4" />}
-              title={
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  Mini Apps 托管
-                  {data.enabled ? <Badge tone="ok">已启用</Badge> : <Badge tone="neutral">已停用</Badge>}
+          {/* Compact service bar */}
+          <Card padded={false} className="overflow-hidden">
+            <div className="flex flex-col gap-3 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-ok-soft text-ok">
+                  <LayoutGrid className="h-4.5 w-4.5" />
                 </span>
-              }
-              subtitle="每个应用是一段完整的 HTML（可内联 CSS 与 JavaScript），保存后立即出现在 /apps/<slug>。slug 取自名称的 ASCII 部分（纯中文名称回退为 app-<ID 后 4 位>）并自动去重；上限 50 个，单个 HTML ≤ 200,000 字符。"
-              actions={<Switch checked={data.enabled} onChange={(next) => void toggleGlobal(next)} disabled={toggling} size="md" label="启用 Mini Apps 托管" />}
-            />
-            {!data.enabled && (
-              <Notice tone="warn" className="mt-4">
-                Mini Apps 托管已停用：所有 {'/apps/<slug>'} 地址都会返回 404，应用定义与开关仍保留。
-              </Notice>
-            )}
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-              <MiniStat label="Mini App 总数" value={formatNumber(apps.length)} hint="最多 50 个" />
-              <MiniStat label="已启用" value={formatNumber(enabledApps)} hint="可公开访问" />
-              <MiniStat label="公开托管" value={data.enabled ? '运行中' : '已停用'} hint="/apps/<slug>" />
-            </div>
-            <Notice tone="neutral" className="mt-4">
-              <span className="inline-flex items-start gap-1.5">
-                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" />
+                <div className="flex items-center gap-2">
+                  <span className="text-[14.5px] font-semibold text-ink">Mini Apps 托管</span>
+                  <Badge tone={data.enabled ? 'ok' : 'neutral'}>{data.enabled ? '运行中' : '已停用'}</Badge>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs text-ink-2 tabular-nums lg:ml-auto">
                 <span>
-                  沙箱策略：<code className="font-mono">Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads</code>
-                  （不含 <code className="font-mono">allow-same-origin</code>），因此应用脚本运行在独立的不透明源中，无法访问管理界面存储；如需调用模型，请让用户在应用内填写网关密钥，或由管理员自行写入页面。管理员令牌不会暴露。
+                  <strong className="font-semibold text-ink">{formatNumber(apps.length)}</strong> / 50 个应用
                 </span>
-              </span>
-            </Notice>
+                <span className="text-ink-3">·</span>
+                <span>
+                  <strong className="font-semibold text-ink">{formatNumber(enabledApps)}</strong> 个启用
+                </span>
+                <span className="text-ink-3">·</span>
+                <span className="inline-flex items-center gap-1 text-ok">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  CSP 沙箱隔离
+                </span>
+                <Switch checked={data.enabled} onChange={(next) => void toggleGlobal(next)} disabled={toggling} size="md" label="启用 Mini Apps 托管" />
+              </div>
+            </div>
+
+            {!data.enabled && (
+              <div className="border-t border-line px-4 py-3 sm:px-5">
+                <Notice tone="warn">Mini Apps 托管已停用，所有 /apps/&lt;slug&gt; 地址将返回 404。</Notice>
+              </div>
+            )}
           </Card>
 
           {apps.length === 0 ? (
-            <Card padded={false} className="overflow-hidden">
-              <div className="grid-dots border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
-                <EmptyState
-                  className="border-0 bg-transparent py-0"
-                  icon={<LayoutGrid className="h-6 w-6" />}
-                  title="还没有 Mini App"
-                  description="把常用的小工具做成单文件 HTML：例如提示词生成器、本地记事清单、调用网关模型的简易聊天页。发布后即可通过公开链接访问或嵌入其他页面。"
-                >
-                  <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
-                    新建 Mini App
-                  </Button>
-                </EmptyState>
-              </div>
+            <Card>
+              <EmptyState
+                className="border-0 bg-transparent py-8"
+                icon={<LayoutGrid className="h-6 w-6" />}
+                title="还没有 Mini App"
+                description="把提示词生成器、本地记事清单或模型小工具做成单文件 HTML，保存后立即获得公开访问地址。"
+              >
+                <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
+                  新建 Mini App
+                </Button>
+              </EmptyState>
             </Card>
           ) : (
             <div className="grid items-start gap-4 2xl:grid-cols-2">
@@ -319,50 +307,39 @@ export function MiniAppsPage() {
                   <Card key={app.id} padded={false} className="flex flex-col overflow-hidden transition-colors hover:border-line-strong">
                     <div className="flex-1 p-4 sm:p-5">
                       <div className="flex items-start gap-3">
-                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-ok-soft text-ok">
-                          <Code className="h-5 w-5" />
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-ok-soft text-ok">
+                          <Code className="h-4.5 w-4.5" />
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <h2 className="break-words text-[15px] font-semibold leading-6 tracking-tight text-ink">{app.name}</h2>
-                            {app.enabled ? <Badge tone="ok">已启用</Badge> : <Badge tone="neutral">已停用</Badge>}
-                            {!data.enabled && <Badge tone="warn">托管已停用</Badge>}
+                            <Badge tone={accessible ? 'ok' : 'neutral'}>{accessible ? '可访问' : '已停用'}</Badge>
                           </div>
-                          {app.description && <p className="mt-1 text-[12px] leading-relaxed text-ink-2">{app.description}</p>}
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
-                            <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">/apps/{app.slug}</code>
+                          {app.description && <p className="mt-1 text-xs leading-relaxed text-ink-2">{app.description}</p>}
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-ink-3 tabular-nums">
+                            <span>{formatNumber(app.html.length)} 字符</span>
+                            <span className="opacity-50">·</span>
                             <span>更新于 {formatTime(app.updatedAt)}</span>
-                            <span>{formatNumber(app.html.length)} 字符 HTML</span>
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
+                          <Button variant="ghost" size="icon-sm" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openEdit(app)} title="编辑 Mini App" aria-label={`编辑 Mini App ${app.name}`} />
+                          <Button variant="danger-ghost" size="icon-sm" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => setDeleteTarget(app)} title="删除 Mini App" aria-label={`删除 Mini App ${app.name}`} />
+                          <span className="mx-1 h-4 w-px bg-line" />
                           <Switch checked={app.enabled} onChange={(next) => void toggleApp(app, next)} disabled={busy} label={`启用 Mini App ${app.name}`} />
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            icon={<Pencil className="h-3.5 w-3.5" />}
-                            onClick={() => openEdit(app)}
-                            title="编辑 Mini App"
-                            aria-label={`编辑 Mini App ${app.name}`}
-                          />
-                          <Button
-                            variant="danger-ghost"
-                            size="icon-sm"
-                            icon={<Trash2 className="h-3.5 w-3.5" />}
-                            onClick={() => setDeleteTarget(app)}
-                            title="删除 Mini App"
-                            aria-label={`删除 Mini App ${app.name}`}
-                          />
                         </div>
                       </div>
 
-                      <div className="mt-3 flex items-center gap-2 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-                        <code className="min-w-0 flex-1 break-all font-mono text-[11px] text-ink-2">{publicUrl}</code>
+                      <div className="mt-3 flex items-center gap-2 rounded-xl border border-line bg-surface-2/50 px-3 py-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs text-ink-2" title={publicUrl}>
+                          {publicUrl}
+                        </code>
                         <CopyButton text={publicUrl} size="icon-sm" variant="ghost" title="复制公开地址" />
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface-2/40 px-4 py-2.5">
-                      <span className={cn('text-[11px]', accessible ? 'text-ink-3' : 'text-warn')}>{accessible ? '公开地址可访问' : '当前不可公开访问'}</span>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface-2/40 px-4 py-2.5 sm:px-5">
+                      <code className="text-xs text-ink-3">/apps/{app.slug}</code>
                       <div className="flex items-center gap-1.5">
                         <Button variant="ghost" size="xs" icon={<Eye className="h-3 w-3" />} onClick={() => setPreview(app)} disabled={!accessible}>
                           预览
@@ -388,27 +365,33 @@ export function MiniAppsPage() {
             </div>
           )}
 
-          <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
-            <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              Mini App 的 HTML 以明文保存在本机 <code className="font-mono">data/db.json</code>；请勿在页面里硬编码长期有效的网关密钥或敏感信息。公开地址 <code className="font-mono">/apps/*</code> 与{' '}
-              <code className="font-mono">/channels/*</code> 不需要管理员令牌。
-            </span>
-          </div>
+          <Disclosure title="CSP 沙箱隔离与安全提示">
+            <ul className="list-disc space-y-1.5 pl-4 text-xs">
+              <li>
+                公开地址附带 <code className="font-mono">Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads</code>（不含 <code className="font-mono">allow-same-origin</code>），运行在独立不透明源，无法读取管理界面 Cookie / localStorage。
+              </li>
+              <li>公开地址无需管理员令牌，单个 HTML 上限 200,000 字符；请勿在页面源码中硬编码敏感密钥。</li>
+            </ul>
+          </Disclosure>
         </div>
       ) : null}
 
-      <MiniAppModal open={modalOpen} editing={editing} onClose={() => {
-        setModalOpen(false)
-        setEditing(null)
-      }} onSaved={handleSaved} />
+      <MiniAppModal
+        open={modalOpen}
+        editing={editing}
+        onClose={() => {
+          setModalOpen(false)
+          setEditing(null)
+        }}
+        onSaved={handleSaved}
+      />
 
       <Modal
         open={Boolean(preview)}
         onClose={() => setPreview(null)}
         size="2xl"
         title={preview ? `预览「${preview.name}」` : '预览 Mini App'}
-        description={preview ? `以不透明源（data: URL）在弹窗内预览；公开地址 /apps/${preview.slug} 仍由 CSP sandbox 响应头强制隔离` : undefined}
+        description={preview ? `不透明沙箱预览 · 公开路径 /apps/${preview.slug}` : undefined}
         icon={
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-ok-soft text-ok">
             <Eye className="h-4 w-4" />
@@ -435,7 +418,7 @@ export function MiniAppsPage() {
         onConfirm={() => void confirmDelete()}
         loading={deleting}
         title={`删除 Mini App「${deleteTarget?.name || ''}」？`}
-        message="删除后公开地址 /apps/<slug> 将立即返回 404，页面内容不可恢复。此操作不可撤销。"
+        message="删除后公开地址 /apps/<slug> 将立即返回 404，此操作不可撤销。"
         confirmLabel="删除 Mini App"
       />
     </div>
@@ -496,19 +479,36 @@ function MiniAppModal({
       }}
       size="2xl"
       title={editing ? '编辑 Mini App' : '新建 Mini App'}
-      description="填写完整 HTML 文档（可内联样式与脚本）。修改名称会重新生成 slug 并自动去重；页面在 CSP sandbox 中运行，无法使用 localStorage / Cookie，也不应依赖同源管理接口。"
+      description="编写完整单文件 HTML（可内联 CSS 与 JS），页面以 CSP 沙箱方式托管。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-ok-soft text-ok">
           <LayoutGrid className="h-4 w-4" />
         </span>
       }
+      footer={
+        <>
+          <div className="mr-auto flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <Switch checked={enabled} onChange={setEnabled} label="启用 Mini App" />
+              <span className="text-xs font-medium text-ink-2">{enabled ? '已启用' : '已停用'}</span>
+            </div>
+            <span className="hidden text-xs text-ink-3 tabular-nums sm:inline">{formatNumber(html.length)} / 200,000 字符</span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button type="submit" form="mini-app-form" variant="primary" size="sm" loading={saving} disabled={!name.trim() || !html.trim()}>
+            {editing ? '保存修改' : '创建 Mini App'}
+          </Button>
+        </>
+      }
     >
-      <form onSubmit={submit} className="space-y-3.5">
-        <div className="grid gap-3 sm:grid-cols-2">
+      <form id="mini-app-form" onSubmit={submit} className="space-y-4">
+        <div className="grid gap-3.5 sm:grid-cols-2">
           <Field label="名称" htmlFor="app-name" required>
-            <Input id="app-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：Prompt 生成器" maxLength={80} />
+            <Input id="app-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：Prompt 生成器" maxLength={80} autoFocus />
           </Field>
-          <Field label="描述（可选）" htmlFor="app-desc" hint="展示在卡片上的简短说明">
+          <Field label="描述（可选）" htmlFor="app-desc">
             <Input id="app-desc" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="例如：按角色与语气拼装提示词" maxLength={500} />
           </Field>
         </div>
@@ -517,61 +517,31 @@ function MiniAppModal({
           label="HTML 内容"
           htmlFor="app-html"
           required
-          hint={`${formatNumber(html.length)} / 200,000 字符；完整 HTML 文档，保存后原样托管`}
           action={
             !editing && !html.trim() ? (
               <Button variant="soft" size="xs" icon={<Code className="h-3 w-3" />} onClick={() => setHtml(STARTER_HTML)}>
-                使用示例模板
+                填充示例模板
               </Button>
             ) : undefined
           }
         >
           <Textarea
             id="app-html"
-            rows={15}
+            rows={14}
             value={html}
             onChange={(event) => setHtml(event.target.value)}
             placeholder={'<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8" /><title>小工具</title></head>\n<body>\n  <h1>Hello Mini App</h1>\n</body>\n</html>'}
-            className="font-mono text-[12px] leading-relaxed"
+            className="font-mono text-xs leading-relaxed"
             spellCheck={false}
           />
         </Field>
-
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-          <div>
-            <div className="text-[13px] font-medium text-ink">启用该 Mini App</div>
-            <div className="mt-0.5 text-[11px] text-ink-3">停用后公开地址返回 404，但保留内容以便再次启用。</div>
-          </div>
-          <Switch checked={enabled} onChange={setEnabled} label="启用 Mini App" />
-        </div>
 
         {error && (
           <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>
             {error}
           </Notice>
         )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button variant="secondary" size="sm" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button type="submit" variant="primary" size="sm" loading={saving} disabled={!name.trim() || !html.trim()}>
-            {editing ? '保存修改' : '创建 Mini App'}
-          </Button>
-        </div>
       </form>
     </Modal>
-  )
-}
-
-function MiniStat({ label, value, hint }: { label: string; value: string; hint: string }) {
-  return (
-    <div className="rounded-xl border border-line bg-surface-2/50 px-3 py-2.5">
-      <div className="text-[11px] font-medium text-ink-3">{label}</div>
-      <div className="mt-1 flex items-baseline gap-1.5">
-        <span className="text-lg font-semibold tracking-tight text-ink">{value}</span>
-        <span className="truncate text-[11px] text-ink-3">{hint}</span>
-      </div>
-    </div>
   )
 }
