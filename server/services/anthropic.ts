@@ -10,7 +10,6 @@ import { randomUUID } from 'node:crypto'
 import type { GatewayLog } from '../../shared/types'
 import { addLog, persist, type GatewayKeyRecord } from '../store'
 import { makeLog, listGatewayModels, resolveGatewayModel, type ChatHandlerOptions, type ChatHandlerResult } from './gateway'
-import { findExposedModelByName } from './exposedModels'
 import { createChatCompletion, GatewayError, type Tracker } from './llm'
 import { runRoutedChat } from './routing'
 import { resolveRequestedChatModelId } from './modelGroups'
@@ -319,16 +318,15 @@ export function buildAnthropicModelsResponse(): any {
   const data: any[] = []
   const seen = new Set<string>()
   for (const model of listGatewayModels()) {
-    // Same rule as GET /v1/models: a colliding group is only listed as `group:<name>`.
-    const plainOwnedBySingle = model.providerId === 'model-group' && Boolean(findExposedModelByName(model.id))
-    if (!plainOwnedBySingle && !seen.has(model.id)) {
-      seen.add(model.id)
-      data.push({ type: 'model', id: model.id, display_name: model.name, created_at: now })
-    }
-    if (model.qualified !== model.id && !seen.has(model.qualified)) {
-      seen.add(model.qualified)
-      data.push({ type: 'model', id: model.qualified, display_name: `${model.providerName} / ${model.name}`, created_at: now })
-    }
+    // One entry per public name: plain names only, no `group:` aliases.
+    if (seen.has(model.id)) continue
+    seen.add(model.id)
+    data.push({
+      type: 'model',
+      id: model.id,
+      display_name: model.providerId === 'model-group' ? `${model.providerName} / ${model.name}` : model.name,
+      created_at: now
+    })
   }
   return {
     data,

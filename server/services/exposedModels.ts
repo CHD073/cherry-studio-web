@@ -25,8 +25,8 @@ function assertNameAvailable(name: string, selfId?: string): void {
   if (state.exposedModels.some((item) => item.id !== selfId && item.name === name)) {
     throw new GatewayError(`对外模型「${name}」已存在，请换一个名称`, 409, 'already_exists')
   }
-  // Group names may equal an exposed single model name: the plain name then belongs to the single
-  // model, while the group stays reachable via `group:<name>`.
+  // Group names may equal an exposed single model name: the enabled group wins for the plain
+  // name and shadows the single model until it is disabled, renamed or deleted.
   if (state.governance.aliases.some((alias) => alias.alias === name)) {
     throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个对外模型名称`, 409, 'already_exists')
   }

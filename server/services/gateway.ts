@@ -60,17 +60,24 @@ export function errorBody(error: unknown): { status: number; json: any } {
 }
 
 /**
- * Models exposed to clients: enabled exposed single models plus enabled model groups. Raw real
- * models are hidden unless published in the "对外模型" page.
+ * Models exposed to clients: enabled model groups and enabled exposed single models, each under
+ * its plain public name (no `group:` entries). Raw real models stay hidden unless published, and
+ * an enabled model group shadows an exposed single model with the same name.
  */
 export function listGatewayModels(): GatewayModel[] {
-  const models = listExposedGatewayModels()
-  for (const group of getState().modelGroups) {
-    if (!group.enabled) continue
+  const state = getState()
+  const enabledGroups = state.modelGroups.filter((group) => group.enabled)
+  const groupNames = new Set(enabledGroups.map((group) => group.name))
+  const models: GatewayModel[] = []
+  for (const model of listExposedGatewayModels()) {
+    if (groupNames.has(model.id)) continue
+    models.push(model)
+  }
+  for (const group of enabledGroups) {
     if (!group.members.some((member) => member.enabled)) continue
     models.push({
       id: group.name,
-      qualified: `group:${group.name}`,
+      qualified: group.name,
       providerId: 'model-group',
       providerName: '模型组',
       name: group.name,
@@ -89,9 +96,10 @@ export function findAliasForRequest(requested: unknown): ModelAlias | null {
 }
 
 /**
- * Resolve a client-requested model name: alias → exposed single model. Only enabled exposed
- * models are callable; unexposed real models (including raw `providerId:modelId`) return 404.
- * Model groups are resolved separately by runRoutedChat / modelGroups helpers.
+ * Resolve a client-requested model name for non-chat endpoints: alias → exposed single model.
+ * Model groups are chat-only: an enabled group (or the legacy `group:<name>` form) returns a
+ * clear error here; when a group is disabled a same-name exposed single model takes over.
+ * Unexposed real models (including raw `providerId:modelId`) return 404.
  */
 export function resolveGatewayModel(requested: unknown, options: { skipAliases?: boolean } = {}): { provider: ProviderConfig; model: ModelConfig } {
   const state = getState()
@@ -102,9 +110,6 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
   if (!options.skipAliases) {
     const alias = state.governance.aliases.find((item) => item.alias === wanted)
     if (alias) {
-      if (alias.target.startsWith('group:')) {
-        throw new GatewayError(`模型别名「${wanted}」指向模型组，模型组仅支持对话接口（/v1/chat/completions、/v1/messages、/v1/responses）`, 400, 'invalid_request')
-      }
       try {
         return resolveGatewayModel(alias.target, { skipAliases: true })
       } catch (error) {
@@ -117,6 +122,18 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
     }
   }
 
+  const explicitGroup = wanted.startsWith('group:')
+  const groupName = explicitGroup ? wanted.slice('group:'.length) : wanted
+  const group = groupName ? state.modelGroups.find((item) => item.name === groupName) : undefined
+  if (group && (group.enabled || explicitGroup)) {
+    if (!group.enabled) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
+    throw new GatewayError(
+      `模型组「${group.name}」仅支持对话接口（/v1/chat/completions、/v1/messages、/v1/responses），不能用于 Embeddings / 图像 / 语音 / Rerank 等接口`,
+      400,
+      'invalid_request'
+    )
+  }
+
   const entry = findExposedModelByName(wanted)
   if (entry) {
     if (!entry.enabled) throw new GatewayError(`对外模型「${wanted}」已停用`, 404, 'model_not_found')
@@ -127,11 +144,8 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
     }
   }
 
-  const groupName = wanted.startsWith('group:') ? wanted.slice('group:'.length) : wanted
-  if (groupName && state.modelGroups.some((group) => group.name === groupName)) {
-    throw new GatewayError(`模型组「${groupName}」当前不可用（已停用或没有可用成员）；模型组仅支持对话接口`, 404, 'model_not_found')
-  }
-  throw new GatewayError(`未找到模型 ${wanted}。请先在「对外模型」中添加并启用该模型，或使用 GET /v1/models 查看可用模型。`, 404, 'model_not_found')
+  if (group) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
+  throw new GatewayError(`未找到模型 ${wanted}。请确认该名称已发布为对外模型或模型组，或使用 GET /v1/models 查看可用模型。`, 404, 'model_not_found')
 }
 
 export type AuthResult = { ok: true; key: GatewayKeyRecord } | { ok: false; status: number; message: string }
@@ -336,24 +350,16 @@ export function buildModelsResponse() {
   const seen = new Set<string>()
   const data: any[] = []
   for (const model of models) {
-    // A group that shares its name with an exposed single model is listed only as `group:<name>`;
-    // the plain name stays owned by the single model.
-    const plainOwnedBySingle = model.providerId === 'model-group' && Boolean(findExposedModelByName(model.id))
-    if (!plainOwnedBySingle && !seen.has(model.id)) {
-      seen.add(model.id)
-      data.push({ id: model.id, object: 'model', created: now, owned_by: model.providerId })
-    }
-    // Exposed single models use their public name as both id and qualified id; only groups add a second `group:<name>` entry.
-    if (model.qualified !== model.id && !seen.has(model.qualified)) {
-      seen.add(model.qualified)
-      data.push({
-        id: model.qualified,
-        object: 'model',
-        created: now,
-        owned_by: model.providerId,
-        provider_name: model.providerName
-      })
-    }
+    // One entry per public name: plain names only, no `group:` aliases.
+    if (seen.has(model.id)) continue
+    seen.add(model.id)
+    data.push({
+      id: model.id,
+      object: 'model',
+      created: now,
+      owned_by: model.providerId,
+      ...(model.providerId === 'model-group' ? { provider_name: model.providerName } : {})
+    })
   }
   return { object: 'list', data }
 }

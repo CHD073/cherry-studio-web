@@ -57,6 +57,12 @@ function arr<T = any>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
+/** Older backups stored model-group references as `group:<name>`; public IDs are plain names now. */
+function stripLegacyGroupPrefix(value: unknown): string {
+  const text = typeof value === 'string' ? value : ''
+  return text.startsWith('group:') ? text.slice('group:'.length) : text
+}
+
 function obj(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {}
 }
@@ -231,7 +237,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
         name: task.name,
         schedule: task.schedule,
         enabled: task.enabled === true,
-        model: String(task.model || ''),
+        model: stripLegacyGroupPrefix(task.model),
         ...(task.systemPrompt ? { systemPrompt: String(task.systemPrompt) } : {}),
         userPrompt: String(task.userPrompt || ''),
         maxTokens: Number(task.maxTokens) || 1024,
@@ -272,7 +278,8 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
   const settings = obj(governance.settings)
   state.governance.aliases = arr<ModelAlias>(governance.aliases)
     .filter((alias) => alias && typeof alias.id === 'string' && typeof alias.alias === 'string' && typeof alias.target === 'string')
-    .map((alias) => ({ id: alias.id, alias: alias.alias, target: alias.target, createdAt: alias.createdAt || now, updatedAt: alias.updatedAt || now }))
+    .map((alias) => ({ id: alias.id, alias: alias.alias, target: stripLegacyGroupPrefix(alias.target), createdAt: alias.createdAt || now, updatedAt: alias.updatedAt || now }))
+    .filter((alias) => alias.target)
   state.governance.settings = {
     retries: Math.max(0, Math.min(5, Math.floor(Number(settings.retries) || 0))),
     fallbackEnabled: settings.fallbackEnabled === true,
@@ -293,7 +300,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
       name: channel.name,
       type: channel.type === 'telegram' ? 'telegram' : 'webhook',
       enabled: channel.enabled !== false,
-      model: String(channel.model || ''),
+      model: stripLegacyGroupPrefix(channel.model),
       ...(channel.systemPrompt ? { systemPrompt: String(channel.systemPrompt) } : {}),
       ...(channel.telegram?.botToken ? { telegram: { botToken: String(channel.telegram.botToken), apiBaseUrl: String(channel.telegram.apiBaseUrl || 'https://api.telegram.org') } } : {}),
       webhookToken: String(channel.webhookToken || ''),

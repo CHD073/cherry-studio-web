@@ -36,7 +36,6 @@ import { newId } from '../security'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
-import { findExposedModelByName } from './exposedModels'
 import { resolveRealModel } from './realModels'
 import type { RoutedChatResult } from './routing'
 
@@ -179,8 +178,8 @@ function assertGroupNameAvailable(name: string, selfId?: string): void {
   if (state.modelGroups.some((group) => group.id !== selfId && group.name === name)) {
     throw new GatewayError(`模型组「${name}」已存在`, 409, 'already_exists')
   }
-  // Group names may equal an exposed single model's public name: the plain name then belongs to
-  // the single model and the group stays reachable via `group:<name>` (see findModelGroupForRequest).
+  // Group names may equal an exposed single model's public name: the enabled group wins for the
+  // plain name and shadows the single model (see findModelGroupForRequest).
   if (state.governance.aliases.some((alias) => alias.alias === name)) {
     throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个模型组名称`, 409, 'already_exists')
   }
@@ -624,20 +623,15 @@ function buildRuntimeView(group: ModelGroup): ModelGroupRuntimeView {
 
 /**
  * Resolve a requested model name to an enabled model group.
- * - `group:<name>` always addresses the group (even when an exposed single model shares the name).
- * - A plain `<name>` addresses the group only when no exposed single model owns that public name;
- *   an exposed single model (enabled or not) takes precedence for plain names.
+ * An enabled model group always wins over an exposed single model with the same name. The legacy
+ * `group:<name>` form is still accepted silently for old clients; lists never advertise it.
  */
 export function findModelGroupForRequest(requested: unknown): ModelGroup | null {
   const raw = typeof requested === 'string' ? requested.trim() : ''
   if (!raw) return null
-  if (raw.startsWith('group:')) {
-    const name = raw.slice('group:'.length)
-    if (!name) return null
-    return getState().modelGroups.find((group) => group.enabled && group.name === name) || null
-  }
-  if (findExposedModelByName(raw)) return null
-  return getState().modelGroups.find((group) => group.enabled && group.name === raw) || null
+  const name = raw.startsWith('group:') ? raw.slice('group:'.length) : raw
+  if (!name) return null
+  return getState().modelGroups.find((group) => group.enabled && group.name === name) || null
 }
 
 export function findAnyModelGroupByName(name: string): ModelGroup | null {
@@ -651,7 +645,7 @@ export function listModelGroupGatewayModels(): GatewayModel[] {
     if (!group.members.some((member) => member.enabled)) continue
     models.push({
       id: group.name,
-      qualified: `group:${group.name}`,
+      qualified: group.name,
       providerId: MODEL_GROUP_PROVIDER_ID,
       providerName: '模型组',
       name: group.name,

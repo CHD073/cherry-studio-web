@@ -884,25 +884,33 @@ async function testExposedModels(providers) {
   const delMissing = await api('DELETE', `/api/exposed-models/${tempEntry.id}`)
   check('删除不存在的对外模型返回 404', delMissing.status === 404 && delMissing.json?.error === 'not_found', JSON.stringify(delMissing.json).slice(0, 160))
 
-  // Namespace rules: model groups may share their name with an exposed single model (plain name
-  // then routes to the single model and `group:<name>` to the group); unexposed real model ids
-  // still do not occupy public names; aliases stay exclusive.
+  // Namespace rules: model groups may share their name with an exposed single model; an enabled
+  // group wins and shadows the single model under the plain public name (no `group:` entries).
+  // Unexposed real model ids do not occupy public names; aliases stay exclusive.
   const groupClash = await api('POST', '/api/model-groups', { name: 'mock-chat', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
   const clashGroupId = groupClash.json?.groups?.find((g) => g.name === 'mock-chat')?.id
   const gwClash = await api('GET', '/api/gateway')
   const clashModels = gwClash.json?.models || []
   check(
-    '模型组可以与对外模型同名：网关同时列出单模型与 group:<组名>',
+    '模型组可以与对外模型同名：启用组优先并覆盖单模型，只列 plain 名称',
     groupClash.status === 201 &&
       Boolean(clashGroupId) &&
-      clashModels.filter((m) => m.qualified === 'mock-chat').length === 1 &&
-      clashModels.some((m) => m.qualified === 'mock-chat' && m.kind === 'model' && m.providerId === openaiProvider.id) &&
-      clashModels.some((m) => m.qualified === 'group:mock-chat' && m.kind === 'group' && m.id === 'mock-chat'),
-    JSON.stringify({ status: groupClash.status, models: clashModels.filter((m) => m.id === 'mock-chat' || m.qualified === 'group:mock-chat') }).slice(0, 360)
+      clashModels.filter((m) => m.id === 'mock-chat').length === 1 &&
+      clashModels.some((m) => m.qualified === 'mock-chat' && m.kind === 'group' && m.providerId === 'model-group') &&
+      !clashModels.some((m) => m.qualified.startsWith('group:')) &&
+      !clashModels.some((m) => m.id === 'mock-chat' && m.kind === 'model'),
+    JSON.stringify(clashModels.filter((m) => m.id === 'mock-chat')).slice(0, 360)
   )
   if (clashGroupId) {
     const delClash = await api('DELETE', `/api/model-groups/${clashGroupId}`)
-    check('删除同名模型组后单模型仍保留在网关列表', delClash.status === 200 && !(delClash.json?.groups || []).some((g) => g.id === clashGroupId))
+    const gwRestored = await api('GET', '/api/gateway')
+    check(
+      '删除同名模型组后同名单模型恢复并重新出现在网关列表',
+      delClash.status === 200 &&
+        !(delClash.json?.groups || []).some((g) => g.id === clashGroupId) &&
+        (gwRestored.json?.models || []).some((m) => m.qualified === 'mock-chat' && m.kind === 'model' && m.providerId === openaiProvider.id),
+      JSON.stringify((gwRestored.json?.models || []).filter((m) => m.id === 'mock-chat')).slice(0, 260)
+    )
   }
   const groupOverUnexposed = await api('POST', '/api/model-groups', { name: 'mock-unexposed', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
   const groupOverUnexposedId = groupOverUnexposed.json?.groups?.find((g) => g.name === 'mock-unexposed')?.id
@@ -921,21 +929,24 @@ async function testExposedModels(providers) {
   }
   check('真实模型可以用自己的 ID 发布为对外模型', exposedOverUnexposed.status === 201 && tmpExposed?.available === true, JSON.stringify(exposedOverUnexposed.json?.message || '').slice(0, 200))
 
-  // Publishing a single model whose name equals an existing group is allowed too.
+  // Publishing a single model whose name equals an enabled group is allowed, but the group shadows it.
   const preGroup = await api('POST', '/api/model-groups', { name: 'mock-grp-same', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
   const preGroupId = preGroup.json?.groups?.find((g) => g.name === 'mock-grp-same')?.id
   const overGroup = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-grp-same' })
   const overGroupEntry = overGroup.status === 201 ? (overGroup.json?.models || []).find((m) => m.name === 'mock-grp-same') : null
   const gwOverGroup = overGroupEntry ? await api('GET', '/api/gateway') : null
+  const overGroupModels = (gwOverGroup?.json?.models || []).filter((m) => m.id === 'mock-grp-same')
   check(
-    '对外模型可以与已有模型组同名，二者以 plain / group: 区分',
+    '对外模型可以与已有启用模型组同名：组优先，单模型被覆盖且列表只出现一次',
     preGroup.status === 201 &&
       Boolean(preGroupId) &&
       overGroup.status === 201 &&
       Boolean(overGroupEntry?.id) &&
-      (gwOverGroup?.json?.models || []).some((m) => m.qualified === 'mock-grp-same' && m.kind === 'model') &&
-      (gwOverGroup?.json?.models || []).some((m) => m.qualified === 'group:mock-grp-same' && m.kind === 'group'),
-    JSON.stringify({ preGroup: preGroup.status, overGroup: overGroup.status, models: (gwOverGroup?.json?.models || []).filter((m) => m.id === 'mock-grp-same').map((m) => m.qualified) }).slice(0, 320)
+      overGroupModels.length === 1 &&
+      overGroupModels[0]?.kind === 'group' &&
+      overGroupModels[0]?.qualified === 'mock-grp-same' &&
+      !(gwOverGroup?.json?.models || []).some((m) => m.qualified.startsWith('group:')),
+    JSON.stringify({ preGroup: preGroup.status, overGroup: overGroup.status, models: overGroupModels }).slice(0, 320)
   )
   if (overGroupEntry?.id) await api('DELETE', `/api/exposed-models/${overGroupEntry.id}`)
   if (preGroupId) await api('DELETE', `/api/model-groups/${preGroupId}`)
@@ -3455,6 +3466,28 @@ async function testBackup(mockUrl) {
     JSON.stringify({ restored: directImport.json?.restored, logsBeforeImport, logsAfter: gatewayAfterImport.json?.logs?.length }).slice(0, 300)
   )
 
+  // Legacy `group:` references in older backups are normalized to plain names on import.
+  const legacyGroup = `grp-failover-${SUFFIX}`
+  const legacySnapshot = JSON.parse(JSON.stringify(snapshot2))
+  const legacyAliasName = `legacy-group-alias-${SUFFIX}`
+  legacySnapshot.data.governance.aliases = [
+    ...(legacySnapshot.data.governance.aliases || []),
+    { id: `alias_legacy_${SUFFIX}`, alias: legacyAliasName, target: `group:${legacyGroup}`, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }
+  ]
+  if (Array.isArray(legacySnapshot.data.tasks) && legacySnapshot.data.tasks[0]) legacySnapshot.data.tasks[0].model = `group:${legacyGroup}`
+  const legacyImport = await api('POST', '/api/backup/import', { snapshot: legacySnapshot })
+  const legacyRouting = await api('GET', '/api/routing')
+  const legacyTasks = await api('GET', '/api/tasks')
+  const legacyAliasRec = (legacyRouting.json?.aliases || []).find((a) => a.alias === legacyAliasName)
+  const legacyTask = (legacyTasks.json?.tasks || []).find((t) => t.name === legacySnapshot.data.tasks?.[0]?.name)
+  check(
+    '备份导入时旧配置中的 group:<组名> 自动迁移为 plain 组名（别名目标与任务模型）',
+    legacyImport.status === 200 && legacyAliasRec?.target === legacyGroup && legacyTask?.model === legacyGroup,
+    JSON.stringify({ status: legacyImport.status, aliasTarget: legacyAliasRec?.target, taskModel: legacyTask?.model }).slice(0, 260)
+  )
+  if (legacyAliasRec?.id) await api('DELETE', `/api/aliases/${legacyAliasRec.id}`)
+  await api('PATCH', '/api/routing', { fallbackModels: [] })
+
   const cleared = await api('PATCH', '/api/backup', { webdav: { url: '' } })
   check('清空 WebDAV 地址后回到未配置状态', cleared.status === 200 && cleared.json?.webdav?.configured === false, JSON.stringify(cleared.json?.webdav).slice(0, 200))
 }
@@ -4094,57 +4127,93 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const v1Models = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })
   const v1Ids = (v1Models.json?.data || []).map((item) => item.id)
   check(
-    '模型组出现在网关模型列表与 /v1/models（组名与 group: 前缀）',
-    gwModels.some((model) => model.qualified === `group:${failoverName}` && model.providerId === 'model-group' && model.id === failoverName) &&
-      v1Ids.includes(failoverName) &&
-      v1Ids.includes(`group:${failoverName}`),
+    '模型组出现在网关模型列表与 /v1/models（只列 plain 组名，不含 group:）',
+    gwModels.some((model) => model.qualified === failoverName && model.providerId === 'model-group' && model.id === failoverName) &&
+      !gwModels.some((model) => model.qualified.startsWith('group:')) &&
+      v1Ids.filter((id) => id === failoverName).length === 1 &&
+      !v1Ids.some((id) => id.startsWith('group:')),
     JSON.stringify({ v1Ids: v1Ids.filter((id) => id.includes(failoverName)) }).slice(0, 240)
   )
 
-  // ---- Group name shared with an exposed single model: plain name → single model, group:<name> → group ----
+  // ---- Group name shared with an exposed single model: enabled group wins; no `group:` in lists ----
   const collideName = 'mock-chat'
   const cCollide = await createGroup({ name: collideName, strategy: 'priority', circuitBreaker: { enabled: false }, healthCheck: { enabled: false }, members: [{ model: refA('grp-ok'), priority: 1, weight: 1 }] })
   const collideGroupId = cCollide.group?.id
   const v1Collide = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
-  const plainCollide = await chat(collideName, 'plain name should hit single model')
+  const plainCollide = await chat(collideName, 'plain name should hit group')
   const plainLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
-  const prefixedCollide = await chat(`group:${collideName}`, 'group prefix should hit group')
-  const prefixedLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const legacyCollide = await chat(`group:${collideName}`, 'legacy prefix should still hit group')
+  const legacyLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const unknownPrefix = await chat(`group:no-such-${SUFFIX}`, 'unknown legacy prefix')
   check(
-    '模型组与对外单模型同名：plain 名称调用单模型，group:<组名> 调用模型组',
+    '模型组与对外单模型同名：启用组优先，plain 名称调用模型组；旧 group:<组名> 静默兼容；列表不含 group:',
     cCollide.res.status === 201 &&
       Boolean(collideGroupId) &&
       v1Collide.filter((id) => id === collideName).length === 1 &&
-      v1Collide.includes(`group:${collideName}`) &&
+      !v1Collide.some((id) => id.startsWith('group:')) &&
       plainCollide.status === 200 &&
       plainLog?.modelRequested === collideName &&
-      plainLog?.modelResolved === 'mock-chat' &&
-      !plainLog?.modelGroup &&
-      prefixedCollide.status === 200 &&
-      prefixedLog?.modelRequested === `group:${collideName}` &&
-      prefixedLog?.modelGroup?.name === collideName &&
-      prefixedLog?.modelResolved === 'grp-ok',
-    JSON.stringify({ v1: v1Collide.filter((id) => id.includes(collideName)), plain: { status: plainCollide.status, resolved: plainLog?.modelResolved, group: Boolean(plainLog?.modelGroup) }, prefixed: { status: prefixedCollide.status, resolved: prefixedLog?.modelResolved, group: prefixedLog?.modelGroup?.name } }).slice(0, 420)
+      plainLog?.modelGroup?.name === collideName &&
+      plainLog?.modelResolved === 'grp-ok' &&
+      legacyCollide.status === 200 &&
+      legacyLog?.modelRequested === `group:${collideName}` &&
+      legacyLog?.modelGroup?.name === collideName &&
+      legacyLog?.modelResolved === 'grp-ok' &&
+      unknownPrefix.status === 404 &&
+      unknownPrefix.json?.error?.code === 'model_not_found',
+    JSON.stringify({ v1: v1Collide.filter((id) => id.includes(collideName)), plain: { status: plainCollide.status, resolved: plainLog?.modelResolved, group: plainLog?.modelGroup?.name }, legacy: { status: legacyCollide.status, group: legacyLog?.modelGroup?.name }, unknown: unknownPrefix.status }).slice(0, 460)
   )
+
+  // Disabling the group releases the name back to the same-name exposed single model.
+  const disableCollide = await api('PATCH', `/api/model-groups/${collideGroupId}`, { enabled: false })
+  const v1Released = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  const singleBack = await chat(collideName, 'plain name should hit single after group disabled')
+  const singleBackLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '停用同名模型组后同名单模型自动恢复（列表只列一次、plain 名称路由到单模型）',
+    disableCollide.status === 200 &&
+      v1Released.filter((id) => id === collideName).length === 1 &&
+      !v1Released.some((id) => id.startsWith('group:')) &&
+      singleBack.status === 200 &&
+      singleBackLog?.modelRequested === collideName &&
+      singleBackLog?.modelResolved === 'mock-chat' &&
+      !singleBackLog?.modelGroup,
+    JSON.stringify({ v1: v1Released.filter((id) => id.includes(collideName)), back: { status: singleBack.status, resolved: singleBackLog?.modelResolved, group: Boolean(singleBackLog?.modelGroup) } }).slice(0, 360)
+  )
+  const reenableCollide = await api('PATCH', `/api/model-groups/${collideGroupId}`, { enabled: true })
+  check('重新启用同名模型组后恢复模型组优先', reenableCollide.status === 200 && (reenableCollide.json?.groups || []).find((g) => g.id === collideGroupId)?.enabled === true)
+
   const collideAlias = `alias-collide-${SUFFIX}`
-  const addCollideAlias = await api('POST', '/api/aliases', { alias: collideAlias, target: `group:${collideName}` })
+  const addCollideAlias = await api('POST', '/api/aliases', { alias: collideAlias, target: collideName })
   const collideAliasRec = (addCollideAlias.json?.aliases || []).find((a) => a.alias === collideAlias)
   if (collideAliasRec?.id) created.aliasIds.push(collideAliasRec.id)
-  const aliasCall = addCollideAlias.status === 201 ? await chat(collideAlias, 'alias to colliding group') : null
+  const aliasCall = addCollideAlias.status === 201 ? await chat(collideAlias, 'alias to same-name group') : null
   const aliasLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
   check(
-    '别名可用 group:<组名> 指向同名模型组',
+    '别名以普通名称指向同名模型组（优先命中模型组，目标规范化为 plain 名称）',
     addCollideAlias.status === 201 &&
-      collideAliasRec?.target === `group:${collideName}` &&
+      collideAliasRec?.target === collideName &&
       aliasCall?.status === 200 &&
       aliasLog?.alias === collideAlias &&
       aliasLog?.modelGroup?.name === collideName &&
       aliasLog?.modelResolved === 'grp-ok',
     JSON.stringify({ status: addCollideAlias.status, target: collideAliasRec?.target, call: aliasCall?.status, log: aliasLog && { alias: aliasLog.alias, group: aliasLog.modelGroup?.name, resolved: aliasLog.modelResolved } }).slice(0, 340)
   )
-  if (collideAliasRec?.id) {
-    await api('DELETE', `/api/aliases/${collideAliasRec.id}`)
-    created.aliasIds = created.aliasIds.filter((id) => id !== collideAliasRec.id)
+  // Legacy `group:` alias target is accepted silently and normalized to the plain group name.
+  const legacyAlias = `alias-legacy-${SUFFIX}`
+  const addLegacyAlias = await api('POST', '/api/aliases', { alias: legacyAlias, target: `group:${collideName}` })
+  const legacyAliasRec = (addLegacyAlias.json?.aliases || []).find((a) => a.alias === legacyAlias)
+  if (legacyAliasRec?.id) created.aliasIds.push(legacyAliasRec.id)
+  check(
+    '别名以旧 group:<组名> 作为目标时静默规范化 plain 组名',
+    addLegacyAlias.status === 201 && legacyAliasRec?.target === collideName,
+    JSON.stringify({ status: addLegacyAlias.status, target: legacyAliasRec?.target, error: addLegacyAlias.json?.message }).slice(0, 220)
+  )
+  for (const rec of [collideAliasRec, legacyAliasRec]) {
+    if (rec?.id) {
+      await api('DELETE', `/api/aliases/${rec.id}`)
+      created.aliasIds = created.aliasIds.filter((id) => id !== rec.id)
+    }
   }
   if (collideGroupId) {
     await api('DELETE', `/api/model-groups/${collideGroupId}`)

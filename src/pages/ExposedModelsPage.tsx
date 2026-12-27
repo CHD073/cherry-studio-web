@@ -236,29 +236,33 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
 
   const selectedItem = useMemo(() => items.find((item) => item.key === selectedKey) || null, [items, selectedKey])
 
+  const enabledGroupNames = useMemo(() => new Set((groupsState?.groups || []).filter((group) => group.enabled).map((group) => group.name)), [groupsState])
+  const allGroupNames = useMemo(() => new Set((groupsState?.groups || []).map((group) => group.name)), [groupsState])
+  const exposedNames = useMemo(() => new Set((exposed?.models || []).map((model) => model.name)), [exposed])
+
   const counts = useMemo(() => {
     const modelList = exposed?.models || []
     const groupList = groupsState?.groups || []
     return {
       total: modelList.length + groupList.length,
-      enabled: modelList.filter((model) => model.enabled && model.available).length + groupList.filter((group) => group.enabled).length,
+      // A single model shadowed by an enabled same-name group is not effectively published.
+      enabled:
+        modelList.filter((model) => model.enabled && model.available && !enabledGroupNames.has(model.name)).length +
+        groupList.filter((group) => group.enabled).length,
       models: modelList.length,
       groups: groupList.length,
       unpublished: (exposed?.realModels || []).filter((option) => !option.exposedId).length
     }
-  }, [exposed, groupsState])
+  }, [exposed, groupsState, enabledGroupNames])
 
-  // Groups may share a public name with an exposed single model (plain name → single model,
-  // `group:<name>` → group), so only exposed names and aliases block a new exposed name.
+  // Same names are allowed between groups and single models (an enabled group wins), so only
+  // exposed names and aliases block a new exposed name.
   const reservedNames = useMemo(() => {
     const names = new Set<string>()
     for (const model of exposed?.models || []) names.add(model.name)
     for (const alias of routing?.aliases || []) names.add(alias.alias)
     return names
   }, [exposed, routing])
-
-  const groupNames = useMemo(() => new Set((groupsState?.groups || []).map((group) => group.name)), [groupsState])
-  const exposedNames = useMemo(() => new Set((exposed?.models || []).map((model) => model.name)), [exposed])
 
   const groupModelOptions = useMemo<GatewayModel[]>(() => (exposed?.realModels || []).map(realOptionToGatewayModel), [exposed])
 
@@ -428,7 +432,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
             <div className="flex items-start gap-2 px-6 py-4 text-xs leading-relaxed text-ink-3 sm:px-10">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                对外模型名直接作为 <code className="font-mono">model</code> 参数（模型组也支持 <code className="font-mono">group:&lt;组名&gt;</code>）；名称不能与模型组、别名重名。
+                对外模型名与模型组名直接作为 <code className="font-mono">model</code> 参数；同名时模型组优先，同名单模型被覆盖。别名不能与对外模型、模型组重名。
               </span>
             </div>
           </Card>
@@ -504,10 +508,15 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                     const active = item.key === selectedKey
                     if (item.kind === 'model') {
                       const model = item.model
+                      const shadowed = enabledGroupNames.has(model.name)
                       const stateBadge = !model.enabled ? (
                         <Badge tone="neutral">停用</Badge>
                       ) : !model.available ? (
                         <Badge tone="err">目标不可用</Badge>
+                      ) : shadowed ? (
+                        <Badge tone="warn" title="存在同名且已启用的模型组：客户端使用该名称时优先调用模型组">
+                          被模型组覆盖
+                        </Badge>
                       ) : (
                         <Badge tone="ok">正常</Badge>
                       )
@@ -604,7 +613,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                 <ExposedModelDetail
                   key={selectedItem.model.id}
                   model={selectedItem.model}
-                  groupNameConflict={groupNames.has(selectedItem.model.name)}
+                  conflictGroup={(groupsState?.groups || []).find((group) => group.name === selectedItem.model.name) || null}
                   busy={busyId === selectedItem.model.id}
                   onToggle={(enabled) => void toggleModel(selectedItem.model, enabled)}
                   onEdit={() => setEditModel(selectedItem.model)}
@@ -616,7 +625,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                 <GroupDetail
                   key={selectedItem.group.id}
                   group={selectedItem.group}
-                  exposedNameConflict={exposedNames.has(selectedItem.group.name)}
+                  conflictModelName={exposedNames.has(selectedItem.group.name) ? selectedItem.group.name : undefined}
                   tab={detailTab}
                   onTabChange={setDetailTab}
                   busy={busyId === selectedItem.group.id}
@@ -640,6 +649,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
         open={addModelsOpen}
         exposed={exposed}
         reservedNames={reservedNames}
+        groupNames={allGroupNames}
         preselectAll={addPreselectAll}
         onClose={() => setAddModelsOpen(false)}
         onSaved={handleModelsSaved}
@@ -648,6 +658,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
       <EditModelModal
         model={editModel}
         reservedNames={reservedNames}
+        groupNames={allGroupNames}
         onClose={() => setEditModel(null)}
         onSaved={handleModelsSaved}
       />
@@ -698,7 +709,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
 
 function ExposedModelDetail({
   model,
-  groupNameConflict = false,
+  conflictGroup = null,
   busy,
   onToggle,
   onEdit,
@@ -706,7 +717,7 @@ function ExposedModelDetail({
   onOpenGateway
 }: {
   model: ExposedModelView
-  groupNameConflict?: boolean
+  conflictGroup?: { name: string; enabled: boolean } | null
   busy: boolean
   onToggle: (enabled: boolean) => void
   onEdit: () => void
@@ -774,10 +785,16 @@ function ExposedModelDetail({
             该模型已对外发布：客户端可使用 <code className="font-mono">{model.name}</code> 调用，并会出现在 <code className="font-mono">GET /v1/models</code>、Playground、定时任务与 IM 频道的模型选择中。
           </Notice>
         )}
-        {groupNameConflict && (
+        {conflictGroup && conflictGroup.enabled && (
+          <Notice tone="warn" className="mt-3 text-[12px]">
+            存在同名且已启用的模型组「<code className="font-mono">{conflictGroup.name}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
+            <code className="font-mono">{conflictGroup.name}</code> 将调用模型组；当前单模型被覆盖，不会出现在 <code className="font-mono">/v1/models</code>、Playground 与回退模型选择中。停用、改名或删除同名模型组后自动恢复。
+          </Notice>
+        )}
+        {conflictGroup && !conflictGroup.enabled && (
           <Notice tone="info" className="mt-3 text-[12px]">
-            存在同名模型组「<code className="font-mono">{model.name}</code>」：客户端使用 <code className="font-mono">{model.name}</code> 调用当前单模型；如需调用模型组，请使用{' '}
-            <code className="font-mono">group:{model.name}</code>。
+            存在同名模型组「<code className="font-mono">{conflictGroup.name}</code>」（当前已停用）：客户端使用{' '}
+            <code className="font-mono">{conflictGroup.name}</code> 调用当前单模型；启用该模型组后将优先调用模型组，本单模型会被覆盖。
           </Notice>
         )}
 
@@ -808,7 +825,7 @@ function ExposedModelDetail({
           </div>
           <CodeBlock code={curl} maxHeight="max-h-48" />
           <p className="mt-2 text-[11px] leading-relaxed text-ink-3">
-            将 <code className="font-mono">&lt;你的网关密钥&gt;</code> 替换为 API 网关中创建的密钥；OpenAI SDK、Anthropic 兼容端点（<code className="font-mono">/v1/messages</code>）与 Responses（<code className="font-mono">/v1/responses</code>）同样使用此模型名。模型组也支持 <code className="font-mono">group:&lt;组名&gt;</code>。
+            将 <code className="font-mono">&lt;你的网关密钥&gt;</code> 替换为 API 网关中创建的密钥；OpenAI SDK、Anthropic 兼容端点（<code className="font-mono">/v1/messages</code>）与 Responses（<code className="font-mono">/v1/responses</code>）同样使用此模型名。模型组同样直接填写组名。
           </p>
         </div>
       </div>
@@ -838,6 +855,7 @@ function AddModelsModal({
   open,
   exposed,
   reservedNames,
+  groupNames,
   preselectAll,
   onClose,
   onSaved
@@ -845,6 +863,7 @@ function AddModelsModal({
   open: boolean
   exposed: ExposedModelsState | null
   reservedNames: Set<string>
+  groupNames: Set<string>
   preselectAll: boolean
   onClose: () => void
   onSaved: (state: ExposedModelsState, message: string) => void
@@ -1044,7 +1063,12 @@ function AddModelsModal({
                       )}
                       {picked && (
                         <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-                          <Field label="对外模型名（客户端 model）" htmlFor={`add-name-${option.target}`} error={issue || undefined}>
+                          <Field
+                            label="对外模型名（客户端 model）"
+                            htmlFor={`add-name-${option.target}`}
+                            error={issue || undefined}
+                            hint={picked && !issue && groupNames.has(picked.name.trim()) ? '已有同名模型组：发布后模型组优先，此单模型会被覆盖' : undefined}
+                          >
                             <Input
                               id={`add-name-${option.target}`}
                               inputSize="sm"
@@ -1084,7 +1108,7 @@ function AddModelsModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-[11px] leading-relaxed text-ink-3">
-            对外模型名需以字母或数字开头，可含字母、数字、. _ - / ( ) [ ] + @（≤ 80 字符），不能与已有对外模型或别名重名，不能包含冒号或空格；可与模型组同名（同名时组名调用单模型，模型组用 group:&lt;组名&gt; 调用）。
+            对外模型名需以字母或数字开头，可含字母、数字、. _ - / ( ) [ ] + @（≤ 80 字符），不能与已有对外模型或别名重名，不能包含冒号或空格；可与模型组同名（同名时模型组优先，该单模型会被覆盖）。
           </span>
           <div className="flex items-center gap-2">
             <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
@@ -1114,11 +1138,13 @@ function AddModelsModal({
 function EditModelModal({
   model,
   reservedNames,
+  groupNames,
   onClose,
   onSaved
 }: {
   model: ExposedModelView | null
   reservedNames: Set<string>
+  groupNames: Set<string>
   onClose: () => void
   onSaved: (state: ExposedModelsState, message: string) => void
 }) {
@@ -1191,7 +1217,13 @@ function EditModelModal({
           {model?.providerName}
           {model && !model.available && <span className="ml-2 text-err">（当前不可用）</span>}
         </div>
-        <Field label="对外模型名（客户端 model）" htmlFor="edit-exposed-name" required error={issue || undefined}>
+        <Field
+          label="对外模型名（客户端 model）"
+          htmlFor="edit-exposed-name"
+          required
+          error={issue || undefined}
+          hint={!issue && groupNames.has(name.trim()) ? '已有同名模型组：保存后模型组优先，此单模型会被覆盖' : undefined}
+        >
           <Input id="edit-exposed-name" value={name} onChange={(event) => setName(event.target.value)} className="font-mono" maxLength={80} invalid={Boolean(issue)} />
         </Field>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -1249,7 +1281,7 @@ function strategySummary(group: ModelGroup): string {
 
 function GroupDetail({
   group,
-  exposedNameConflict = false,
+  conflictModelName,
   tab,
   onTabChange,
   busy,
@@ -1261,7 +1293,7 @@ function GroupDetail({
   onReset
 }: {
   group: ModelGroupView
-  exposedNameConflict?: boolean
+  conflictModelName?: string
   tab: DetailTab
   onTabChange: (tab: DetailTab) => void
   busy: boolean
@@ -1337,10 +1369,16 @@ function GroupDetail({
           </div>
         </div>
 
-        {exposedNameConflict && (
+        {conflictModelName && group.enabled && (
+          <Notice tone="warn" className="mt-4 text-[12px]">
+            存在同名对外单模型「<code className="font-mono">{conflictModelName}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 调用本模型组；该单模型当前被覆盖，不会出现在 <code className="font-mono">/v1/models</code> 与 Playground 中。停用、改名或删除本模型组后单模型自动恢复。
+          </Notice>
+        )}
+        {conflictModelName && !group.enabled && (
           <Notice tone="info" className="mt-4 text-[12px]">
-            存在同名对外单模型「<code className="font-mono">{group.name}</code>」：客户端使用 <code className="font-mono">{group.name}</code> 调用单模型；如需调用本模型组，请使用{' '}
-            <code className="font-mono">group:{group.name}</code>。
+            存在同名对外单模型「<code className="font-mono">{conflictModelName}</code>」：本模型组当前已停用，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 将调用该单模型；启用本模型组后该名称将优先调用模型组。
           </Notice>
         )}
 
@@ -1601,7 +1639,7 @@ function ConfigTab({ group }: { group: ModelGroupView }) {
       <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
         <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>
-          调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 填模型组名称或 <code className="font-mono">group:&lt;组名&gt;</code> 即可；故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
+          调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 直接填模型组名称即可；故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
         </span>
       </div>
     </div>
@@ -1850,7 +1888,7 @@ function GroupModal({
       }}
       size="2xl"
       title={editing ? '编辑模型组' : '添加模型组'}
-      description="模型组名直接作为对外模型 ID（也接受 group:<组名>）。成员可以是任意已启用的真实模型（可来自不同供应商），无需先发布为对外单模型；组名可与对外模型同名（同名时组名调用单模型，模型组用 group:<组名> 调用），但不能与别名重名。"
+      description="模型组名直接作为对外模型 ID。成员可以是任意已启用的真实模型（可来自不同供应商），无需先发布为对外单模型；组名可与对外模型同名（同名时模型组优先，同名单模型被覆盖），但不能与别名重名。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <Layers className="h-4 w-4" />
@@ -1859,7 +1897,7 @@ function GroupModal({
     >
       <form onSubmit={submit} className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required hint="字母/数字开头，可含 . _ - /，≤ 80 字符，不含冒号或空格；可与对外模型同名（模型组用 group:<组名> 调用），不能与别名重名">
+          <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required hint="字母/数字开头，可含 . _ - /，≤ 80 字符，不含冒号或空格；可与对外模型同名（同名时模型组优先），不能与别名重名">
             <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
           </Field>
           <Field label="策略" htmlFor="mg-strategy" required hint={form.strategy === 'priority' ? '按优先级数字从小到大依次尝试，同优先级按权重降序' : form.strategy === 'weighted' ? '每次请求在可用成员中按权重随机选择，失败后从剩余成员按权重继续' : '按配置顺序轮流选择成员（可在下方配置等权或按权重轮询）'}>

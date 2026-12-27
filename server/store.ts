@@ -532,6 +532,12 @@ function parseStoredModelGroup(raw: any): ModelGroup | null {
   }
 }
 
+/** Older builds stored model-group references as `group:<name>`; public IDs are plain names now. */
+function stripLegacyGroupPrefix(value: unknown): string {
+  const text = typeof value === 'string' ? value : ''
+  return text.startsWith('group:') ? text.slice('group:'.length) : text
+}
+
 function parseStoredExposedModel(raw: any): ExposedModel | null {
   if (!raw || typeof raw.id !== 'string' || typeof raw.name !== 'string' || typeof raw.target !== 'string') return null
   const name = raw.name.trim()
@@ -711,7 +717,7 @@ export function loadState(): RuntimeState {
               name: task.name,
               schedule: task.schedule,
               enabled: task.enabled !== false,
-              model: typeof task.model === 'string' ? task.model : '',
+              model: typeof task.model === 'string' ? stripLegacyGroupPrefix(task.model) : '',
               systemPrompt: typeof task.systemPrompt === 'string' && task.systemPrompt ? task.systemPrompt : undefined,
               userPrompt: typeof task.userPrompt === 'string' ? task.userPrompt : '',
               maxTokens: Number.isFinite(Number(task.maxTokens)) && Number(task.maxTokens) > 0 ? Math.floor(Number(task.maxTokens)) : 1024,
@@ -756,7 +762,10 @@ export function loadState(): RuntimeState {
     const storedSettings = storedGov?.settings
     state.governance = {
       aliases: Array.isArray(storedGov?.aliases)
-        ? storedGov!.aliases.filter((item) => item && typeof item.id === 'string' && typeof item.alias === 'string' && typeof item.target === 'string')
+        ? storedGov!.aliases
+            .filter((item) => item && typeof item.id === 'string' && typeof item.alias === 'string' && typeof item.target === 'string')
+            .map((item) => ({ ...item, target: stripLegacyGroupPrefix(item.target) }))
+            .filter((item) => item.target)
         : [],
       settings: {
         retries: Number.isFinite(Number(storedSettings?.retries)) ? Math.max(0, Math.min(5, Math.floor(Number(storedSettings?.retries)))) : 0,
@@ -815,7 +824,7 @@ export function loadState(): RuntimeState {
             name: channel.name,
             type: channel.type === 'telegram' ? ('telegram' as const) : ('webhook' as const),
             enabled: channel.enabled !== false,
-            model: typeof channel.model === 'string' ? channel.model : '',
+            model: stripLegacyGroupPrefix(channel.model),
             ...(typeof channel.systemPrompt === 'string' && channel.systemPrompt ? { systemPrompt: channel.systemPrompt } : {}),
             ...(channel.telegram && typeof channel.telegram.botToken === 'string'
               ? { telegram: { botToken: channel.telegram.botToken, apiBaseUrl: typeof channel.telegram.apiBaseUrl === 'string' && channel.telegram.apiBaseUrl ? channel.telegram.apiBaseUrl : 'https://api.telegram.org' } }

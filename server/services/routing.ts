@@ -29,36 +29,33 @@ function validateAliasName(alias: string): void {
 }
 
 /**
- * Validate an alias target: it must be an enabled exposed single model or model group.
- * Returns the normalized target (`group:<name>` or the exposed model's public name).
- * A plain name that matches an exposed single model always refers to that model; use
- * `group:<name>` to target a model group that shares its name with an exposed model.
+ * Validate an alias target: it must be an enabled model group or exposed single model.
+ * Returns the normalized plain target name. An enabled model group wins over an exposed single
+ * model with the same name (matching request resolution); the legacy `group:<name>` form is
+ * accepted silently and normalized to the plain group name.
  */
 function validateAliasTarget(aliases: ModelAlias[], target: string, selfId?: string): string {
   if (aliases.some((item) => item.id !== selfId && item.alias === target)) {
     throw new GatewayError('别名目标不能是另一个别名，请选择对外模型或模型组', 400, 'invalid_input')
   }
-  if (target.startsWith('group:')) {
-    const name = target.slice('group:'.length)
-    const group = name ? getState().modelGroups.find((item) => item.name === name) : undefined
-    if (!group) throw new GatewayError(`别名目标「${target}」对应的模型组不存在，请先在「对外模型」中添加模型组`, 400, 'model_not_found')
-    if (!group.enabled) throw new GatewayError(`模型组「${group.name}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
-    return `group:${group.name}`
-  }
-  const exposed = findExposedModelByName(target)
-  if (exposed) {
-    if (!exposed.enabled) throw new GatewayError(`对外模型「${target}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
-    try {
-      resolveGatewayModel(exposed.name, { skipAliases: true })
-    } catch (error) {
-      throw new GatewayError(`目标模型不可用：${error instanceof Error ? error.message : target}`, 400, 'model_not_found')
-    }
-    return exposed.name
-  }
-  const group = getState().modelGroups.find((item) => item.name === target)
+  const legacyGroup = target.startsWith('group:')
+  const candidate = legacyGroup ? target.slice('group:'.length) : target
+  const group = candidate ? getState().modelGroups.find((item) => item.name === candidate) : undefined
   if (group) {
     if (!group.enabled) throw new GatewayError(`模型组「${group.name}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
-    return `group:${group.name}`
+    return group.name
+  }
+  if (!legacyGroup) {
+    const exposed = findExposedModelByName(candidate)
+    if (exposed) {
+      if (!exposed.enabled) throw new GatewayError(`对外模型「${candidate}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
+      try {
+        resolveGatewayModel(exposed.name, { skipAliases: true })
+      } catch (error) {
+        throw new GatewayError(`目标模型不可用：${error instanceof Error ? error.message : candidate}`, 400, 'model_not_found')
+      }
+      return exposed.name
+    }
   }
   throw new GatewayError(`别名目标「${target}」不是已发布的对外模型或模型组，请先在「对外模型」中添加`, 400, 'model_not_found')
 }
@@ -138,6 +135,9 @@ export function updateRoutingSettings(input: Record<string, unknown>): RoutingSt
       let normalizedRef: string
       const exposed = findExposedModelByName(ref)
       if (!exposed) throw new GatewayError(`回退模型「${ref}」未在「对外模型」中发布，请先添加`, 400, 'model_not_found')
+      if (getState().modelGroups.some((group) => group.enabled && group.name === ref)) {
+        throw new GatewayError(`回退模型「${ref}」与已启用的同名模型组冲突（模型组优先），请先停用或改名该模型组`, 400, 'model_not_found')
+      }
       if (!exposed.enabled) throw new GatewayError(`回退模型「${ref}」已停用，请先启用`, 400, 'model_not_found')
       try {
         resolveGatewayModel(ref, { skipAliases: true })
