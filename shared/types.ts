@@ -132,11 +132,17 @@ export interface GatewayLog {
 }
 
 /**
- * Public name rule for exposed single models. Real model ids may contain parentheses, brackets,
- * `+` or `@` (e.g. `deepseek-v4.1-flash(free)`); colons and whitespace stay forbidden because of
- * the `group:` prefix and request parsing.
+ * Unified public-name rule shared by exposed single models, model groups and aliases.
+ * Names start with a letter or number (any script, including Chinese), may contain letters,
+ * numbers, combining marks, `. _ - / ( ) [ ] @ +` and single spaces (never two in a row, never
+ * a trailing space), and stay within 80 characters. Colons stay forbidden because of the legacy
+ * `group:` prefix and `providerId:modelId` references; other whitespace and control characters
+ * are rejected. Callers trim input before validating.
  */
-export const EXPOSED_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/()[\]@+]{0,79}$/
+export const PUBLIC_MODEL_NAME_PATTERN = /^(?!.* {2})[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}._\-/()\[\]@+ ]{0,78}[\p{L}\p{N}\p{M}._\-/()\[\]@+])?$/u
+
+/** User-facing summary of the public name rule (without the entity-specific subject). */
+export const PUBLIC_MODEL_NAME_RULE = '需以中文、字母或数字开头，可含中文、字母、数字、空格与 . _ - / ( ) [ ] @ +（≤ 80 字符，不能包含冒号、连续空格，也不能以空格结尾）'
 
 export interface ExposedModel {
   id: string

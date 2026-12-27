@@ -277,7 +277,7 @@ export function RoutingPage() {
               subtitle="别名优先于对外模型名解析；目标必须是已发布的对外单模型或已启用的模型组（同名时模型组优先），不能指向另一个别名。别名不能与对外模型、模型组重名。客户端可继续使用 Claude 官方模型名，由别名映射到对外模型或模型组。"
             />
             <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-line bg-surface-2/40 p-3.5 lg:flex-row lg:items-end">
-              <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1">
+              <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1" hint="支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号、连续空格，不能以空格结尾）">
                 <Input
                   id="alias-name"
                   value={aliasName}

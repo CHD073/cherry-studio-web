@@ -32,6 +32,7 @@ import type {
   ModelGroupView,
   ProviderConfig
 } from '../../shared/types'
+import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import { newId } from '../security'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
@@ -46,7 +47,6 @@ const MAX_EVENTS_PER_GROUP = 50
 const RETRY_REASONS: ModelGroupRetryReason[] = ['timeout', 'rate_limit', 'server_error', 'network']
 const FAILOVER_REASONS: ModelGroupFailoverReason[] = ['timeout', 'rate_limit', 'server_error', 'network', 'auth', 'not_found']
 const STRATEGIES: ModelGroupStrategy[] = ['priority', 'weighted', 'round_robin']
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,79}$/
 
 interface MemberRuntime {
   circuit: ModelGroupCircuitState
@@ -170,8 +170,8 @@ export function getModelGroupMinHealthIntervalMs(): number {
 function cleanName(value: unknown): string {
   const name = String(value ?? '').trim()
   if (!name) throw new GatewayError('请填写模型组名称', 400, 'invalid_input')
-  if (!NAME_PATTERN.test(name)) {
-    throw new GatewayError('模型组名称需以字母或数字开头，仅可包含字母、数字、点、下划线、连字符与斜杠（≤ 80 字符，不能包含冒号或空格）', 400, 'invalid_input')
+  if (!PUBLIC_MODEL_NAME_PATTERN.test(name)) {
+    throw new GatewayError(`模型组名称${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
   }
   return name
 }
@@ -1120,7 +1120,7 @@ export function sanitizeModelGroups(raw: unknown): ModelGroup[] {
   for (const entry of raw.slice(0, MAX_GROUPS)) {
     if (!entry || typeof entry !== 'object') continue
     const group = entry as Record<string, any>
-    if (typeof group.id !== 'string' || typeof group.name !== 'string' || !NAME_PATTERN.test(group.name)) continue
+    if (typeof group.id !== 'string' || typeof group.name !== 'string' || !PUBLIC_MODEL_NAME_PATTERN.test(group.name)) continue
     if (result.some((item) => item.name === group.name || item.id === group.id)) continue
     const strategy: ModelGroupStrategy = STRATEGIES.includes(group.strategy) ? group.strategy : 'priority'
     const members: ModelGroupMember[] = Array.isArray(group.members)

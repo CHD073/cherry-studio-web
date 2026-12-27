@@ -3,7 +3,7 @@
  * Only models added here (plus enabled model groups) appear in GET /v1/models and resolve
  * through the gateway; raw real models are never callable directly unless exposed.
  */
-import { EXPOSED_NAME_PATTERN, type ExposedModel, type ExposedModelView, type ExposedModelsState, type GatewayModel, type RealModelOption } from '../../shared/types'
+import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE, type ExposedModel, type ExposedModelView, type ExposedModelsState, type GatewayModel, type RealModelOption } from '../../shared/types'
 import { newId } from '../security'
 import { getState, persist } from '../store'
 import { GatewayError } from './llm'
@@ -14,8 +14,8 @@ export const MAX_EXPOSED_MODELS = 200
 function cleanName(value: unknown): string {
   const name = String(value ?? '').trim()
   if (!name) throw new GatewayError('请填写对外模型名称', 400, 'invalid_input')
-  if (!EXPOSED_NAME_PATTERN.test(name)) {
-    throw new GatewayError('对外模型名称需以字母或数字开头，仅可包含字母、数字、点、下划线、连字符、斜杠、括号、加号与 @（≤ 80 字符，不能包含冒号或空格）', 400, 'invalid_input')
+  if (!PUBLIC_MODEL_NAME_PATTERN.test(name)) {
+    throw new GatewayError(`对外模型名称${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
   }
   return name
 }
@@ -276,7 +276,7 @@ export function sanitizeExposedModels(value: unknown): ExposedModel[] {
     const item = raw as Record<string, unknown>
     const name = String(item.name ?? '').trim()
     const target = String(item.target ?? '').trim()
-    if (!EXPOSED_NAME_PATTERN.test(name) || !target || target.startsWith('group:')) continue
+    if (!PUBLIC_MODEL_NAME_PATTERN.test(name) || !target || target.startsWith('group:')) continue
     if (names.has(name) || targets.has(target)) continue
     names.add(name)
     targets.add(target)

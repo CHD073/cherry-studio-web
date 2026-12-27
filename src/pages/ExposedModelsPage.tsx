@@ -31,7 +31,7 @@ import type {
   RealModelOption,
   RoutingState
 } from '../../shared/types'
-import { EXPOSED_NAME_PATTERN } from '../../shared/types'
+import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import { api, errorMessage } from '../api'
 import { cn, formatCacheHitRate, formatContextWindow, formatDuration, formatNumber, formatTime, formatTokens } from '../utils'
 import {
@@ -103,7 +103,7 @@ type DeleteTarget = { kind: 'model'; model: ExposedModelView } | { kind: 'group'
 function exposedNameIssue(name: string, reserved: Set<string>, otherSelected: string[] = []): string {
   const value = name.trim()
   if (!value) return '请填写对外模型名称'
-  if (!EXPOSED_NAME_PATTERN.test(value)) return '需以字母或数字开头，可含字母、数字、点、下划线、连字符、斜杠、括号、加号与 @（≤ 80 字符，不能含冒号或空格）'
+  if (!PUBLIC_MODEL_NAME_PATTERN.test(value)) return PUBLIC_MODEL_NAME_RULE
   if (reserved.has(value)) return `名称「${value}」已被占用`
   if (otherSelected.includes(value)) return `名称「${value}」重复`
   return ''
@@ -432,7 +432,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
             <div className="flex items-start gap-2 px-6 py-4 text-xs leading-relaxed text-ink-3 sm:px-10">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                对外模型名与模型组名直接作为 <code className="font-mono">model</code> 参数；同名时模型组优先，同名单模型被覆盖。别名不能与对外模型、模型组重名。
+                对外模型名与模型组名直接作为 <code className="font-mono">model</code> 参数，支持中文、字母、数字、单个空格与 . _ - / ( ) [ ] @ +，不能含冒号、连续空格或以空格结尾；同名时模型组优先，同名单模型被覆盖。别名不能与对外模型、模型组重名。
               </span>
             </div>
           </Card>
@@ -1108,7 +1108,7 @@ function AddModelsModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-[11px] leading-relaxed text-ink-3">
-            对外模型名需以字母或数字开头，可含字母、数字、. _ - / ( ) [ ] + @（≤ 80 字符），不能与已有对外模型或别名重名，不能包含冒号或空格；可与模型组同名（同名时模型组优先，该单模型会被覆盖）。
+            对外模型名需以中文、字母或数字开头，可含中文、字母、数字、空格与 . _ - / ( ) [ ] @ +（≤ 80 字符），不能与已有对外模型或别名重名，不能包含冒号、连续空格，也不能以空格结尾；可与模型组同名（同名时模型组优先，该单模型会被覆盖）。
           </span>
           <div className="flex items-center gap-2">
             <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
@@ -1897,7 +1897,7 @@ function GroupModal({
     >
       <form onSubmit={submit} className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required hint="字母/数字开头，可含 . _ - /，≤ 80 字符，不含冒号或空格；可与对外模型同名（同名时模型组优先），不能与别名重名">
+          <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required hint="中文、字母或数字开头，可含中文、字母、数字、空格与 . _ - / ( ) [ ] @ +，≤ 80 字符，不能含冒号、连续空格或以空格结尾；可与对外模型同名（同名时模型组优先），不能与别名重名">
             <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
           </Field>
           <Field label="策略" htmlFor="mg-strategy" required hint={form.strategy === 'priority' ? '按优先级数字从小到大依次尝试，同优先级按权重降序' : form.strategy === 'weighted' ? '每次请求在可用成员中按权重随机选择，失败后从剩余成员按权重继续' : '按配置顺序轮流选择成员（可在下方配置等权或按权重轮询）'}>

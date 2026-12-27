@@ -798,7 +798,16 @@ async function testExposedModels(providers) {
   const badTarget = await api('POST', '/api/exposed-models', { target: 'nope:model' })
   check('发布不存在的真实模型返回 400 model_not_found', badTarget.status === 400 && badTarget.json?.error === 'model_not_found', JSON.stringify(badTarget.json).slice(0, 200))
   const badName = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'bad name:1' })
-  check('非法对外模型名（空格 / 冒号）返回 400 invalid_input', badName.status === 400 && badName.json?.error === 'invalid_input', JSON.stringify(badName.json).slice(0, 200))
+  const badNameCases = []
+  for (const invalidName of ['has  two', 'has:colon', 'bad😀', '-leading']) {
+    const res = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: invalidName })
+    badNameCases.push({ name: invalidName, status: res.status, error: res.json?.error })
+  }
+  check(
+    '非法对外模型名（冒号 / 连续空格 / 非字母数字开头 / 表情符号）返回 400 invalid_input',
+    badName.status === 400 && badName.json?.error === 'invalid_input' && badNameCases.every((item) => item.status === 400 && item.error === 'invalid_input'),
+    JSON.stringify({ colon: badName.status, cases: badNameCases }).slice(0, 320)
+  )
   const groupTarget = await api('POST', '/api/exposed-models', { target: 'group:whatever', name: 'whatever' })
   check('对外模型不能指向模型组', groupTarget.status === 400 && groupTarget.json?.error === 'invalid_input', JSON.stringify(groupTarget.json).slice(0, 200))
 
@@ -823,6 +832,31 @@ async function testExposedModels(providers) {
   check('重复发布同一个真实模型返回 409 already_exists', dupTarget.status === 409 && dupTarget.json?.error === 'already_exists', JSON.stringify(dupTarget.json).slice(0, 200))
   const dupName = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-chat' })
   check('对外模型名称冲突返回 409 already_exists', dupName.status === 409 && dupName.json?.error === 'already_exists', JSON.stringify(dupName.json).slice(0, 200))
+
+  // Chinese + single-space public names: trimmed on save, listed by /api/gateway, renamable.
+  const cnExposedName = `深度求索 V4 Flash ${SUFFIX}`
+  const cnRenamedName = `通义 千问 Plus ${SUFFIX}`
+  const cnExposed = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: `  ${cnExposedName}  `, displayName: 'DeepSeek V4 Flash' })
+  const cnEntry = (cnExposed.json?.models || []).find((m) => m.name === cnExposedName)
+  if (cnEntry?.id) created.exposed.push(cnEntry.id)
+  const gwCn = (await api('GET', '/api/gateway')).json?.models || []
+  const cnRenamed = cnEntry?.id ? await api('PATCH', `/api/exposed-models/${cnEntry.id}`, { name: cnRenamedName }) : { status: 0, json: null }
+  const gwCnAfter = (await api('GET', '/api/gateway')).json?.models || []
+  const cnDeleted = cnEntry?.id ? await api('DELETE', `/api/exposed-models/${cnEntry.id}`) : { status: 0, json: null }
+  if (cnEntry?.id) created.exposed = created.exposed.filter((id) => id !== cnEntry.id)
+  check(
+    '对外模型名支持中文与单个空格：自动去首尾空格、可改名并出现在网关模型列表',
+    cnExposed.status === 201 &&
+      Boolean(cnEntry?.id) &&
+      cnEntry?.displayName === 'DeepSeek V4 Flash' &&
+      gwCn.some((m) => m.id === cnExposedName && m.qualified === cnExposedName && m.name === 'DeepSeek V4 Flash') &&
+      cnRenamed.status === 200 &&
+      (cnRenamed.json?.models || []).some((m) => m.id === cnEntry.id && m.name === cnRenamedName) &&
+      !gwCnAfter.some((m) => m.id === cnExposedName) &&
+      gwCnAfter.some((m) => m.id === cnRenamedName) &&
+      cnDeleted.status === 200,
+    JSON.stringify({ create: cnExposed.status, entry: cnEntry && { name: cnEntry.name, display: cnEntry.displayName }, gwIds: gwCn.map((m) => m.id).slice(0, 6), rename: cnRenamed.status, gwAfter: gwCnAfter.map((m) => m.id).slice(0, 6), del: cnDeleted.status }).slice(0, 420)
+  )
 
   const batch = await api('POST', '/api/exposed-models', {
     items: [
@@ -866,8 +900,8 @@ async function testExposedModels(providers) {
 
   const renameConflict = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'mock-chat' })
   check('重命名为已占用的对外模型名返回 409', renameConflict.status === 409 && renameConflict.json?.error === 'already_exists', JSON.stringify(renameConflict.json).slice(0, 180))
-  const renameBad = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'has space' })
-  check('重命名为非法名称返回 400', renameBad.status === 400 && renameBad.json?.error === 'invalid_input', JSON.stringify(renameBad.json).slice(0, 180))
+  const renameBad = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'has  two' })
+  check('重命名为非法名称（连续空格）返回 400', renameBad.status === 400 && renameBad.json?.error === 'invalid_input', JSON.stringify(renameBad.json).slice(0, 180))
   const targetChange = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { target: targetOf(openaiProvider, 'mock-chat') })
   check('不允许修改对外模型的目标模型', targetChange.status === 400 && targetChange.json?.error === 'invalid_input', JSON.stringify(targetChange.json).slice(0, 180))
   const renamed = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'mock-temp-renamed', displayName: '', enabled: false })
@@ -3093,7 +3127,12 @@ async function testGovernance(key, keyInfo, openaiProvider) {
     JSON.stringify(r0.json).slice(0, 260)
   )
   const badAlias = await api('POST', '/api/aliases', { alias: 'bad alias:name', target: 'mock-chat' })
-  check('非法别名（含空格 / 冒号）返回 400', badAlias.status === 400 && badAlias.json?.error === 'invalid_input', JSON.stringify(badAlias.json).slice(0, 180))
+  const badAliasSpace = await api('POST', '/api/aliases', { alias: 'bad  alias', target: 'mock-chat' })
+  check(
+    '非法别名（冒号 / 连续空格）返回 400',
+    badAlias.status === 400 && badAlias.json?.error === 'invalid_input' && badAliasSpace.status === 400 && badAliasSpace.json?.error === 'invalid_input',
+    JSON.stringify({ colon: badAlias.status, doubleSpace: badAliasSpace.status }).slice(0, 180)
+  )
   const badTarget = await api('POST', '/api/aliases', { alias: `alias-bad-${SUFFIX}`, target: 'nope-model' })
   check('别名目标不存在返回 400 model_not_found', badTarget.status === 400 && badTarget.json?.error === 'model_not_found', JSON.stringify(badTarget.json).slice(0, 200))
   const unexposedTarget = await api('POST', '/api/aliases', { alias: `alias-unexposed-${SUFFIX}`, target: 'mock-unexposed' })
@@ -3124,6 +3163,25 @@ async function testGovernance(key, keyInfo, openaiProvider) {
   const deletedAlias = await api('DELETE', `/api/aliases/${aliasRec.id}`)
   created.aliasIds = created.aliasIds.filter((id) => id !== aliasRec.id)
   check('DELETE /api/aliases/:id 删除别名', deletedAlias.status === 200 && !deletedAlias.json?.aliases?.some((item) => item.id === aliasRec.id))
+
+  // Chinese + single-space alias: trimmed on save and usable as the client `model` value.
+  const cnAlias = `聊天 助手 ${SUFFIX}`
+  const cnAliasRes = await api('POST', '/api/aliases', { alias: `  ${cnAlias}  `, target: 'mock-chat' })
+  const cnAliasRec = cnAliasRes.json?.aliases?.find((item) => item.alias === cnAlias)
+  if (cnAliasRec?.id) created.aliasIds.push(cnAliasRec.id)
+  const viaCnAlias = await api('POST', '/v1/chat/completions', { model: cnAlias, messages: [{ role: 'user', content: '中文别名测试' }] }, auth)
+  const cnAliasDeleted = cnAliasRec?.id ? await api('DELETE', `/api/aliases/${cnAliasRec.id}`) : { status: 0 }
+  if (cnAliasRec?.id) created.aliasIds = created.aliasIds.filter((id) => id !== cnAliasRec.id)
+  check(
+    '别名支持中文与单个空格：自动去首尾空格、可正常调用并可删除',
+    cnAliasRes.status === 201 &&
+      Boolean(cnAliasRec?.id) &&
+      cnAliasRec?.target === 'mock-chat' &&
+      viaCnAlias.status === 200 &&
+      viaCnAlias.json?.choices?.[0]?.message?.content?.includes('Mock 回复') &&
+      cnAliasDeleted.status === 200,
+    JSON.stringify({ status: cnAliasRes.status, alias: cnAliasRec, call: viaCnAlias.status, del: cnAliasDeleted.status }).slice(0, 320)
+  )
 
   // Retry & fallback
   await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: false, fallbackModels: [] })
@@ -4225,12 +4283,32 @@ async function testModelGroups(key, mockUrl, groupMode) {
   check('GET /api/model-groups 初始为空并暴露最小健康检查间隔', g0.status === 200 && Array.isArray(g0.json?.groups) && g0.json.groups.length === 0 && g0.json?.minHealthIntervalMs === 200, JSON.stringify(g0.json).slice(0, 240))
 
   const commonCb = { enabled: true, failureThreshold: 3, failureWindowMs: 60000, cooldownMs: 900, halfOpenMaxAttempts: 1 }
-  const badName = await api('POST', '/api/model-groups', { name: 'bad name', members: [{ model: refA('grp-ok') }] })
-  check('模型组名包含空格返回 400', badName.status === 400 && badName.json?.error === 'invalid_input', JSON.stringify(badName.json).slice(0, 200))
+  const badName = await api('POST', '/api/model-groups', { name: 'bad  name', members: [{ model: refA('grp-ok') }] })
+  const badNameColon = await api('POST', '/api/model-groups', { name: 'bad:name', members: [{ model: refA('grp-ok') }] })
+  check(
+    '模型组名包含连续空格或冒号返回 400',
+    badName.status === 400 && badName.json?.error === 'invalid_input' && badNameColon.status === 400 && badNameColon.json?.error === 'invalid_input',
+    JSON.stringify({ doubleSpace: badName.json, colon: badNameColon.json }).slice(0, 260)
+  )
   const badMember = await api('POST', '/api/model-groups', { name: `grp-bad-${SUFFIX}`, members: [{ model: 'nope:model' }] })
   check('成员模型不可用返回 400 model_not_found', badMember.status === 400 && badMember.json?.error === 'model_not_found', JSON.stringify(badMember.json).slice(0, 220))
   const dupMember = await api('POST', '/api/model-groups', { name: `grp-dup-${SUFFIX}`, members: [{ model: refA('grp-ok') }, { model: refA('grp-ok') }] })
   check('重复成员返回 400', dupMember.status === 400 && dupMember.json?.error === 'invalid_input', JSON.stringify(dupMember.json).slice(0, 200))
+
+  // Chinese + single-space group name: listed by /v1/models and callable through the gateway.
+  const cnGroupName = `备用 模型组 ${SUFFIX}`
+  const cnGroup = await createGroup({ name: cnGroupName, strategy: 'priority', circuitBreaker: { enabled: false }, healthCheck: { enabled: false }, members: [{ model: refA('grp-ok'), priority: 1, weight: 1 }] })
+  const cnGroupModels = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  const cnGroupChat = await chat(cnGroupName, '中文组名测试')
+  check(
+    '模型组名支持中文与单个空格：出现在 /v1/models 并可正常调用',
+    cnGroup.res.status === 201 && Boolean(cnGroup.group?.id) && cnGroupModels.includes(cnGroupName) && cnGroupChat.status === 200 && cnGroupChat.json?.choices?.[0]?.message?.content?.includes('Mock 回复'),
+    JSON.stringify({ status: cnGroup.res.status, id: cnGroup.group?.id, listed: cnGroupModels.includes(cnGroupName), chat: cnGroupChat.status }).slice(0, 280)
+  )
+  if (cnGroup.group?.id) {
+    await api('DELETE', `/api/model-groups/${cnGroup.group.id}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== cnGroup.group.id)
+  }
 
   // ---- Group 1: priority failover across providers ----
   const failoverName = `grp-failover-${SUFFIX}`

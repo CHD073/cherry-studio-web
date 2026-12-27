@@ -26,6 +26,7 @@ import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
 import { findExposedModelByName } from './exposedModels'
+import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import type { ModelConfig, ProviderConfig } from '../../shared/types'
 
 // ---------------------------------------------------------------------------
@@ -33,8 +34,8 @@ import type { ModelConfig, ProviderConfig } from '../../shared/types'
 // ---------------------------------------------------------------------------
 
 function validateAliasName(alias: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._\-/]{0,79}$/.test(alias)) {
-    throw new GatewayError('别名需以字母或数字开头，仅可包含字母、数字、点、下划线、连字符与斜杠（≤ 80 字符，不能包含冒号或空格）', 400, 'invalid_input')
+  if (!PUBLIC_MODEL_NAME_PATTERN.test(alias)) {
+    throw new GatewayError(`别名${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
   }
 }
 
