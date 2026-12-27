@@ -15,6 +15,7 @@ import type {
   MiniAppRecord,
   ModelAlias,
   ModelConfig,
+  ModelGroup,
   PromptTemplate,
   ProviderConfig,
   RoutingSettings,
@@ -23,7 +24,8 @@ import type {
   WebToolsConfig
 } from '../../shared/types'
 import { getState, persist, type GatewayKeyRecord, type RuntimeState } from '../store'
-import { GatewayError } from './llm'
+import { GatewayError } from '../errors'
+import { sanitizeModelGroups } from './modelGroups'
 
 export interface BackupSnapshot {
   format: 'cherry-studio-web-backup'
@@ -41,6 +43,7 @@ export interface BackupSnapshot {
     promptLibrary: { enabled: boolean; prompts: PromptTemplate[] }
     skills: { enabled: boolean; skills: SkillRecord[] }
     governance: { aliases: ModelAlias[]; settings: RoutingSettings }
+    modelGroups: ModelGroup[]
     channels: ChannelRecord[]
     miniApps: { enabled: boolean; apps: MiniAppRecord[] }
   }
@@ -74,6 +77,7 @@ function buildSnapshot(): BackupSnapshot {
       promptLibrary: state.promptLibrary,
       skills: state.skills,
       governance: { aliases: state.governance.aliases, settings: state.governance.settings },
+      modelGroups: state.modelGroups,
       channels: state.channels,
       miniApps: state.miniApps
     }
@@ -94,6 +98,7 @@ export interface RestoreStats {
   prompts: number
   skills: number
   aliases: number
+  modelGroups: number
   channels: number
   miniApps: number
 }
@@ -274,6 +279,8 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
       .map((item) => ({ id: String(item.id || `price_${String(item.model).slice(-6)}`), model: String(item.model), inputPer1M: Number(item.inputPer1M) || 0, outputPer1M: Number(item.outputPer1M) || 0 }))
   }
 
+  state.modelGroups = sanitizeModelGroups(data.modelGroups)
+  state.modelGroupMonitor = { groups: {}, members: {}, events: {} }
   state.channels = arr<ChannelRecord>(data.channels)
     .filter((channel) => channel && typeof channel.id === 'string' && typeof channel.name === 'string')
     .map((channel) => ({
@@ -310,6 +317,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
     prompts: state.promptLibrary.prompts.length,
     skills: state.skills.skills.length,
     aliases: state.governance.aliases.length,
+    modelGroups: state.modelGroups.length,
     channels: state.channels.length,
     miniApps: state.miniApps.apps.length
   }

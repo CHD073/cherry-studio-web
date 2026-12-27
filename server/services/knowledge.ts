@@ -40,7 +40,7 @@ function embeddingOptions(): EmbeddingModelOption[] {
       providerName: model.providerName,
       protocol: providers.get(model.providerId)?.protocol || (model.providerId === 'cherryai-subscription' ? ('cherry-cloud' as const) : ('openai' as const))
     }))
-    .filter((option) => option.protocol !== 'anthropic' && option.protocol !== 'cherry-cloud')
+    .filter((option) => option.providerId !== 'model-group' && option.protocol !== 'anthropic' && option.protocol !== 'cherry-cloud')
 }
 
 function autoDetectEmbeddingModel(options: EmbeddingModelOption[]): string {

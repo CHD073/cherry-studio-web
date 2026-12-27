@@ -30,7 +30,7 @@ const PROJECT_ROOT = resolve(SCRIPT_DIR, '..')
 let BASE = (process.env.SMOKE_BASE || '').replace(/\/+$/, '')
 const SUFFIX = Date.now().toString(36)
 let ADMIN_TOKEN = process.env.SMOKE_ADMIN_TOKEN || ''
-const created = { providers: [], keys: [], mcp: [], knowledgeBases: [], knowledge: { prevEmbeddingModel: null }, memory: { ids: [] }, tasks: [], prompts: [], skills: [], aliasIds: [], channels: [], apps: [] }
+const created = { providers: [], keys: [], mcp: [], knowledgeBases: [], knowledge: { prevEmbeddingModel: null }, memory: { ids: [] }, tasks: [], prompts: [], skills: [], aliasIds: [], channels: [], apps: [], modelGroups: [] }
 const mockWebhookCalls = []
 const mockUpstreamCalls = []
 const mockTelegram = { updates: [], sent: [] }
@@ -219,6 +219,7 @@ function makeScannedPdf(text) {
 }
 
 function mockUpstream() {
+  const groupMode = { flakyFailuresRemaining: 0, healthFail: false }
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     const raw = await readBody(req)
@@ -249,6 +250,24 @@ function mockUpstream() {
       const failText = failProbe && typeof failProbe.content === 'string' ? failProbe.content : ''
       mockUpstreamCalls.push({ path: '/v1/chat/completions', model: body.model, text: failText.slice(0, 40) })
       if (failText.includes('trigger-500')) return json(500, { error: { message: 'mock upstream 500' } })
+      // Deterministic per-model behaviors used by the model-group failover tests.
+      const groupModel = String(body.model || '')
+      if (groupModel === 'grp-fail') return json(500, { error: { message: 'mock grp-fail 500' } })
+      if (groupModel === 'grp-429') return json(429, { error: { message: 'mock grp-429 rate limited' } })
+      if (groupModel === 'grp-auth') return json(401, { error: { message: 'mock grp-auth unauthorized' } })
+      if (groupModel === 'grp-404') return json(404, { error: { message: 'mock grp-404 not found' } })
+      if (groupModel === 'grp-400') return json(400, { error: { message: 'mock grp-400 invalid request' } })
+      if (groupModel === 'grp-flaky' && groupMode.flakyFailuresRemaining > 0) {
+        groupMode.flakyFailuresRemaining -= 1
+        return json(500, { error: { message: 'mock grp-flaky temporary 500' } })
+      }
+      if (groupModel === 'grp-health' && groupMode.healthFail && body.max_tokens === 1 && failText === 'ping') {
+        return json(503, { error: { message: 'mock grp-health probe failed' } })
+      }
+      if (groupModel === 'grp-slow') {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 1500))
+        if (res.destroyed || res.writableEnded) return
+      }
       // Deterministic tool-call reply used by the Anthropic Messages compatibility tests.
       const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
       const lastUserText = lastUser && typeof lastUser.content === 'string' ? lastUser.content : ''
@@ -502,7 +521,7 @@ function mockUpstream() {
     return json(404, { error: { message: `mock upstream: unknown route ${req.method} ${url.pathname}` } })
   })
   return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` }))
+    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}`, groupMode }))
   })
 }
 
@@ -3165,6 +3184,8 @@ async function testBackup(mockUrl) {
       Array.isArray(snapshot?.data?.gateway?.keys) &&
       Array.isArray(snapshot?.data?.gateway?.logs) &&
       snapshot.data.gateway.logs.length > 0 &&
+      Array.isArray(snapshot?.data?.modelGroups) &&
+      snapshot.data.modelGroups.length > 0 &&
       Array.isArray(snapshot?.data?.tasks) &&
       Array.isArray(snapshot?.data?.channels) &&
       Array.isArray(snapshot?.data?.miniApps?.apps) &&
@@ -3221,6 +3242,7 @@ async function testBackup(mockUrl) {
 
 async function cleanup() {
   section('清理测试数据')
+  for (const id of created.modelGroups) await api('DELETE', `/api/model-groups/${id}`)
   for (const id of created.tasks) await api('DELETE', `/api/tasks/${id}`)
   for (const id of created.prompts) await api('DELETE', `/api/prompts/${id}`)
   for (const id of created.skills) await api('DELETE', `/api/skills/${id}`)
@@ -3717,6 +3739,559 @@ async function testCherryCloud(gatewayKey, cloud) {
   check('POST /api/cherry-cloud/login/cancel 取消等待中的登录', startCancel.status === 200 && cancel.status === 200 && cancel.json?.phase === 'signed-out' && !cancel.json?.login, JSON.stringify({ status: cancel.status, phase: cancel.json?.phase }).slice(0, 220))
 }
 
+// ---------------------------------------------------------------------------
+// Model groups & automatic failover
+// ---------------------------------------------------------------------------
+
+async function testModelGroups(key, mockUrl, groupMode) {
+  section('模型组与自动故障切换')
+  const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms))
+  const modelIds = ['grp-ok', 'grp-fail', 'grp-slow', 'grp-429', 'grp-auth', 'grp-404', 'grp-400', 'grp-flaky', 'grp-health']
+  const makeProvider = async (label) =>
+    api('POST', '/api/providers', {
+      name: `Model Group ${label} ${SUFFIX}`,
+      protocol: 'openai',
+      baseUrl: `${mockUrl}/v1`,
+      apiKey: 'test-key',
+      models: modelIds.map((id) => ({ id, name: `Group ${label} ${id}` }))
+    })
+  const paRes = await makeProvider('A')
+  const pbRes = await makeProvider('B')
+  const paId = paRes.json?.provider?.id
+  const pbId = pbRes.json?.provider?.id
+  if (paId) created.providers.push(paId)
+  if (pbId) created.providers.push(pbId)
+  const refA = (id) => `${paId}:${id}`
+  const refB = (id) => `${pbId}:${id}`
+
+  const createGroup = async (payload) => {
+    const res = await api('POST', '/api/model-groups', payload)
+    const group = res.json?.groups?.find((item) => item.name === payload.name)
+    if (group?.id) created.modelGroups.push(group.id)
+    return { res, group }
+  }
+  const getGroup = async (id) => (await api('GET', '/api/model-groups')).json?.groups?.find((item) => item.id === id)
+  const chat = (model, text) =>
+    api('POST', '/v1/chat/completions', { model, messages: [{ role: 'user', content: text }] }, { Authorization: `Bearer ${key}` })
+
+  const g0 = await api('GET', '/api/model-groups')
+  check('GET /api/model-groups 初始为空并暴露最小健康检查间隔', g0.status === 200 && Array.isArray(g0.json?.groups) && g0.json.groups.length === 0 && g0.json?.minHealthIntervalMs === 200, JSON.stringify(g0.json).slice(0, 240))
+
+  const commonCb = { enabled: true, failureThreshold: 3, failureWindowMs: 60000, cooldownMs: 900, halfOpenMaxAttempts: 1 }
+  const badName = await api('POST', '/api/model-groups', { name: 'bad name', members: [{ model: refA('grp-ok') }] })
+  check('模型组名包含空格返回 400', badName.status === 400 && badName.json?.error === 'invalid_input', JSON.stringify(badName.json).slice(0, 200))
+  const badMember = await api('POST', '/api/model-groups', { name: `grp-bad-${SUFFIX}`, members: [{ model: 'nope:model' }] })
+  check('成员模型不可用返回 400 model_not_found', badMember.status === 400 && badMember.json?.error === 'model_not_found', JSON.stringify(badMember.json).slice(0, 220))
+  const dupMember = await api('POST', '/api/model-groups', { name: `grp-dup-${SUFFIX}`, members: [{ model: refA('grp-ok') }, { model: refA('grp-ok') }] })
+  check('重复成员返回 400', dupMember.status === 400 && dupMember.json?.error === 'invalid_input', JSON.stringify(dupMember.json).slice(0, 200))
+
+  // ---- Group 1: priority failover across providers ----
+  const failoverName = `grp-failover-${SUFFIX}`
+  const c1 = await createGroup({
+    name: failoverName,
+    description: 'priority failover test',
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 10, failureWindowMs: 60000, cooldownMs: 900, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-fail'), priority: 1, weight: 100 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const g1 = c1.group
+  check(
+    'POST /api/model-groups 创建优先级模型组（跨供应商）',
+    c1.res.status === 201 && /^mg_/.test(g1?.id || '') && /^mgm_/.test(g1?.members?.[0]?.id || '') && g1?.members?.length === 2 && g1?.strategy === 'priority' && g1?.members?.[0]?.model === refA('grp-fail') && g1?.runtime?.stats?.requests === 0,
+    JSON.stringify({ status: c1.res.status, group: g1 && { id: g1.id, members: g1.members, error: c1.res.json?.message } }).slice(0, 360)
+  )
+
+  const gwModels = (await api('GET', '/api/gateway')).json?.models || []
+  const v1Models = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })
+  const v1Ids = (v1Models.json?.data || []).map((item) => item.id)
+  check(
+    '模型组出现在网关模型列表与 /v1/models（组名与 group: 前缀）',
+    gwModels.some((model) => model.qualified === `group:${failoverName}` && model.providerId === 'model-group' && model.id === failoverName) &&
+      v1Ids.includes(failoverName) &&
+      v1Ids.includes(`group:${failoverName}`),
+    JSON.stringify({ v1Ids: v1Ids.filter((id) => id.includes(failoverName)) }).slice(0, 240)
+  )
+
+  const r1 = await chat(failoverName, 'group failover test 1')
+  const log1 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const attempt0 = log1?.modelGroup?.attempts?.[0]
+  const attempt1 = log1?.modelGroup?.attempts?.[1]
+  check(
+    'priority 策略：主成员 500 自动切换到次供应商成员成功',
+    r1.status === 200 &&
+      String(r1.json?.choices?.[0]?.message?.content || '').includes('Mock 回复') &&
+      String(r1.json?.choices?.[0]?.message?.content || '').includes('group failover test 1') &&
+      log1?.modelRequested === failoverName &&
+      log1?.providerId === pbId &&
+      log1?.modelResolved === 'grp-ok' &&
+      log1?.modelGroup?.name === failoverName &&
+      log1?.modelGroup?.selectedMember === refB('grp-ok') &&
+      log1?.modelGroup?.failoverUsed === true &&
+      log1?.modelGroup?.failoverCount === 1 &&
+      log1?.modelGroup?.attempts?.length === 2 &&
+      attempt0?.status === 'error' &&
+      attempt0?.httpStatus === 500 &&
+      attempt0?.reason === 'server_error' &&
+      attempt1?.status === 'success' &&
+      log1?.attempts === 2,
+    JSON.stringify({ status: r1.status, log: log1 && { providerId: log1.providerId, modelGroup: log1.modelGroup } }).slice(0, 500)
+  )
+
+  const prefixCall = await chat(`group:${failoverName}`, 'group prefix call')
+  const anthropicGroup = await api('POST', '/v1/messages', { model: failoverName, max_tokens: 64, messages: [{ role: 'user', content: 'anthropic group call' }] }, { 'x-api-key': key, 'anthropic-version': '2023-06-01' })
+  const responsesGroup = await api('POST', '/v1/responses', { model: failoverName, input: 'responses group call', max_output_tokens: 64 }, { Authorization: `Bearer ${key}` })
+  const logsAfterUnified = (await api('GET', '/api/gateway')).json?.logs || []
+  const anthropicGroupLog = logsAfterUnified.find((log) => log.api === 'anthropic' && log.modelGroup?.name === failoverName)
+  const responsesGroupLog = logsAfterUnified.find((log) => log.api === 'responses' && log.modelGroup?.name === failoverName)
+  check(
+    '模型组统一接口：group: 前缀、/v1/messages 与 /v1/responses 均支持故障转移',
+    prefixCall.status === 200 &&
+      anthropicGroup.status === 200 &&
+      JSON.stringify(anthropicGroup.json).includes('Mock 回复') &&
+      responsesGroup.status === 200 &&
+      JSON.stringify(responsesGroup.json).includes('Mock 回复') &&
+      anthropicGroupLog?.modelGroup?.failoverUsed === true &&
+      responsesGroupLog?.modelGroup?.failoverUsed === true,
+    JSON.stringify({ prefix: prefixCall.status, anthropic: anthropicGroup.status, responses: responsesGroup.status, aLog: Boolean(anthropicGroupLog), rLog: Boolean(responsesGroupLog) }).slice(0, 320)
+  )
+
+  const g1After = await getGroup(g1.id)
+  const g1Stats = g1After?.runtime?.stats
+  check(
+    '模型组运行监控：请求 / 成功 / 故障转移 / 尝试次数统计正确',
+    g1Stats?.requests === 4 &&
+      g1Stats?.successes === 4 &&
+      g1Stats?.failures === 0 &&
+      g1Stats?.failoverRequests === 4 &&
+      g1Stats?.failoverSuccesses === 4 &&
+      g1Stats?.totalAttempts === 8 &&
+      g1After?.runtime?.events?.some((event) => event.type === 'failover') &&
+      g1After?.runtime?.members?.find((member) => member.memberId === g1.members[0].id)?.stats?.failures === 4 &&
+      g1After?.runtime?.members?.find((member) => member.memberId === g1.members[1].id)?.stats?.successes === 4,
+    JSON.stringify({ stats: g1Stats, events: g1After?.runtime?.events?.length }).slice(0, 300)
+  )
+
+  const aliasConflict = await api('POST', '/api/aliases', { alias: failoverName, target: refA('grp-ok') })
+  check('模型别名与模型组重名返回 409', aliasConflict.status === 409 && aliasConflict.json?.error === 'already_exists', JSON.stringify(aliasConflict.json).slice(0, 180))
+
+  // ---- Retry same member ----
+  const retryName = `grp-retry-${SUFFIX}`
+  const cRetry = await createGroup({
+    name: retryName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 1,
+    retryBackoffMs: 0,
+    failoverOn: ['timeout', 'rate_limit', 'server_error', 'network', 'auth', 'not_found'],
+    circuitBreaker: { enabled: true, failureThreshold: 5, failureWindowMs: 60000, cooldownMs: 1000, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [{ model: refA('grp-flaky'), priority: 1, weight: 1 }]
+  })
+  groupMode.flakyFailuresRemaining = 1
+  const retryCall = await chat(retryName, 'retry same member')
+  const retryLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '同一成员失败后按 retries 重试成功（不切换成员）',
+    retryCall.status === 200 &&
+      retryLog?.modelGroup?.attempts?.length === 2 &&
+      retryLog?.modelGroup?.attempts?.[0]?.status === 'error' &&
+      retryLog?.modelGroup?.attempts?.[0]?.attempt === 1 &&
+      retryLog?.modelGroup?.attempts?.[1]?.status === 'success' &&
+      retryLog?.modelGroup?.attempts?.[1]?.attempt === 2 &&
+      retryLog?.modelGroup?.failoverUsed === false &&
+      retryLog?.modelGroup?.selectedMember === refA('grp-flaky'),
+    JSON.stringify({ status: retryCall.status, attempts: retryLog?.modelGroup?.attempts }).slice(0, 360)
+  )
+
+  // ---- Timeout failover ----
+  const timeoutName = `grp-timeout-${SUFFIX}`
+  await createGroup({
+    name: timeoutName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 5, failureWindowMs: 60000, cooldownMs: 1000, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-slow'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const timeoutStarted = Date.now()
+  const timeoutCall = await chat(timeoutName, 'timeout failover')
+  const timeoutDuration = Date.now() - timeoutStarted
+  const timeoutLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '单次尝试超时后自动切换到下一成员',
+    timeoutCall.status === 200 &&
+      timeoutDuration < 1400 &&
+      timeoutLog?.modelGroup?.attempts?.[0]?.status === 'timeout' &&
+      timeoutLog?.modelGroup?.attempts?.[0]?.timedOut === true &&
+      timeoutLog?.modelGroup?.attempts?.[0]?.reason === 'timeout' &&
+      timeoutLog?.modelGroup?.attempts?.[1]?.status === 'success' &&
+      timeoutLog?.modelGroup?.selectedMember === refB('grp-ok'),
+    JSON.stringify({ status: timeoutCall.status, duration: timeoutDuration, attempts: timeoutLog?.modelGroup?.attempts }).slice(0, 360)
+  )
+
+  // ---- 429 rate limit failover ----
+  const rateName = `grp-rate-${SUFFIX}`
+  await createGroup({
+    name: rateName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: commonCb,
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-429'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const rateCall = await chat(rateName, 'rate limit failover')
+  const rateLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '成员返回 429 限流时自动切换到下一成员',
+    rateCall.status === 200 &&
+      rateLog?.modelGroup?.attempts?.[0]?.httpStatus === 429 &&
+      rateLog?.modelGroup?.attempts?.[0]?.reason === 'rate_limit' &&
+      rateLog?.modelGroup?.attempts?.[1]?.status === 'success' &&
+      rateLog?.modelGroup?.failoverUsed === true,
+    JSON.stringify({ status: rateCall.status, attempts: rateLog?.modelGroup?.attempts }).slice(0, 300)
+  )
+
+  // ---- 400 invalid request: no retry / no failover / no circuit failure ----
+  const badReqName = `grp-400-${SUFFIX}`
+  const cBad = await createGroup({
+    name: badReqName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 2,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 1, failureWindowMs: 60000, cooldownMs: 5000, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-400'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const badReqCall = await chat(badReqName, 'bad request no failover')
+  const badReqLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const badReqRuntime = (await getGroup(cBad.group.id))?.runtime?.members?.find((member) => member.memberId === cBad.group.members[0].id)
+  check(
+    '400 客户端错误不重试、不切换、不计入熔断',
+    badReqCall.status === 400 &&
+      badReqLog?.modelGroup?.attempts?.length === 1 &&
+      badReqLog?.modelGroup?.attempts?.[0]?.httpStatus === 400 &&
+      badReqLog?.modelGroup?.attempts?.[0]?.reason === 'invalid_request' &&
+      badReqLog?.modelGroup?.failoverUsed === false &&
+      badReqRuntime?.circuit === 'closed' &&
+      badReqRuntime?.consecutiveFailures === 0,
+    JSON.stringify({ status: badReqCall.status, attempts: badReqLog?.modelGroup?.attempts, runtime: badReqRuntime && { circuit: badReqRuntime.circuit, failures: badReqRuntime.consecutiveFailures } }).slice(0, 420)
+  )
+
+  // ---- weighted random strategy ----
+  const weightedName = `grp-weighted-${SUFFIX}`
+  const cWeighted = await createGroup({
+    name: weightedName,
+    strategy: 'weighted',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-ok'), priority: 1, weight: 100 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const weightedPicks = { a: 0, b: 0 }
+  let weightedOk = true
+  for (let i = 0; i < 25; i++) {
+    const res = await chat(weightedName, `weighted call ${i}`)
+    if (res.status !== 200) weightedOk = false
+    const log = (await api('GET', '/api/gateway')).json?.logs?.[0]
+    if (log?.modelGroup?.selectedMemberId === cWeighted.group.members[0].id) weightedPicks.a++
+    else if (log?.modelGroup?.selectedMemberId === cWeighted.group.members[1].id) weightedPicks.b++
+  }
+  check(
+    'weighted 策略按权重随机选择成员（高权重明显占优）',
+    weightedOk && weightedPicks.a >= 20 && weightedPicks.a + weightedPicks.b === 25,
+    JSON.stringify(weightedPicks)
+  )
+
+  // ---- round_robin: equal rotation ----
+  const rrName = `grp-rr-${SUFFIX}`
+  const cRr = await createGroup({
+    name: rrName,
+    strategy: 'round_robin',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    roundRobin: { enabled: true, weighted: false },
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-ok'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const rrPicks = []
+  for (let i = 0; i < 4; i++) {
+    const res = await chat(rrName, `rr call ${i}`)
+    const log = (await api('GET', '/api/gateway')).json?.logs?.[0]
+    rrPicks.push(res.status === 200 ? log?.modelGroup?.selectedMemberId : 'error')
+  }
+  check(
+    'round_robin 轮询策略在成员间交替选择',
+    rrPicks[0] === cRr.group.members[0].id &&
+      rrPicks[1] === cRr.group.members[1].id &&
+      rrPicks[2] === cRr.group.members[0].id &&
+      rrPicks[3] === cRr.group.members[1].id,
+    JSON.stringify({ picks: rrPicks.map((id) => (id === cRr.group.members[0].id ? 'A' : id === cRr.group.members[1].id ? 'B' : id)) })
+  )
+
+  // ---- round_robin: weighted smooth rotation + enable switch ----
+  const rrWeightedName = `grp-rr-weighted-${SUFFIX}`
+  const cRrW = await createGroup({
+    name: rrWeightedName,
+    strategy: 'round_robin',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    roundRobin: { enabled: true, weighted: true },
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-ok'), priority: 1, weight: 3 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const rrWPicks = []
+  for (let i = 0; i < 4; i++) {
+    await chat(rrWeightedName, `rr weighted call ${i}`)
+    const log = (await api('GET', '/api/gateway')).json?.logs?.[0]
+    rrWPicks.push(log?.modelGroup?.selectedMemberId === cRrW.group.members[0].id ? 'A' : 'B')
+  }
+  const rrOff = await api('PATCH', `/api/model-groups/${cRrW.group.id}`, { roundRobin: { enabled: false, weighted: true } })
+  const rrOffPicks = []
+  for (let i = 0; i < 2; i++) {
+    await chat(rrWeightedName, `rr disabled call ${i}`)
+    const log = (await api('GET', '/api/gateway')).json?.logs?.[0]
+    rrOffPicks.push(log?.modelGroup?.selectedMemberId === cRrW.group.members[0].id ? 'A' : 'B')
+  }
+  check(
+    'round_robin 按权重轮询（3:1 平滑轮询）及关闭轮询开关后回退优先级',
+    rrWPicks.join(',') === 'A,A,B,A' && rrOff.status === 200 && rrOffPicks.join(',') === 'A,A',
+    JSON.stringify({ weightedPicks: rrWPicks, disabledPicks: rrOffPicks })
+  )
+
+  // ---- Circuit breaker open -> skip -> half-open probe -> close ----
+  const cbName = `grp-breaker-${SUFFIX}`
+  groupMode.flakyFailuresRemaining = 2
+  const cCb = await createGroup({
+    name: cbName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 2, failureWindowMs: 60000, cooldownMs: 700, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-flaky'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const cbCall1 = await chat(cbName, 'circuit call 1')
+  const cbRt1 = (await getGroup(cCb.group.id))?.runtime?.members?.find((member) => member.memberId === cCb.group.members[0].id)
+  const cbCall2 = await chat(cbName, 'circuit call 2')
+  const cbRt2 = (await getGroup(cCb.group.id))?.runtime?.members?.find((member) => member.memberId === cCb.group.members[0].id)
+  check(
+    '熔断器：失败达到阈值后打开（阈值 2）',
+    cbCall1.status === 200 && cbCall2.status === 200 && cbRt1?.circuit === 'closed' && cbRt2?.circuit === 'open' && Boolean(cbRt2?.circuitOpenUntil) && cbRt2?.consecutiveFailures === 2,
+    JSON.stringify({ call1: cbCall1.status, call2: cbCall2.status, rt1: cbRt1?.circuit, rt2: cbRt2 && { circuit: cbRt2.circuit, failures: cbRt2.consecutiveFailures } }).slice(0, 280)
+  )
+  const flakyCallsBeforeSkip = mockUpstreamCalls.filter((call) => call.model === 'grp-flaky').length
+  const cbCall3 = await chat(cbName, 'circuit call 3 skipped')
+  const cbLog3 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const flakyCallsAfterSkip = mockUpstreamCalls.filter((call) => call.model === 'grp-flaky').length
+  check(
+    '熔断打开期间跳过该成员并直接切换下一成员',
+    cbCall3.status === 200 &&
+      flakyCallsAfterSkip === flakyCallsBeforeSkip &&
+      cbLog3?.modelGroup?.attempts?.[0]?.status === 'skipped' &&
+      cbLog3?.modelGroup?.attempts?.[0]?.reason === 'circuit_open' &&
+      cbLog3?.modelGroup?.attempts?.[1]?.status === 'success' &&
+      cbLog3?.modelGroup?.selectedMember === refB('grp-ok') &&
+      cbLog3?.modelGroup?.failoverUsed === true,
+    JSON.stringify({ callsBefore: flakyCallsBeforeSkip, callsAfter: flakyCallsAfterSkip, attempts: cbLog3?.modelGroup?.attempts }).slice(0, 360)
+  )
+  await wait(900)
+  const cbCall4 = await chat(cbName, 'circuit call 4 half-open')
+  const cbLog4 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const cbRt4 = (await getGroup(cCb.group.id))?.runtime?.members?.find((member) => member.memberId === cCb.group.members[0].id)
+  check(
+    '冷却后半开探测成功并关闭熔断器',
+    cbCall4.status === 200 &&
+      cbLog4?.modelGroup?.selectedMember === refA('grp-flaky') &&
+      cbLog4?.modelGroup?.attempts?.[0]?.status === 'success' &&
+      cbRt4?.circuit === 'closed' &&
+      cbRt4?.consecutiveFailures === 0 &&
+      cbRt4?.lastFailureReason === null,
+    JSON.stringify({ status: cbCall4.status, selected: cbLog4?.modelGroup?.selectedMember, rt: cbRt4 && { circuit: cbRt4.circuit, failures: cbRt4.consecutiveFailures } }).slice(0, 300)
+  )
+
+  // ---- Manual circuit reset ----
+  const resetName = `grp-reset-${SUFFIX}`
+  const cReset = await createGroup({
+    name: resetName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 1, failureWindowMs: 60000, cooldownMs: 5000, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-fail'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  await chat(resetName, 'reset call 1')
+  const resetBefore = await getGroup(cReset.group.id)
+  const resetRes = await api('POST', `/api/model-groups/${cReset.group.id}/reset`, {})
+  const resetAfter = resetRes.json?.groups?.find((group) => group.id === cReset.group.id)
+  const failCallsBeforeResetCall = mockUpstreamCalls.filter((call) => call.model === 'grp-fail').length
+  const resetCall2 = await chat(resetName, 'reset call 2')
+  const failCallsAfterResetCall = mockUpstreamCalls.filter((call) => call.model === 'grp-fail').length
+  check(
+    'POST /api/model-groups/:id/reset 手动重置熔断与计数',
+    resetBefore?.runtime?.members?.[0]?.circuit === 'open' &&
+      resetRes.status === 200 &&
+      resetAfter?.runtime?.members?.[0]?.circuit === 'closed' &&
+      resetAfter?.runtime?.members?.[0]?.consecutiveFailures === 0 &&
+      resetCall2.status === 200 &&
+      failCallsAfterResetCall === failCallsBeforeResetCall + 1,
+    JSON.stringify({ before: resetBefore?.runtime?.members?.[0]?.circuit, after: resetAfter?.runtime?.members?.[0]?.circuit, calls: [failCallsBeforeResetCall, failCallsAfterResetCall] }).slice(0, 280)
+  )
+
+  // ---- Active health checks (manual + scheduled) ----
+  const healthName = `grp-health-${SUFFIX}`
+  groupMode.healthFail = true
+  const cHealth = await createGroup({
+    name: healthName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: true, intervalMs: 300, timeoutMs: 1000, failureThreshold: 1, prompt: 'ping' },
+    members: [
+      { model: refA('grp-health'), priority: 1, weight: 1 },
+      { model: refB('grp-ok'), priority: 2, weight: 1 }
+    ]
+  })
+  const healthManual = await api('POST', `/api/model-groups/${cHealth.group.id}/health-check`, {})
+  const healthG = healthManual.json?.groups?.find((group) => group.id === cHealth.group.id)
+  const healthMemberA = healthG?.runtime?.members?.find((member) => member.memberId === cHealth.group.members[0].id)
+  const healthCall1 = await chat(healthName, 'health unhealthy failover')
+  const healthLog1 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '主动健康检查失败标记 unhealthy，请求跳过该成员',
+    healthManual.status === 200 &&
+      healthMemberA?.health === 'unhealthy' &&
+      healthMemberA?.available === false &&
+      healthCall1.status === 200 &&
+      healthLog1?.modelGroup?.attempts?.[0]?.status === 'skipped' &&
+      healthLog1?.modelGroup?.attempts?.[0]?.reason === 'health_unhealthy' &&
+      healthLog1?.modelGroup?.selectedMember === refB('grp-ok'),
+    JSON.stringify({ manual: healthManual.status, member: healthMemberA && { health: healthMemberA.health, available: healthMemberA.available }, attempts: healthLog1?.modelGroup?.attempts }).slice(0, 400)
+  )
+  groupMode.healthFail = false
+  let healthRecovered = false
+  let healthMemberAfter = null
+  for (let i = 0; i < 15; i++) {
+    await wait(200)
+    const state = (await api('GET', '/api/model-groups')).json?.groups?.find((group) => group.id === cHealth.group.id)
+    healthMemberAfter = state?.runtime?.members?.find((member) => member.memberId === cHealth.group.members[0].id)
+    if (healthMemberAfter?.health === 'healthy') {
+      healthRecovered = true
+      break
+    }
+  }
+  const healthCall2 = await chat(healthName, 'health recovered call')
+  const healthLog2 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '定时主动健康检查恢复成员并重新参与路由',
+    healthRecovered &&
+      healthMemberAfter?.health === 'healthy' &&
+      healthCall2.status === 200 &&
+      healthLog2?.modelGroup?.selectedMember === refA('grp-health') &&
+      healthLog2?.modelGroup?.attempts?.[0]?.status === 'success',
+    JSON.stringify({ recovered: healthRecovered, health: healthMemberAfter?.health, selected: healthLog2?.modelGroup?.selectedMember }).slice(0, 280)
+  )
+
+  // ---- All members unavailable -> 503 ----
+  const unavailableName = `grp-unavailable-${SUFFIX}`
+  await createGroup({
+    name: unavailableName,
+    strategy: 'priority',
+    timeoutMs: 1000,
+    retries: 0,
+    retryBackoffMs: 0,
+    circuitBreaker: { enabled: true, failureThreshold: 1, failureWindowMs: 60000, cooldownMs: 5000, halfOpenMaxAttempts: 1 },
+    healthCheck: { enabled: false },
+    members: [
+      { model: refA('grp-fail'), priority: 1, weight: 1 },
+      { model: refB('grp-fail'), priority: 2, weight: 1 }
+    ]
+  })
+  const unavailableCall1 = await chat(unavailableName, 'all members fail 1')
+  const unavailableCall2 = await chat(unavailableName, 'all members fail 2')
+  const unavailableLog2 = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '全部成员失败后熔断，后续请求返回 503 model_group_unavailable 并记录跳过明细',
+    unavailableCall1.status === 502 &&
+      unavailableCall2.status === 503 &&
+      JSON.stringify(unavailableCall2.json).includes('model_group_unavailable') &&
+      unavailableLog2?.modelRequested === unavailableName &&
+      unavailableLog2?.status === 'error' &&
+      unavailableLog2?.modelGroup?.attempts?.length === 2 &&
+      unavailableLog2?.modelGroup?.attempts?.every((item) => item.status === 'skipped' && item.reason === 'circuit_open'),
+    JSON.stringify({ s1: unavailableCall1.status, s2: unavailableCall2.status, body: unavailableCall2.json, attempts: unavailableLog2?.modelGroup?.attempts }).slice(0, 420)
+  )
+
+  // ---- Disable / delete hides the group ----
+  const toggleName = `grp-toggle-${SUFFIX}`
+  const cToggle = await createGroup({ name: toggleName, strategy: 'priority', circuitBreaker: { enabled: false }, healthCheck: { enabled: false }, members: [{ model: refB('grp-ok'), priority: 1, weight: 1 }] })
+  const disabledRes = await api('PATCH', `/api/model-groups/${cToggle.group.id}`, { enabled: false })
+  const idsDisabled = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  const callDisabled = await chat(toggleName, 'disabled group call')
+  const enabledRes = await api('PATCH', `/api/model-groups/${cToggle.group.id}`, { enabled: true })
+  const idsEnabled = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  const deleteRes = await api('DELETE', `/api/model-groups/${cToggle.group.id}`)
+  const idsDeleted = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  check(
+    '停用 / 启用 / 删除模型组同步更新 /v1/models 与请求解析',
+    disabledRes.status === 200 &&
+      !idsDisabled.includes(toggleName) &&
+      callDisabled.status === 404 &&
+      enabledRes.status === 200 &&
+      idsEnabled.includes(toggleName) &&
+      deleteRes.status === 200 &&
+      !(deleteRes.json?.groups || []).some((group) => group.id === cToggle.group.id) &&
+      !idsDeleted.includes(toggleName),
+    JSON.stringify({ callDisabled: callDisabled.status, disabledListed: idsDisabled.includes(toggleName), enabledListed: idsEnabled.includes(toggleName), deletedListed: idsDeleted.includes(toggleName) }).slice(0, 280)
+  )
+}
+
 function getFreePort() {
   return new Promise((resolvePort, reject) => {
     const probe = createServer()
@@ -3742,6 +4317,7 @@ async function startOwnServer(adminToken, cherryCloudUrl) {
       WEB_TOOLS_ALLOW_PRIVATE: '1',
       TASK_TICK_MS: '150',
       CHANNEL_POLL_MS: '100',
+      MODEL_GROUP_MIN_HEALTH_INTERVAL_MS: '200',
       ...(cherryCloudUrl ? { CHERRY_CLOUD_API_ORIGIN: cherryCloudUrl, CHERRY_CLOUD_REGION: 'cn' } : {}),
       ...(adminToken ? { CHERRY_WEB_ADMIN_TOKEN: adminToken } : {})
     },
@@ -3773,7 +4349,7 @@ async function main() {
     }
     process.exit(1)
   }
-  const { server: mockServer, url: mockUrl } = await mockUpstream()
+  const { server: mockServer, url: mockUrl, groupMode } = await mockUpstream()
   try {
     await testAdminAuth()
     await testCatalog()
@@ -3796,6 +4372,7 @@ async function main() {
     await testPdfExtract(gatewayKeys.key)
     await testChannels(mockUrl)
     await testMiniApps()
+    await testModelGroups(gatewayKeys.key, mockUrl, groupMode)
     await testBackup(mockUrl)
     if (cloudMock) await testCherryCloud(gatewayKeys.key, cloudMock)
   } catch (error) {

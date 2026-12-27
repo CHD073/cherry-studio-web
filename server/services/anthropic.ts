@@ -12,6 +12,7 @@ import { addLog, persist, type GatewayKeyRecord } from '../store'
 import { makeLog, listGatewayModels, resolveGatewayModel, type ChatHandlerOptions, type ChatHandlerResult } from './gateway'
 import { createChatCompletion, GatewayError, type Tracker } from './llm'
 import { runRoutedChat } from './routing'
+import { resolveRequestedChatModelId } from './modelGroups'
 
 interface Failure {
   status: number
@@ -674,7 +675,7 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
 
   let initialModelId: string
   try {
-    initialModelId = resolveGatewayModel(body.model).model.id
+    initialModelId = resolveRequestedChatModelId(body.model)
   } catch (error) {
     const status = error instanceof GatewayError ? error.status : 400
     const failure = anthropicError(error instanceof Error ? error.message : '请求无效', status)
@@ -691,7 +692,8 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
       status: 'error',
       httpStatus: failure.status,
       error: failure.json.error.message,
-      ...(routed.alias ? { alias: routed.alias } : {})
+      ...(routed.alias ? { alias: routed.alias } : {}),
+      ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {})
     })
     return failure
   }
@@ -705,7 +707,8 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
     modelResolved: model.id,
     ...(routed.attempts > 1 ? { attempts: routed.attempts } : {}),
     ...(routed.fallbackUsed ? { fallbackUsed: true } : {}),
-    ...(routed.alias ? { alias: routed.alias } : {})
+    ...(routed.alias ? { alias: routed.alias } : {}),
+    ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {})
   }
 
   if (!result.ok) {

@@ -7,8 +7,9 @@ import { randomBytes } from 'node:crypto'
 import type { ChannelRecord, ChannelsState } from '../../shared/types'
 import { newId } from '../security'
 import { getState, persist } from '../store'
-import { handleChatRequest, resolveGatewayModel } from './gateway'
+import { handleChatRequest } from './gateway'
 import { GatewayError } from './llm'
+import { resolveChatTarget } from './modelGroups'
 
 const MAX_CHANNELS = 30
 const MAX_PROMPT_CHARS = 4000
@@ -61,7 +62,7 @@ function cleanModel(value: unknown): string {
   const model = String(value ?? '').trim()
   if (!model) throw new GatewayError('请选择频道使用的模型', 400, 'invalid_input')
   try {
-    resolveGatewayModel(model)
+    resolveChatTarget(model)
   } catch (error) {
     throw new GatewayError(error instanceof Error ? error.message : '模型不可用', 400, 'model_not_found')
   }

@@ -1,6 +1,6 @@
 # Cherry Studio Web
 
-一个只保留十四个核心能力的 Cherry Studio 网页版独立应用：
+一个只保留十五个核心能力的 Cherry Studio 网页版独立应用：
 
 1. **模型服务**：管理各家模型供应商的 API Key、Base URL 与模型列表，并支持通过网页 OAuth 登录 Cherry Cloud 使用 Cherry Plus 订阅模型
 2. **API 网关**：把已启用的模型统一封装成 OpenAI 兼容（Chat / Embeddings / Images / Speech / Transcriptions / Rerank / Responses）、Anthropic Messages 兼容（`/v1/messages`）、文档文本提取（`/v1/documents/extract`，含 PDF 文本层与 OCR）与模型列表接口，并支持模型别名、失败重试与回退
@@ -16,6 +16,7 @@
 12. **IM 双向频道**：Telegram Bot 长轮询自动收发消息，或通过通用 Webhook 频道同步调用模型并保留会话上下文
 13. **Mini Apps**：在线编写单文件 HTML 小工具，以 CSP sandbox（不透明源）托管在公开地址 `/apps/<slug>`
 14. **备份与同步**：完整配置（含最近 500 条网关对话日志）JSON 快照导出 / 导入，以及 WebDAV 一键上传与恢复
+15. **模型组与自动故障转移**：将不同供应商模型组成统一模型接口，支持优先级 / 权重随机 / 轮询选择、超时切换、重试、熔断、主动健康检查与实时监控
 
 界面为中文，支持浅色 / 深色主题，数据完全保存在本机。本项目是独立实现，与 Cherry Studio 官方无隶属关系，也不使用其品牌 Logo；预设供应商目录来自开源 npm 包 [`@cherrystudio/provider-registry`](https://www.npmjs.com/package/@cherrystudio/provider-registry)。
 
@@ -187,12 +188,30 @@
 
 ### 14. 备份与同步
 
-- 快照格式：`{ format: "cherry-studio-web-backup", version: 1, exportedAt, data }`，包含供应商、API 网关（开关、密钥含哈希 / 权限 / 配额、最近 500 条网关对话日志）、MCP 服务器、MCP 聚合网关开关、内置联网工具、知识库（文档 / 切片 / 向量）、记忆、定时任务（含最近运行结果）、提示词库、Skills、路由策略与别名、IM 频道（含 Bot Token / 频道令牌）、Mini Apps 及开关
+- 快照格式：`{ format: "cherry-studio-web-backup", version: 1, exportedAt, data }`，包含供应商、API 网关（开关、密钥含哈希 / 权限 / 配额、最近 500 条网关对话日志）、MCP 服务器、MCP 聚合网关开关、内置联网工具、知识库（文档 / 切片 / 向量）、记忆、定时任务（含最近运行结果）、提示词库、Skills、模型组配置、路由策略与别名、IM 频道（含 Bot Token / 频道令牌）、Mini Apps 及开关
 - 不包含：WebDAV 配置与备份历史、管理审计日志、累计用量计数、任务运行日志、MCP 调用日志、Cherry Cloud 登录凭据；导入后这些内容保持不变（Cherry Cloud 恢复备份后需重新网页登录）
 - 本地快照：`GET /api/backup/export`（下载完整 JSON，密钥为明文，请妥善保管）、`POST /api/backup/import`（传 `{ snapshot }` 或直接传快照；校验格式与版本，逐字段清洗并覆盖本机配置，随后重启 Telegram 频道轮询）
 - WebDAV 同步：`GET /api/backup` 返回配置状态与最近上传 / 恢复时间（不返回密码）；`PATCH /api/backup` 更新 `{ webdav: { url, username?, password?, filename? } }`，密码 AES-256-GCM 加密保存，`filename` 不能包含路径分隔符或 `..`（≤ 120 字符）
 - 手动上传 / 恢复：`POST /api/backup/webdav/upload` 以 PUT 上传到 `<url>/<filename>`（配置了用户名 / 密码时使用 HTTP Basic，超时 20 秒）；`POST /api/backup/webdav/download` 下载并导入后恢复配置、重启频道轮询；结果与时间记录在 `lastBackupResult` / `lastBackupAt` / `lastRestoreAt`
 - 界面：独立「备份与同步」页（WebDAV 配置与一键上传 / 恢复、本地快照导出 / 文件导入、导入前内容摘要确认、备份内容清单与安全提示）
+
+### 15. 模型组与自动故障转移
+
+- 对外统一模型 ID：模型组名称（字母/数字开头，可含 `.` `_` `-` `/`，≤ 80 字符，不含冒号/空格）；同时接受 `group:<组名>`。解析优先级：**模型组 → 模型别名 → 真实模型**
+- 每个模型组最多 20 个成员，成员必须是已启用真实模型（`providerId:modelId`，可来自不同供应商）；组名不能与别名、现有真实模型或 Cherry Plus 模型重名。最多 50 个模型组
+- 选择策略：
+  - `priority`：按 `priority`（1-100，越小越优先）升序尝试，同优先级按 `weight` 降序
+  - `weighted`：在可用成员中按 `weight`（1-100）无放回加权随机，失败后从剩余成员继续按权重选择
+  - `round_robin`：可选开关 `roundRobin.enabled` 与配置 `roundRobin.weighted`；启用时为等权轮询或平滑加权轮询，关闭后回退为优先级顺序
+- 执行策略：每次尝试独立超时 `timeoutMs`（1000-180000）；同一成员最多重试 `retries`（0-5）次，退避 `retryBackoffMs`（0-5000，按尝试次数递增）；`retryOn` 可配置 `timeout` / `rate_limit` / `server_error` / `network`，`failoverOn` 额外支持 `auth`（401/403）与 `not_found`（404）；`400 / 413 / 422` 请求错误不重试、不切换、不计熔断
+- 熔断器（默认开启，按组 + 成员独立）：`failureThreshold`（1-20）、`failureWindowMs`、`cooldownMs`（500-600000）、`halfOpenMaxAttempts`；冷却后半开探测，成功关闭熔断，失败重新打开
+- 主动健康检查（默认关闭）：`enabled`、`intervalMs`、`timeoutMs`、`failureThreshold`、`prompt`（默认 `ping`）；开启后按间隔对成员发起 `max_tokens: 1` 的极小对话探测，连续失败标记 `unhealthy` 并被跳过，恢复后重新参与；也可在页面手动触发检查
+- 全部成员不可用时返回 `503 model_group_unavailable`；流式请求的故障转移只发生在响应头返回之前（流中途断开无法重新切换，仅记录错误与监控）
+- 运行监控：组级累计请求 / 成功 / 失败 / 故障转移次数与成功率 / 尝试次数 / Token；成员级尝试 / 成功 / 失败 / 超时 / 限流 / 平均耗时 / 最近错误 / 健康与熔断状态 / 最近成功失败时间；每组保存最近 50 条事件（故障转移、熔断打开 / 半开、健康检查等）；统计与事件持久化，熔断 / 半开与健康状态为运行时状态（重启后重置）
+- 请求日志扩展：`modelGroup: { id, name, strategy, selectedMember, failoverUsed, failoverCount, attempts: [{ memberId, model, attempt, status, httpStatus, durationMs, timedOut, reason, error }] }`；实际成员仍计入原用量看板，模型组页面提供组级监控
+- 统一接口：`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、Playground、定时任务、IM 频道均可使用模型组；`GET /v1/models` 与 `/api/gateway` 会列出组名与 `group:<组名>`；Embeddings / 图像 / 语音 / Rerank 等非对话接口不支持模型组
+- 管理 API：`GET /api/model-groups`（含 runtime 监控）、`POST /api/model-groups`、`PATCH /api/model-groups/:id`（更新会重置该组运行时熔断 / 健康状态与轮询计数）、`DELETE /api/model-groups/:id`、`POST /api/model-groups/:id/health-check`、`POST /api/model-groups/:id/reset`
+- 界面：独立「模型组」页（统计、组卡片、成员健康 / 熔断 / 统计、最近事件、立即健康检查、重置熔断、新建 / 编辑弹窗）；API 网关请求日志展示模型组徽章、故障转移次数与每次成员尝试明细
 
 ---
 
@@ -286,6 +305,7 @@ pnpm start
 8. 在「提示词库」新建带 `{{变量}}` 的模板并保持启用；Agent 连接 `/mcp` 后可在 `prompts/list` 看到 `promptlib__*`，并用 `prompts/get` 传入变量取值。知识库页的「读取文档 / 图片」也支持 `.docx` / `.xlsx` / `.pptx` / `.html` 提取正文、`.pdf` 提取文本层（扫描件自动 OCR）以及 `.png` / `.jpg` / `.webp` / `.bmp` 图片 OCR
 9. 在「总览」页查看各服务状态、为网关密钥设置每日 / 每月配额并查看审计日志；在「路由与用量」页添加模型别名（如 `claude-sonnet-4-5-20250929 → 你的模型`）、开启重试与回退、配置模型单价并查看用量费用看板；在「Skills」页创建技能包，Agent 通过 `skill_list` / `skill_get` 取用
 10. 在「IM 频道」新建 Webhook 或 Telegram 频道并绑定模型，复制入站地址或填写 Bot Token，点击「测试消息」验证收发；在「Mini Apps」新建单文件 HTML 小工具并打开公开地址；在「备份与同步」配置 WebDAV 或导出 / 导入完整快照
+11. 在「模型组」新建高可用组（如 `chat-pro`），添加来自不同供应商的主备模型并设置优先级 / 权重 / 轮询、超时与重试、熔断与可选的主动健康检查；在 Playground 或 `/v1/chat/completions` 中把 `model` 填为 `chat-pro` 即可验证自动故障转移与监控
 
 ---
 
@@ -736,6 +756,7 @@ docker compose up -d --build
 | `CHERRY_WEB_PUBLIC_URL` | 未设置 | 可选：Cherry Cloud OAuth 完成后浏览器跳转回的前端公开地址（`http://` 或 `https://`，取其 origin）；未设置时使用登录请求的 `Origin`，否则回退 `http://127.0.0.1:<PORT>` |
 | `CHERRY_CLOUD_MACHINE_ID` | 未设置 | 可选：指定机器 ID（32 位十六进制或 UUID）用于生成 Cherry Cloud 机器码；未设置时读取系统机器 ID（Windows MachineGuid / Linux machine-id / macOS IOPlatformUUID），都取不到时首次登录生成随机 ID 并随凭据保存 |
 | `CHERRY_CLOUD_API_ORIGIN` | 未设置 | **仅开发 / 冒烟测试**：覆盖 Cherry Cloud API origin（例如本地 mock 服务）；生产环境请勿设置，否则登录与模型请求会发往该地址 |
+| `MODEL_GROUP_MIN_HEALTH_INTERVAL_MS` | `5000` | 模型组主动健康检查允许的最小间隔（毫秒，默认 5000，最小 100）；仅调试 / 冒烟测试时建议调小，生产保持默认以减少探测请求与 Token 消耗 |
 | `BACKEND_URL` | `http://127.0.0.1:8787` | 仅开发模式：Vite 代理目标 |
 | `MCP_GATEWAY_WAIT_MS` | `20000` | MCP 聚合网关处理列表请求时，等待已启用但尚未连接完成的服务器的最长时间（毫秒） |
 | `WEB_TOOLS_ALLOW_PRIVATE` | 未设置 | 设为 `1` 时允许 `web_fetch` 抓取本机 / 内网地址。**仅供本地开发或冒烟测试使用，切勿在开放环境中启用**（会关闭 SSRF 防护） |
@@ -762,7 +783,7 @@ pnpm typecheck   # TypeScript 类型检查
 pnpm smoke       # 端到端冒烟测试
 ```
 
-`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 405 项检查（管理鉴权、供应商、模型拉取、连接测试、网关密钥、流式与非流式对话、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销）等），结束后自动清理，不触碰真实的 `data/`。
+`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 430 项检查（管理鉴权、供应商、模型拉取、连接测试、网关密钥、流式与非流式对话、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销）、模型组与自动故障转移（CRUD 校验 / 跨供应商优先级切换 / 重试 / 超时 / 429 / 400 不切换 / 权重随机 / 等权与加权轮询及开关 / 熔断打开跳过与半开恢复 / 手动重置 / 主动与手动健康检查 / 全成员不可用 503 / 监控统计与日志尝试明细 / 备份中包含模型组）等），结束后自动清理，不触碰真实的 `data/`。
 
 如需测试正在运行的实例：
 
@@ -780,6 +801,7 @@ pnpm smoke
 
 - **管理鉴权**：未设置 `CHERRY_WEB_ADMIN_TOKEN` 时管理界面与管理 API 没有登录鉴权（视为本机可信环境），默认只监听 `127.0.0.1`。准备监听 `0.0.0.0` 或开放远程访问时，请设置足够强的 `CHERRY_WEB_ADMIN_TOKEN` 启用管理登录与 `/api/*` 令牌校验，并在前面加 HTTPS 反向代理或 VPN；`/v1/*` 与 `/mcp` 始终使用各自的网关密钥鉴权并开启 CORS。注意管理员令牌与网关密钥均以明文随请求头传输，不要在不可信网络直接暴露纯 HTTP 端口。
 - **凭据加密**：供应商 API Key、MCP 环境变量与请求头、Cherry Cloud 设备私钥 / refreshToken / accessToken 使用 AES-256-GCM 加密后写入 `db.json`；密钥来自 `CHERRY_WEB_SECRET` 或自动生成的 `data/.secret.key`。请妥善保管数据目录；`/api/providers` 等管理接口会向本机界面回传密钥用于编辑，但 MCP 详情只显示掩码。
+- **模型组与健康检查**：模型组配置与监控统计 / 最近事件写入 `data/db.json`；熔断、半开探测与健康状态仅保存在内存，服务重启后重置。开启主动健康检查会对每个成员周期性发起 `max_tokens=1` 的对话请求（消耗少量 Token/额度，且不写入 `/v1` 请求日志与用量，仅记入模型组事件）；熔断与健康检查只在单实例内生效，多实例部署时各实例独立统计。流式请求一旦开始输出便无法故障转移。`priority` / `weighted` / `round_robin` 的成员统计与日志中会记录每次成员尝试的错误摘要，可能包含上游错误信息。
 - **Cherry Plus 登录**：`GET /api/cherry-cloud` 只返回脱敏状态、账号显示名、套餐与模型目录，绝不返回私钥、refreshToken 或 accessToken；管理端登录/回调/刷新/退出接口受 `CHERRY_WEB_ADMIN_TOKEN` 保护，审计日志不记录请求体（回调地址中的 `handoff_code` 不会落盘）。设备私钥与 refreshToken 等同于账号登录凭据：获取 `data/db.json` 与 `.secret.key` 即可离线刷新会话，请限制数据目录权限。退出登录会清除本地会话并尽力调用 Cherry Cloud 撤销当前会话；如怀疑泄露，请在 Cherry Cloud 账号中撤销设备会话。远程部署时手动粘贴的回调 URL 含一次性 `handoff_code`，请勿分享或保留在浏览器历史之外的不可信位置。
 - **网关密钥**：仅在创建时返回一次明文，服务端只保存 SHA-256 哈希，遗失后只能删除重建。清空 `/v1` 网关日志会清零各密钥的模型调用计数；清空 MCP 日志会清零 MCP 调用计数。
 - **MCP 聚合网关授权**：所有既有网关密钥在升级后默认 `mcpAccess = all`，即可以经 `/mcp` 访问全部已启用的 MCP 服务器；如给不同 Agent 发放不同密钥，请在「MCP 服务器」页顶部卡片按密钥收紧为「指定服务器」或「禁止访问」。聚合网关只暴露已启用且已连接的服务器，停用服务器或停用密钥立即生效。

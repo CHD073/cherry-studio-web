@@ -23,6 +23,9 @@ export interface AdapterResult {
   json?: any
   stream?: ReadableStream<Uint8Array>
   error?: string
+  /** GatewayError code or `network_error` / `timeout` when known (used by model group failover). */
+  code?: string
+  failureKind?: 'network' | 'timeout' | 'protocol'
   tracker?: Tracker
 }
 
@@ -1058,8 +1061,23 @@ export async function createChatCompletion(
     if (provider.protocol === 'gemini') return await callGemini(provider, modelId, body, options.signal)
     return await callOpenAI(provider, modelId, body, options.signal)
   } catch (error: any) {
-    if (error instanceof GatewayError) return { ok: false, status: error.status, error: error.message }
-    return { ok: false, status: 502, error: describeFetchError(error) }
+    if (error instanceof GatewayError) {
+      return {
+        ok: false,
+        status: error.status,
+        error: error.message,
+        code: error.code,
+        ...(error.code === 'timeout' || error.status === 408 ? { failureKind: 'timeout' as const } : {})
+      }
+    }
+    const aborted = error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR'
+    return {
+      ok: false,
+      status: aborted ? 408 : 502,
+      error: describeFetchError(error),
+      code: aborted ? 'timeout' : 'network_error',
+      failureKind: aborted ? 'timeout' : 'network'
+    }
   }
 }
 

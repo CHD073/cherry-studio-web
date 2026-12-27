@@ -173,7 +173,7 @@ export function OverviewPage() {
               label="MCP 聚合网关"
               value={formatNumber(counts.mcpConnected)}
               unit={`/ ${counts.mcpServers} 个服务器已连接`}
-              hint={`聚合网关${counts.mcpGatewayEnabled ? '已开启' : '已停用'} · 别名 ${counts.aliases} 个`}
+              hint={`聚合网关${counts.mcpGatewayEnabled ? '已开启' : '已停用'} · 别名 ${counts.aliases} 个 · 模型组 ${counts.modelGroups} 个`}
               tone={counts.mcpGatewayEnabled ? 'ok' : 'warn'}
             />
             <StatCard

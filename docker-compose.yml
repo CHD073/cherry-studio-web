@@ -21,6 +21,7 @@ services:
       CHERRY_WEB_OCR_LANGS: ${CHERRY_WEB_OCR_LANGS:-eng+chi_sim}
       TASK_TICK_MS: ${TASK_TICK_MS:-10000}
       CHANNEL_POLL_MS: ${CHANNEL_POLL_MS:-2000}
+      MODEL_GROUP_MIN_HEALTH_INTERVAL_MS: ${MODEL_GROUP_MIN_HEALTH_INTERVAL_MS:-5000}
     volumes:
       - ./data:/data
     extra_hosts:

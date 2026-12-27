@@ -91,7 +91,22 @@ export function listGatewayModels(): GatewayModel[] {
       })
     }
   }
+  for (const group of effectiveGroups()) {
+    models.push({
+      id: group.name,
+      qualified: `group:${group.name}`,
+      providerId: 'model-group',
+      providerName: '模型组',
+      name: group.name,
+      shared: false
+    })
+  }
   return models
+}
+
+function effectiveGroups(): Array<{ name: string }> {
+  // Imported lazily to avoid a module cycle with routing -> modelGroups -> gateway.
+  return getState().modelGroups.filter((group) => group.enabled && group.members.some((member) => member.enabled))
 }
 
 export function resolveGatewayModel(requested: unknown, options: { skipAliases?: boolean } = {}): { provider: ProviderConfig; model: ModelConfig } {
@@ -240,6 +255,7 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
       httpStatus: failure.status,
       error: failure.json?.error?.message,
       ...(routed.alias ? { alias: routed.alias } : {}),
+      ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {}),
       ...(routed.attempts > 0 ? { attempts: routed.attempts } : {}),
       ...(routed.fallbackUsed ? { fallbackUsed: true } : {})
     })
@@ -255,7 +271,8 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
     modelResolved: model.id,
     ...(routed.attempts > 1 ? { attempts: routed.attempts } : {}),
     ...(routed.fallbackUsed ? { fallbackUsed: true } : {}),
-    ...(routed.alias ? { alias: routed.alias } : {})
+    ...(routed.alias ? { alias: routed.alias } : {}),
+    ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {})
   }
 
   if (!result.ok) {

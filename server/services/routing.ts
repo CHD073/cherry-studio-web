@@ -3,6 +3,7 @@
  */
 import type {
   ModelAlias,
+  ModelGroupLogInfo,
   ModelPricing,
   RoutingState,
   UsageBucket,
@@ -13,6 +14,7 @@ import { newId } from '../security'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { resolveGatewayModel } from './gateway'
+import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
 import type { ModelConfig, ProviderConfig } from '../../shared/types'
 
 // ---------------------------------------------------------------------------
@@ -49,6 +51,7 @@ export function createAlias(input: { alias?: unknown; target?: unknown }): Routi
   validateAliasName(alias)
   if (!target) throw new GatewayError('请填写别名指向的目标模型', 400, 'invalid_input')
   if (aliases.some((item) => item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
+  if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
   validateAliasTarget(aliases, target)
   const now = new Date().toISOString()
   aliases.push({ id: newId('alias'), alias, target, createdAt: now, updatedAt: now })
@@ -64,6 +67,7 @@ export function updateAlias(id: string, input: { alias?: unknown; target?: unkno
     const alias = String(input.alias ?? '').trim()
     validateAliasName(alias)
     if (aliases.some((item) => item.id !== id && item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
+    if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
     record.alias = alias
   }
   if (input.target !== undefined) {
@@ -200,6 +204,8 @@ export interface RoutedChatResult {
   attempts: number
   fallbackUsed: boolean
   alias?: string
+  /** Present when the request was routed through a model group. */
+  modelGroup?: ModelGroupLogInfo
   errors: string[]
   resolutionError?: GatewayError
 }
@@ -226,6 +232,8 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
  */
 export async function runRoutedChat(requestedModel: unknown, body: Record<string, any>, signal?: AbortSignal): Promise<RoutedChatResult> {
   const requested = typeof requestedModel === 'string' ? requestedModel.trim() : ''
+  const group = requested ? findModelGroupForRequest(requested) : null
+  if (group) return await executeModelGroupChat(group, body, signal)
   const gov = getState().governance
   const aliasRecord = requested ? gov.aliases.find((item) => item.alias === requested) : undefined
   const alias = aliasRecord?.alias

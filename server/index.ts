@@ -94,6 +94,17 @@ import {
 } from './services/tasks'
 import { handleResponsesRequest } from './services/responses'
 import {
+  buildModelGroupsState,
+  createModelGroup,
+  deleteModelGroup,
+  reloadModelGroupsAfterRestore,
+  resetModelGroupRuntime,
+  shutdownModelGroupHealthChecks,
+  startModelGroupHealthChecks,
+  triggerModelGroupHealthCheck,
+  updateModelGroup
+} from './services/modelGroups'
+import {
   buildRoutingState,
   buildUsageDashboard,
   createAlias,
@@ -536,6 +547,7 @@ function restartExtensionRuntimes(): void {
   // Channels / tasks keep in-memory runtimes: restart Telegram pollers after a backup restore.
   shutdownChannels()
   startAllChannels()
+  reloadModelGroupsAfterRestore()
 }
 
 function buildOverviewState(): OverviewState {
@@ -563,6 +575,7 @@ function buildOverviewState(): OverviewState {
       promptTemplates: prompts.prompts.length,
       skills: skills.skills.length,
       aliases: state.governance.aliases.length,
+      modelGroups: state.modelGroups.length,
       channels: state.channels.length,
       channelsEnabled: state.channels.filter((channel) => channel.enabled).length,
       miniApps: state.miniApps.apps.length,
@@ -1120,6 +1133,28 @@ app.patch('/api/aliases/:id', async (c) => {
 
 app.delete('/api/aliases/:id', (c) => c.json(deleteAlias(c.req.param('id'))))
 
+// ---------------------------------------------------------------------------
+// Model groups (admin API)
+// ---------------------------------------------------------------------------
+
+app.get('/api/model-groups', (c) => c.json(buildModelGroupsState()))
+
+app.post('/api/model-groups', async (c) => {
+  const body = await readJson(c)
+  return c.json(createModelGroup(body), 201)
+})
+
+app.patch('/api/model-groups/:id', async (c) => {
+  const body = await readJson(c)
+  return c.json(updateModelGroup(c.req.param('id'), body))
+})
+
+app.delete('/api/model-groups/:id', (c) => c.json(deleteModelGroup(c.req.param('id'))))
+
+app.post('/api/model-groups/:id/health-check', async (c) => c.json(await triggerModelGroupHealthCheck(c.req.param('id'))))
+
+app.post('/api/model-groups/:id/reset', (c) => c.json(resetModelGroupRuntime(c.req.param('id'))))
+
 app.get('/api/usage', (c) => c.json(buildUsageDashboard()))
 
 app.get('/api/overview', (c) => c.json(buildOverviewState()))
@@ -1509,6 +1544,8 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: HOSTNAME }, (info
   startAllChannels()
   // Refresh a persisted Cherry Cloud session and sync its entitled models in the background.
   initCherryCloudOnStartup()
+  // Start active health checks for enabled model groups.
+  startModelGroupHealthChecks()
 })
 
 let shuttingDown = false
@@ -1519,6 +1556,7 @@ async function shutdown(signal: string) {
   stopTaskScheduler()
   shutdownChannels()
   shutdownCherryCloud()
+  shutdownModelGroupHealthChecks()
   try {
     await shutdownMcp()
   } catch {

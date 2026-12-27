@@ -15,6 +15,7 @@ import type {
   MemoryRecordView,
   MemorySearchResult,
   MiniAppsState,
+  ModelGroupsState,
   OverviewState,
   PromptLibraryState,
   RoutingState,
@@ -256,6 +257,17 @@ export const api = {
   deleteAlias: (id: string) => request<RoutingState>('DELETE', `/api/aliases/${encodeURIComponent(id)}`),
   getUsage: () => request<UsageDashboard>('GET', '/api/usage'),
   getOverview: () => request<OverviewState>('GET', '/api/overview'),
+
+  // Model groups & automatic failover
+  getModelGroups: () => request<ModelGroupsState>('GET', '/api/model-groups'),
+  createModelGroup: (payload: Record<string, unknown>) => request<ModelGroupsState>('POST', '/api/model-groups', payload),
+  updateModelGroup: (id: string, payload: Record<string, unknown>) =>
+    request<ModelGroupsState>('PATCH', `/api/model-groups/${encodeURIComponent(id)}`, payload),
+  deleteModelGroup: (id: string) => request<ModelGroupsState>('DELETE', `/api/model-groups/${encodeURIComponent(id)}`),
+  healthCheckModelGroup: (id: string) =>
+    request<ModelGroupsState>('POST', `/api/model-groups/${encodeURIComponent(id)}/health-check`, {}),
+  resetModelGroup: (id: string) =>
+    request<ModelGroupsState>('POST', `/api/model-groups/${encodeURIComponent(id)}/reset`, {}),
   getAudit: () => request<{ logs: AuditLogEntry[] }>('GET', '/api/audit'),
   clearAuditLogs: () => request<{ ok: true }>('DELETE', '/api/audit/logs'),
 

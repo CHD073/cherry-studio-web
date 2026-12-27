@@ -32,6 +32,7 @@ import { MemoryPage } from './pages/MemoryPage'
 import { TasksPage } from './pages/TasksPage'
 import { PromptsPage } from './pages/PromptsPage'
 import { SkillsPage } from './pages/SkillsPage'
+import { ModelGroupsPage } from './pages/ModelGroupsPage'
 import { RoutingPage } from './pages/RoutingPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { ChannelsPage } from './pages/ChannelsPage'
@@ -50,6 +51,7 @@ type Route =
   | 'skills'
   | 'channels'
   | 'apps'
+  | 'groups'
   | 'routing'
   | 'backup'
 type Theme = 'light' | 'dark'
@@ -66,6 +68,7 @@ const NAV_ITEMS: Array<{ route: Route; label: string; description: string; icon:
   { route: 'skills', label: 'Skills', description: '技能包与分发', icon: Layers },
   { route: 'channels', label: 'IM 频道', description: 'Telegram 与 Webhook 双向对话', icon: MessageCircle },
   { route: 'apps', label: 'Mini Apps', description: '沙箱托管的 HTML 小工具', icon: LayoutGrid },
+  { route: 'groups', label: '模型组', description: '高可用、故障转移与健康检查', icon: Boxes },
   { route: 'routing', label: '路由与用量', description: '别名、回退、费用看板', icon: Route },
   { route: 'backup', label: '备份与同步', description: '快照导出与 WebDAV', icon: Cloud }
 ]
@@ -82,6 +85,7 @@ const ROUTES: Route[] = [
   'skills',
   'channels',
   'apps',
+  'groups',
   'routing',
   'backup'
 ]
@@ -468,6 +472,7 @@ export default function App() {
           {route === 'skills' && <SkillsPage />}
           {route === 'channels' && <ChannelsPage />}
           {route === 'apps' && <MiniAppsPage />}
+          {route === 'groups' && <ModelGroupsPage />}
           {route === 'routing' && <RoutingPage />}
           {route === 'backup' && <BackupPage />}
         </main>

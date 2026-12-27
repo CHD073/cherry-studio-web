@@ -6,8 +6,9 @@ import { randomBytes } from 'node:crypto'
 import type { ScheduledTask, TaskDeliveryResult, TaskRun, TasksState, TaskTrigger, TaskWebhookFormat } from '../../shared/types'
 import { newId } from '../security'
 import { getState, persist } from '../store'
-import { resolveGatewayModel } from './gateway'
-import { createChatCompletion, GatewayError } from './llm'
+import { GatewayError } from '../errors'
+import { resolveChatTarget } from './modelGroups'
+import { runRoutedChat } from './routing'
 
 const MAX_TASKS = 50
 const MAX_TASK_LOGS = 100
@@ -192,7 +193,7 @@ function cleanModel(value: unknown): string {
   const model = String(value ?? '').trim()
   if (!model) throw new GatewayError('请选择任务使用的模型', 400, 'invalid_input')
   try {
-    resolveGatewayModel(model)
+    resolveChatTarget(model)
   } catch (error) {
     throw new GatewayError(error instanceof Error ? error.message : '模型不可用', 400, 'model_not_found')
   }
@@ -413,23 +414,23 @@ async function executeTask(
       const rawUser = options.promptOverride && options.promptOverride.trim() ? options.promptOverride.trim() : task.userPrompt
       const user = renderTemplate(rawUser, task.name, now).trim()
       if (!user) throw new GatewayError('任务提示词为空', 400, 'invalid_input')
-      const { provider, model } = resolveGatewayModel(task.model)
       const messages: Array<Record<string, string>> = []
       if (system) messages.push({ role: 'system', content: system })
       messages.push({ role: 'user', content: user })
-      const result = await createChatCompletion(
-        provider,
-        model.id,
-        { model: model.id, messages, max_tokens: task.maxTokens, stream: false },
-        { signal: AbortSignal.timeout(EXECUTION_TIMEOUT_MS) }
+      const routed = await runRoutedChat(
+        task.model,
+        { model: task.model, messages, max_tokens: task.maxTokens, stream: false },
+        AbortSignal.timeout(EXECUTION_TIMEOUT_MS)
       )
-      if (!result.ok) {
-        error = result.error || '模型调用失败'
-      } else if (result.json) {
-        const text = result.json?.choices?.[0]?.message?.content
-        output = typeof text === 'string' ? text : result.tracker?.preview || ''
-        promptTokens = result.tracker?.usage.promptTokens || 0
-        completionTokens = result.tracker?.usage.completionTokens || 0
+      if (routed.resolutionError || !routed.result) {
+        error = routed.resolutionError?.message || '模型调用失败'
+      } else if (!routed.result.ok) {
+        error = routed.errors.length > 1 ? routed.errors.slice(-4).join('；') : routed.result.error || '模型调用失败'
+      } else if (routed.result.json) {
+        const text = routed.result.json?.choices?.[0]?.message?.content
+        output = typeof text === 'string' ? text : routed.result.tracker?.preview || ''
+        promptTokens = routed.result.tracker?.usage.promptTokens || 0
+        completionTokens = routed.result.tracker?.usage.completionTokens || 0
         status = 'success'
       } else {
         error = '上游未返回内容'

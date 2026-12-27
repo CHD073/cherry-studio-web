@@ -19,6 +19,8 @@ import type {
   MiniAppRecord,
   ModelAlias,
   ModelConfig,
+  ModelGroup,
+  ModelGroupMonitorState,
   PromptTemplate,
   Protocol,
   ProviderConfig,
@@ -97,6 +99,9 @@ export interface RuntimeState {
     prompts: PromptTemplate[]
   }
   governance: GovernanceState
+  /** Configured model groups (persisted configs; runtime circuit/health state lives in modelGroups service). */
+  modelGroups: ModelGroup[]
+  modelGroupMonitor: ModelGroupMonitorState
   skills: SkillsState
   channels: ChannelRecord[]
   miniApps: { enabled: boolean; apps: MiniAppRecord[] }
@@ -170,6 +175,8 @@ interface StoredState {
   tasks?: StoredTasks
   promptLibrary?: { enabled: boolean; prompts: PromptTemplate[] }
   governance?: Partial<GovernanceState>
+  modelGroups?: ModelGroup[]
+  modelGroupMonitor?: Partial<ModelGroupMonitorState>
   skills?: SkillsState
   channels?: ChannelRecord[]
   miniApps?: { enabled: boolean; apps: MiniAppRecord[] }
@@ -215,6 +222,8 @@ const state: RuntimeState = {
     keyUsage: {},
     audit: []
   },
+  modelGroups: [],
+  modelGroupMonitor: { groups: {}, members: {}, events: {} },
   skills: { enabled: true, skills: [] },
   channels: [],
   miniApps: { enabled: true, apps: [] },
@@ -267,6 +276,8 @@ function toStored(): StoredState {
     tasks: { tasks: state.tasks.tasks, logs: state.tasks.logs },
     promptLibrary: { enabled: state.promptLibrary.enabled, prompts: state.promptLibrary.prompts },
     governance: state.governance,
+    modelGroups: state.modelGroups,
+    modelGroupMonitor: state.modelGroupMonitor,
     skills: state.skills,
     channels: state.channels,
     miniApps: state.miniApps,
@@ -454,6 +465,62 @@ function parseCherryCloudCredentials(enc: unknown): CherryCloudCredentials | nul
   }
 }
 
+function parseStoredModelGroup(raw: any): ModelGroup | null {
+  if (!raw || typeof raw.id !== 'string' || typeof raw.name !== 'string' || !raw.name.trim()) return null
+  const retryReasons = ['timeout', 'rate_limit', 'server_error', 'network'] as const
+  const failoverReasons = ['timeout', 'rate_limit', 'server_error', 'network', 'auth', 'not_found'] as const
+  const pickReasons = <T extends string>(value: unknown, allowed: readonly T[], fallback: T[]): T[] =>
+    Array.isArray(value) ? allowed.filter((reason) => (value as unknown[]).includes(reason)) : fallback
+  const numberIn = (value: unknown, fallback: number, min: number, max: number) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback
+  }
+  const strategy: ModelGroup['strategy'] = ['priority', 'weighted', 'round_robin'].includes(raw.strategy) ? raw.strategy : 'priority'
+  const cb = raw.circuitBreaker || {}
+  const hc = raw.healthCheck || {}
+  const rr = raw.roundRobin || {}
+  return {
+    id: raw.id,
+    name: raw.name.trim().slice(0, 80),
+    ...(typeof raw.description === 'string' && raw.description ? { description: raw.description.slice(0, 500) } : {}),
+    enabled: raw.enabled !== false,
+    strategy,
+    timeoutMs: numberIn(raw.timeoutMs, 30000, 1000, 180000),
+    retries: numberIn(raw.retries, 0, 0, 5),
+    retryBackoffMs: numberIn(raw.retryBackoffMs, 200, 0, 5000),
+    retryOn: pickReasons(raw.retryOn, retryReasons, [...retryReasons]),
+    failoverOn: pickReasons(raw.failoverOn, failoverReasons, [...failoverReasons]),
+    roundRobin: { enabled: rr.enabled !== false, weighted: rr.weighted === true },
+    circuitBreaker: {
+      enabled: cb.enabled !== false,
+      failureThreshold: numberIn(cb.failureThreshold, 3, 1, 20),
+      failureWindowMs: numberIn(cb.failureWindowMs, 60000, 1000, 600000),
+      cooldownMs: numberIn(cb.cooldownMs, 30000, 500, 600000),
+      halfOpenMaxAttempts: numberIn(cb.halfOpenMaxAttempts, 1, 1, 10)
+    },
+    healthCheck: {
+      enabled: hc.enabled === true,
+      intervalMs: numberIn(hc.intervalMs, 60000, 500, 3600000),
+      timeoutMs: numberIn(hc.timeoutMs, 10000, 500, 60000),
+      failureThreshold: numberIn(hc.failureThreshold, 2, 1, 10),
+      prompt: typeof hc.prompt === 'string' && hc.prompt.trim() ? hc.prompt.trim().slice(0, 200) : 'ping'
+    },
+    members: Array.isArray(raw.members)
+      ? raw.members
+          .filter((m: any) => m && typeof m.id === 'string' && typeof m.model === 'string' && m.model.trim())
+          .map((m: any) => ({
+            id: m.id,
+            model: m.model.trim(),
+            priority: numberIn(m.priority, 1, 1, 100),
+            weight: numberIn(m.weight, 1, 1, 100),
+            enabled: m.enabled !== false
+          }))
+      : [],
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString()
+  }
+}
+
 export function loadState(): RuntimeState {
   state.providers = []
   state.gateway = { enabled: true, keys: [] }
@@ -472,6 +539,8 @@ export function loadState(): RuntimeState {
     keyUsage: {},
     audit: []
   }
+  state.modelGroups = []
+  state.modelGroupMonitor = { groups: {}, members: {}, events: {} }
   state.skills = { enabled: true, skills: [] }
   state.channels = []
   state.miniApps = { enabled: true, apps: [] }
@@ -639,6 +708,15 @@ export function loadState(): RuntimeState {
       keyUsage: storedGov?.keyUsage && typeof storedGov.keyUsage === 'object' ? storedGov.keyUsage : {},
       audit: Array.isArray(storedGov?.audit) ? storedGov!.audit.slice(0, MAX_AUDIT_LOGS) : []
     }
+    state.modelGroups = Array.isArray(parsed.modelGroups)
+      ? parsed.modelGroups.map((group) => parseStoredModelGroup(group)).filter(Boolean) as ModelGroup[]
+      : []
+    const storedMonitor = parsed.modelGroupMonitor
+    state.modelGroupMonitor = {
+      groups: storedMonitor?.groups && typeof storedMonitor.groups === 'object' ? (storedMonitor.groups as ModelGroupMonitorState['groups']) : {},
+      members: storedMonitor?.members && typeof storedMonitor.members === 'object' ? (storedMonitor.members as ModelGroupMonitorState['members']) : {},
+      events: storedMonitor?.events && typeof storedMonitor.events === 'object' ? (storedMonitor.events as ModelGroupMonitorState['events']) : {}
+    }
     const storedSkills = parsed.skills
     state.skills = {
       enabled: storedSkills?.enabled !== false,
@@ -790,6 +868,22 @@ export function addLog(log: GatewayLog): void {
     const quota = getKeyUsage(log.keyId)
     quota.dayRequests += 1
     quota.monthTokens += promptTokens + completionTokens
+  }
+  if (log.modelGroup?.id) {
+    const groupStats =
+      state.modelGroupMonitor.groups[log.modelGroup.id] ||
+      (state.modelGroupMonitor.groups[log.modelGroup.id] = {
+        requests: 0,
+        successes: 0,
+        failures: 0,
+        failoverRequests: 0,
+        failoverSuccesses: 0,
+        totalAttempts: 0,
+        promptTokens: 0,
+        completionTokens: 0
+      })
+    groupStats.promptTokens += promptTokens
+    groupStats.completionTokens += completionTokens
   }
 }
 

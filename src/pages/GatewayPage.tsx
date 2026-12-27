@@ -1883,16 +1883,58 @@ function LogsPanel({ logs, onRequestClear }: { logs: GatewayLog[]; onRequestClea
                     </Badge>
                   </td>
                   <td className="px-3 py-3">
-                    <div className="max-w-[210px] break-all font-mono text-[11.5px] font-medium text-ink">{log.modelRequested || '-'}</div>
-                    <div className="mt-0.5 truncate text-[11px] text-ink-3" title={log.providerName || ''}>
-                      {log.providerName || '—'}
-                      {log.protocol ? ` · ${log.protocol}` : ''}
-                      {log.alias && <span className="ml-1.5 rounded bg-brand-soft px-1 py-0.5 text-[10px] text-brand">别名 {log.alias}</span>}
-                      {log.fallbackUsed && <span className="ml-1.5 rounded bg-warn-soft px-1 py-0.5 text-[10px] text-warn">回退</span>}
-                      {log.attempts && log.attempts > 1 && !log.fallbackUsed && (
-                        <span className="ml-1.5 rounded bg-surface-3 px-1 py-0.5 text-[10px] text-ink-3">重试 ×{log.attempts}</span>
+                    <div className="max-w-[230px] break-all font-mono text-[11.5px] font-medium text-ink">{log.modelRequested || '-'}</div>
+                    <div className="mt-0.5 flex max-w-[260px] flex-wrap items-center gap-1 text-[11px] text-ink-3" title={log.providerName || ''}>
+                      <span className="truncate">
+                        {log.providerName || '—'}
+                        {log.protocol ? ` · ${log.protocol}` : ''}
+                      </span>
+                      {log.modelGroup && <span className="rounded bg-brand-soft px-1 py-0.5 text-[10px] text-brand">模型组 {log.modelGroup.name}</span>}
+                      {log.modelGroup?.failoverUsed && (
+                        <span className="rounded bg-warn-soft px-1 py-0.5 text-[10px] text-warn">故障转移{log.modelGroup.failoverCount > 0 ? ` ×${log.modelGroup.failoverCount}` : ''}</span>
+                      )}
+                      {log.alias && <span className="rounded bg-brand-soft px-1 py-0.5 text-[10px] text-brand">别名 {log.alias}</span>}
+                      {log.fallbackUsed && !log.modelGroup && <span className="rounded bg-warn-soft px-1 py-0.5 text-[10px] text-warn">回退</span>}
+                      {log.attempts && log.attempts > 1 && !log.fallbackUsed && !log.modelGroup && (
+                        <span className="rounded bg-surface-3 px-1 py-0.5 text-[10px] text-ink-3">重试 ×{log.attempts}</span>
+                      )}
+                      {log.modelGroup && log.modelGroup.selectedMember && (
+                        <span className="w-full truncate font-mono text-[10px] text-ink-3" title={log.modelGroup.selectedMember}>
+                          实际成员 {log.modelGroup.selectedMember}
+                        </span>
                       )}
                     </div>
+                    {log.modelGroup?.attempts && log.modelGroup.attempts.length > 0 && (
+                      <details className="mt-1 max-w-[280px]">
+                        <summary className="cursor-pointer select-none text-[10.5px] text-ink-3 hover:text-brand">尝试明细（{log.modelGroup.attempts.length}）</summary>
+                        <ul className="mt-1 space-y-1 rounded-lg border border-line bg-surface-2/60 px-2 py-1.5">
+                          {log.modelGroup.attempts.map((attempt, index) => (
+                            <li key={index} className="text-[10.5px] leading-relaxed text-ink-3">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="break-all font-mono text-ink-2">{attempt.model}</span>
+                                <span
+                                  className={cn(
+                                    'rounded px-1 py-0.5 text-[9.5px] font-medium',
+                                    attempt.status === 'success'
+                                      ? 'bg-ok-soft text-ok'
+                                      : attempt.status === 'skipped'
+                                        ? 'bg-surface-3 text-ink-3'
+                                        : 'bg-err-soft text-err'
+                                  )}
+                                >
+                                  {attempt.status === 'success' ? '成功' : attempt.status === 'skipped' ? '跳过' : attempt.status === 'timeout' ? '超时' : '失败'}
+                                  {attempt.attempt ? ` #${attempt.attempt}` : ''}
+                                  {attempt.httpStatus ? ` · ${attempt.httpStatus}` : ''}
+                                </span>
+                                <span>{formatDuration(attempt.durationMs)}</span>
+                                {attempt.reason && <span className="font-mono">{attempt.reason}</span>}
+                              </div>
+                              {attempt.error && <div className="break-words text-err/90">{truncate(attempt.error, 120)}</div>}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
                   </td>
                   <td className="whitespace-nowrap px-3 py-3 text-[11.5px] text-ink-2">{log.keyName || '—'}</td>
                   <td className="whitespace-nowrap px-3 py-3">

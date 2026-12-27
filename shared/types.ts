@@ -101,6 +101,8 @@ export interface GatewayLog {
   fallbackUsed?: boolean
   /** Model alias that rewrote the requested model, when one was used. */
   alias?: string
+  /** Model group routing details when the request targeted a model group. */
+  modelGroup?: ModelGroupLogInfo
   keyId?: string
   keyName: string
   modelRequested: string
@@ -433,6 +435,166 @@ export interface RoutingState {
   settings: RoutingSettings
 }
 
+export type ModelGroupStrategy = 'priority' | 'weighted' | 'round_robin'
+export type ModelGroupRetryReason = 'timeout' | 'rate_limit' | 'server_error' | 'network'
+export type ModelGroupFailoverReason = ModelGroupRetryReason | 'auth' | 'not_found'
+export type ModelGroupFailureReason = ModelGroupFailoverReason | 'invalid_request' | 'unknown'
+export type ModelGroupAttemptStatus = 'success' | 'error' | 'timeout' | 'skipped'
+export type ModelGroupCircuitState = 'closed' | 'open' | 'half_open'
+export type ModelGroupHealthState = 'unknown' | 'healthy' | 'unhealthy'
+
+export interface ModelGroupMember {
+  id: string
+  /** Normalized real model reference: `providerId:modelId`. */
+  model: string
+  /** Lower value = higher priority (1-100). */
+  priority: number
+  /** Selection weight (1-100). */
+  weight: number
+  enabled: boolean
+}
+
+export interface ModelGroupCircuitBreaker {
+  enabled: boolean
+  failureThreshold: number
+  failureWindowMs: number
+  cooldownMs: number
+  halfOpenMaxAttempts: number
+}
+
+export interface ModelGroupHealthCheck {
+  enabled: boolean
+  intervalMs: number
+  timeoutMs: number
+  failureThreshold: number
+  prompt: string
+}
+
+export interface ModelGroupRoundRobin {
+  /** When false, round_robin groups fall back to priority ordering. */
+  enabled: boolean
+  /** Smooth weighted round-robin when true; equal rotation when false. */
+  weighted: boolean
+}
+
+export interface ModelGroup {
+  id: string
+  /** Exposed model id (`model` parameter) and unique group name. */
+  name: string
+  description?: string
+  enabled: boolean
+  strategy: ModelGroupStrategy
+  timeoutMs: number
+  retries: number
+  retryBackoffMs: number
+  retryOn: ModelGroupRetryReason[]
+  failoverOn: ModelGroupFailoverReason[]
+  roundRobin: ModelGroupRoundRobin
+  circuitBreaker: ModelGroupCircuitBreaker
+  healthCheck: ModelGroupHealthCheck
+  members: ModelGroupMember[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ModelGroupAttempt {
+  memberId?: string
+  model: string
+  providerName?: string
+  /** 1-based attempt number for the same member; absent for skipped members. */
+  attempt?: number
+  status: ModelGroupAttemptStatus
+  httpStatus?: number
+  durationMs: number
+  timedOut?: boolean
+  reason?: ModelGroupFailureReason | 'circuit_open' | 'health_unhealthy' | 'member_disabled' | 'member_unavailable' | 'half_open_limit'
+  error?: string
+}
+
+export interface ModelGroupLogInfo {
+  id: string
+  name: string
+  strategy: ModelGroupStrategy
+  selectedMemberId?: string
+  selectedMember?: string
+  failoverUsed: boolean
+  failoverCount: number
+  attempts: ModelGroupAttempt[]
+}
+
+export interface ModelGroupGroupStats {
+  requests: number
+  successes: number
+  failures: number
+  failoverRequests: number
+  failoverSuccesses: number
+  totalAttempts: number
+  promptTokens: number
+  completionTokens: number
+}
+
+export interface ModelGroupMemberStats {
+  attempts: number
+  successes: number
+  failures: number
+  timeouts: number
+  rateLimits: number
+  totalLatencyMs: number
+}
+
+export interface ModelGroupEvent {
+  id: string
+  ts: string
+  type: string
+  memberId?: string
+  model?: string
+  message: string
+}
+
+export interface ModelGroupMonitorState {
+  groups: Record<string, ModelGroupGroupStats>
+  members: Record<string, ModelGroupMemberStats>
+  events: Record<string, ModelGroupEvent[]>
+}
+
+export interface ModelGroupMemberRuntimeView {
+  memberId: string
+  model: string
+  providerName?: string
+  enabled: boolean
+  available: boolean
+  health: ModelGroupHealthState
+  circuit: ModelGroupCircuitState
+  circuitOpenUntil: number | null
+  consecutiveFailures: number
+  lastError: string | null
+  lastFailureReason: ModelGroupFailureReason | null
+  lastSuccessAt: string | null
+  lastFailureAt: string | null
+  lastHealthCheckAt: string | null
+  lastLatencyMs: number | null
+  stats: ModelGroupMemberStats
+}
+
+export interface ModelGroupRuntimeView {
+  groupId: string
+  stats: ModelGroupGroupStats
+  members: ModelGroupMemberRuntimeView[]
+  events: ModelGroupEvent[]
+  nextHealthCheckAt: string | null
+  healthCheckRunning: boolean
+}
+
+export interface ModelGroupView extends ModelGroup {
+  runtime: ModelGroupRuntimeView
+}
+
+export interface ModelGroupsState {
+  groups: ModelGroupView[]
+  activeHealthChecks: number
+  minHealthIntervalMs: number
+}
+
 export interface UsageBucket {
   requests: number
   successRequests: number
@@ -514,6 +676,7 @@ export interface OverviewCounts {
   promptTemplates: number
   skills: number
   aliases: number
+  modelGroups: number
   channels: number
   channelsEnabled: number
   miniApps: number

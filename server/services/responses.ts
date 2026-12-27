@@ -12,6 +12,7 @@ import { addLog, persist } from '../store'
 import { makeLog, openaiError, resolveGatewayModel, type ChatHandlerOptions, type ChatHandlerResult } from './gateway'
 import { GatewayError, type Tracker } from './llm'
 import { runRoutedChat } from './routing'
+import { resolveRequestedChatModelId } from './modelGroups'
 
 function randomHex(length: number): string {
   return randomUUID().replace(/-/g, '').slice(0, length)
@@ -523,7 +524,7 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
 
   let initialModelId: string
   try {
-    initialModelId = resolveGatewayModel(body.model).model.id
+    initialModelId = resolveRequestedChatModelId(body.model)
   } catch (error) {
     const failure = error instanceof GatewayError
       ? openaiError(error.message, error.status, error.code)
@@ -542,7 +543,8 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
       status: 'error',
       httpStatus: failure.status,
       error: failure.json.error.message,
-      ...(routed.alias ? { alias: routed.alias } : {})
+      ...(routed.alias ? { alias: routed.alias } : {}),
+      ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {})
     })
     return failure
   }
@@ -556,7 +558,8 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
     modelResolved: model.id,
     ...(routed.attempts > 1 ? { attempts: routed.attempts } : {}),
     ...(routed.fallbackUsed ? { fallbackUsed: true } : {}),
-    ...(routed.alias ? { alias: routed.alias } : {})
+    ...(routed.alias ? { alias: routed.alias } : {}),
+    ...(routed.modelGroup ? { modelGroup: routed.modelGroup } : {})
   }
 
   if (!result.ok) {
