@@ -17,12 +17,14 @@ import { createPortal } from 'react-dom'
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   CircleAlert,
   CircleCheck,
   Copy,
   Ellipsis,
   Info,
   LoaderCircle,
+  RefreshCw,
   TriangleAlert,
   X
 } from 'lucide-react'
@@ -402,41 +404,39 @@ export function Modal({ open, onClose, title, description, icon, size = 'md', ch
   useBodyLock(open)
   if (!open) return null
   return createPortal(
-    <div className="fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6" role="dialog" aria-modal="true">
       <div className="fixed inset-0 animate-fade-in bg-black/45 backdrop-blur-[2px] dark:bg-black/60" onClick={() => closable && onClose()} />
-      <div className="relative flex min-h-full items-center justify-center p-3 sm:p-6">
-        <div
-          className={cn(
-            'relative my-2 w-full animate-pop-in overflow-hidden rounded-2xl border border-line bg-surface shadow-pop',
-            MODAL_SIZES[size]
-          )}
-        >
-          {(title || closable) && (
-            <div className="flex items-start gap-3 px-5 pb-3 pt-5 sm:px-6">
-              {icon && <div className="mt-0.5 shrink-0">{icon}</div>}
-              <div className="min-w-0 flex-1">
-                {title && <h2 className="text-base font-semibold leading-6 tracking-tight text-ink">{title}</h2>}
-                {description && <div className="mt-1 text-[13px] leading-relaxed text-ink-2">{description}</div>}
-              </div>
-              {closable && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="关闭"
-                  className="-mr-1.5 -mt-1.5 rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink"
-                >
-                  <X className="h-4.5 w-4.5" />
-                </button>
-              )}
+      <div
+        className={cn(
+          'relative flex max-h-[calc(100dvh-1.5rem)] w-full animate-pop-in flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-pop sm:max-h-[calc(100dvh-3rem)]',
+          MODAL_SIZES[size]
+        )}
+      >
+        {(title || closable) && (
+          <div className="flex shrink-0 items-start gap-3 border-b border-line/70 px-5 py-4 sm:px-6">
+            {icon && <div className="mt-0.5 shrink-0">{icon}</div>}
+            <div className="min-w-0 flex-1">
+              {title && <h2 className="text-base font-semibold leading-6 tracking-tight text-ink">{title}</h2>}
+              {description && <div className="mt-1 text-[13px] leading-relaxed text-ink-2">{description}</div>}
             </div>
-          )}
-          <div className={cn('px-5 pb-5 sm:px-6', bodyClassName)}>{children}</div>
-          {footer && (
-            <div className="flex flex-wrap items-center justify-end gap-2 rounded-b-2xl border-t border-line bg-surface-2/70 px-5 py-3.5 sm:px-6">
-              {footer}
-            </div>
-          )}
-        </div>
+            {closable && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭"
+                className="-mr-1.5 -mt-1 rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            )}
+          </div>
+        )}
+        <div className={cn('scroll-area min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6 sm:py-5', bodyClassName)}>{children}</div>
+        {footer && (
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-surface-2/80 px-5 py-3.5 sm:px-6">
+            {footer}
+          </div>
+        )}
       </div>
     </div>,
     document.body
@@ -672,14 +672,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 // Layout helpers
 // ---------------------------------------------------------------------------
 
-export function PageHeader({ title, description, actions }: { title: string; description?: ReactNode; actions?: ReactNode }) {
+export function PageHeader({
+  eyebrow,
+  title,
+  description,
+  actions
+}: {
+  eyebrow?: ReactNode
+  title: string
+  description?: ReactNode
+  actions?: ReactNode
+}) {
   return (
-    <header className="mb-6 flex flex-col gap-4 sm:mb-7 sm:flex-row sm:items-end sm:justify-between">
+    <header className="mb-6 flex flex-col gap-3.5 sm:mb-7 sm:flex-row sm:items-end sm:justify-between">
       <div className="min-w-0">
+        {eyebrow && (
+          <div className="mb-1 text-[11.5px] font-medium tracking-wide text-ink-3">{eyebrow}</div>
+        )}
         <h1 className="text-[22px] font-semibold leading-tight tracking-tight text-ink sm:text-2xl">{title}</h1>
-        {description && <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-ink-2">{description}</p>}
+        {description && <p className="mt-1.5 max-w-2xl text-[13.5px] leading-relaxed text-ink-2">{description}</p>}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
     </header>
   )
 }
@@ -717,10 +730,10 @@ export function SectionTitle({
         {icon && <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-3 text-ink-2">{icon}</span>}
         <div className="min-w-0">
           <h2 className="text-[15px] font-semibold leading-6 tracking-tight text-ink">{title}</h2>
-          {subtitle && <p className="mt-0.5 text-xs leading-relaxed text-ink-2">{subtitle}</p>}
+          {subtitle && <p className="mt-0.5 text-[12.5px] leading-relaxed text-ink-2">{subtitle}</p>}
         </div>
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
     </div>
   )
 }
@@ -953,14 +966,15 @@ export function Notice({
   )
 }
 
-/** A labelled code block with copy button. */
+/** A labelled code block with copy button in a dedicated header bar so it never overlaps code lines. */
 export function CodeBlock({ code, className, maxHeight = 'max-h-72' }: { code: string; className?: string; maxHeight?: string }) {
   return (
-    <div className={cn('relative overflow-hidden rounded-xl border border-line bg-[#17130f] text-[#f3ece4] dark:bg-[#0c0a09]', className)}>
-      <div className="absolute right-1.5 top-1.5 z-10">
-        <CopyButton text={code} size="icon-sm" variant="ghost" className="text-white/60 hover:bg-white/10 hover:text-white" />
+    <div className={cn('overflow-hidden rounded-xl border border-line bg-[#17130f] text-[#f3ece4] dark:bg-[#0c0a09]', className)}>
+      <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-1.5">
+        <span className="font-mono text-[11px] text-white/50">CODE</span>
+        <CopyButton text={code} label="复制" size="xs" variant="ghost" className="text-white/75 hover:bg-white/10 hover:text-white" />
       </div>
-      <pre className={cn('scroll-area overflow-auto p-3.5 pr-10 font-mono text-[12.5px] leading-relaxed', maxHeight)}>
+      <pre className={cn('scroll-area overflow-auto p-3.5 font-mono text-[12.5px] leading-relaxed', maxHeight)}>
         <code>{code}</code>
       </pre>
     </div>
@@ -971,4 +985,198 @@ export function CodeBlock({ code, className, maxHeight = 'max-h-72' }: { code: s
 export function useDomId(prefix: string): string {
   const id = useId()
   return `${prefix}-${id.replace(/[^a-zA-Z0-9_-]/g, '')}`
+}
+
+// ---------------------------------------------------------------------------
+// Unified Tabs, StatCard, Disclosure & PageState
+// ---------------------------------------------------------------------------
+
+export interface TabOption<T extends string> {
+  value: T
+  label: ReactNode
+  icon?: ReactNode
+  count?: number
+  dot?: boolean
+}
+
+export function Tabs<T extends string>({
+  options,
+  value,
+  onChange,
+  extra,
+  className
+}: {
+  options: Array<TabOption<T>>
+  value: T
+  onChange: (value: T) => void
+  extra?: ReactNode
+  className?: string
+}) {
+  return (
+    <div className={cn('flex flex-wrap items-center justify-between gap-2 border-b border-line', className)}>
+      <div className="no-scrollbar -mb-px flex items-center gap-1 overflow-x-auto" role="tablist">
+        {options.map((option) => {
+          const active = option.value === value
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onChange(option.value)}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
+                active
+                  ? 'border-brand text-brand'
+                  : 'border-transparent text-ink-2 hover:border-line-strong hover:text-ink'
+              )}
+            >
+              {option.icon}
+              <span>{option.label}</span>
+              {option.count !== undefined && (
+                <span
+                  className={cn(
+                    'rounded-full px-1.5 py-px text-[11px] leading-4 tabular-nums',
+                    active ? 'bg-brand-soft text-brand' : 'bg-surface-3 text-ink-3'
+                  )}
+                >
+                  {option.count}
+                </span>
+              )}
+              {option.dot && <span className="h-1.5 w-1.5 rounded-full bg-warn" />}
+            </button>
+          )
+        })}
+      </div>
+      {extra && <div className="hidden pb-1 text-xs text-ink-3 sm:block">{extra}</div>}
+    </div>
+  )
+}
+
+export function StatCard({
+  icon,
+  label,
+  value,
+  unit,
+  hint,
+  tone = 'neutral',
+  onClick,
+  className
+}: {
+  icon?: ReactNode
+  label: ReactNode
+  value: ReactNode
+  unit?: ReactNode
+  hint?: ReactNode
+  tone?: 'neutral' | 'ok' | 'warn' | 'err' | 'brand' | 'info'
+  onClick?: () => void
+  className?: string
+}) {
+  const iconTone =
+    tone === 'ok'
+      ? 'bg-ok-soft text-ok'
+      : tone === 'warn'
+        ? 'bg-warn-soft text-warn'
+        : tone === 'err'
+          ? 'bg-err-soft text-err'
+          : tone === 'brand'
+            ? 'bg-brand-soft text-brand'
+            : tone === 'info'
+              ? 'bg-info-soft text-info'
+              : 'bg-surface-3 text-ink-2'
+  const inner = (
+    <>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-ink-2">
+          {icon && <span className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-lg', iconTone)}>{icon}</span>}
+          <span className="truncate">{label}</span>
+        </div>
+        {onClick && <ChevronRight className="h-4 w-4 shrink-0 text-ink-3 transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />}
+      </div>
+      <div className="mt-3 flex items-baseline gap-1.5">
+        <span className="text-[22px] font-semibold leading-none tracking-tight text-ink tabular-nums">{value}</span>
+        {unit && <span className="truncate text-xs text-ink-3">{unit}</span>}
+      </div>
+      {hint && <div className="mt-1.5 truncate text-xs leading-relaxed text-ink-3">{hint}</div>}
+    </>
+  )
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={cn(
+          'group flex w-full flex-col rounded-2xl border border-line bg-surface p-4 text-left shadow-card transition-all hover:border-line-strong hover:bg-surface-2/40',
+          className
+        )}
+      >
+        {inner}
+      </button>
+    )
+  }
+  return <div className={cn('rounded-2xl border border-line bg-surface p-4 shadow-card', className)}>{inner}</div>
+}
+
+export function Disclosure({
+  title,
+  icon,
+  defaultOpen = false,
+  children,
+  className
+}: {
+  title: ReactNode
+  icon?: ReactNode
+  defaultOpen?: boolean
+  children: ReactNode
+  className?: string
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <div className={cn('rounded-xl border border-line bg-surface-2/50', className)}>
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-[12.5px] font-medium text-ink-2 transition-colors hover:text-ink"
+      >
+        {icon ?? <Info className="h-3.5 w-3.5 shrink-0 text-ink-3" />}
+        <span className="min-w-0 flex-1">{title}</span>
+        <ChevronDown className={cn('h-4 w-4 shrink-0 text-ink-3 transition-transform duration-150', open && 'rotate-180')} />
+      </button>
+      {open && <div className="border-t border-line/70 px-3.5 py-3 text-[12.5px] leading-relaxed text-ink-2">{children}</div>}
+    </div>
+  )
+}
+
+export function PageState({
+  kind,
+  message,
+  onRetry
+}: {
+  kind: 'loading' | 'error'
+  message: string
+  onRetry?: () => void
+}) {
+  if (kind === 'loading') {
+    return (
+      <Card className="flex flex-col items-center justify-center gap-3 py-20">
+        <Spinner className="h-6 w-6 text-brand" />
+        <div className="text-sm text-ink-2">{message}</div>
+      </Card>
+    )
+  }
+  return (
+    <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+      <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
+        <CircleAlert className="h-6 w-6" />
+      </span>
+      <div className="text-base font-semibold text-ink">加载失败</div>
+      <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{message}</div>
+      {onRetry && (
+        <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={onRetry}>
+          重试
+        </Button>
+      )}
+    </Card>
+  )
 }
