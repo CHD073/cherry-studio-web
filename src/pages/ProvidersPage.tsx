@@ -155,8 +155,9 @@ export function ProvidersPage({ onOpenGateway }: { onOpenGateway: () => void }) 
   return (
     <div>
       <PageHeader
+        eyebrow="模型与网关"
         title="模型服务"
-        description="左侧选择账号或供应商，右侧管理模型列表与连接设置。启用的模型会自动接入 API 网关。"
+        description="左侧选择账号或供应商，右侧管理模型列表与连接设置。"
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()} loading={loading} className="hidden sm:inline-flex">

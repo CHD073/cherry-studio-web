@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { CircleAlert, Pencil, RotateCcw } from 'lucide-react'
+import { Brain, CircleAlert, Pencil, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import type { ModelConfig, ModelMetadataInput, ModelReasoning, ProviderConfig } from '../../../shared/types'
 import { api, errorMessage } from '../../api'
 import { cn } from '../../utils'
@@ -14,7 +14,7 @@ import {
   outputModalityLabel,
   reasoningEffortLabel
 } from '../../modelMeta'
-import { Button, Field, Input, Modal, Notice, Select, Switch, useToast } from '../../components/ui'
+import { Button, Disclosure, Field, Input, Modal, Notice, Select, Switch, Tabs, useToast } from '../../components/ui'
 
 export interface ModelMetaSaveResult {
   provider: ProviderConfig | null
@@ -30,6 +30,8 @@ interface ModelMetaModalProps {
   onClose: () => void
   onSaved: (result: ModelMetaSaveResult, message: string) => void
 }
+
+type MetaTab = 'general' | 'reasoning'
 
 function parseOptionalPositive(raw: string): number | null | 'invalid' {
   const text = raw.trim()
@@ -95,7 +97,7 @@ function ChipGroup({
             aria-pressed={active}
             onClick={() => onToggle(option)}
             className={cn(
-              'rounded-full border px-2.5 py-1 text-[12px] leading-4 transition-colors',
+              'rounded-full border px-2.5 py-1 text-xs leading-4 transition-colors',
               active ? 'border-brand/40 bg-brand-soft font-medium text-brand' : 'border-line bg-surface-2 text-ink-2 hover:border-line-strong hover:text-ink'
             )}
           >
@@ -108,12 +110,12 @@ function ChipGroup({
 }
 
 /**
- * Edit descriptive model metadata shared by normal providers and the Cherry Cloud account:
- * display name, context window, max output tokens, input / output modalities, capability tags
- * and reasoning levels. Only changed fields are sent so untouched fields stay auto-managed.
+ * Edit descriptive model metadata shared by normal providers and Cherry Cloud:
+ * split cleanly into Basic & Capabilities vs. Thinking/Reasoning tabs.
  */
 export function ModelMetaModal({ providerId, model, isCloud = false, onClose, onSaved }: ModelMetaModalProps) {
   const { toast } = useToast()
+  const [tab, setTab] = useState<MetaTab>('general')
   const [name, setName] = useState('')
   const [contextWindow, setContextWindow] = useState('')
   const [maxOutputTokens, setMaxOutputTokens] = useState('')
@@ -131,6 +133,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
 
   useEffect(() => {
     if (!model) return
+    setTab('general')
     setName(model.name)
     setContextWindow(model.contextWindow ? String(model.contextWindow) : '')
     setMaxOutputTokens(model.maxOutputTokens ? String(model.maxOutputTokens) : '')
@@ -174,20 +177,24 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
     const nextContext = parseOptionalPositive(contextWindow)
     const nextMaxOutput = parseOptionalPositive(maxOutputTokens)
     if (nextContext === 'invalid') {
+      setTab('general')
       setError('上下文窗口需为正整数（Token 数），留空表示未知')
       return
     }
     if (nextMaxOutput === 'invalid') {
+      setTab('general')
       setError('最大输出需为正整数（Token 数），留空表示不自动填入')
       return
     }
     const nextMin = reasoningOn ? parseOptionalNonNegative(budgetMin) : null
     const nextMax = reasoningOn ? parseOptionalPositive(budgetMax) : null
     if (nextMin === 'invalid' || nextMax === 'invalid') {
+      setTab('reasoning')
       setError('思考预算需为数字：下限可为 0，上限须为正整数，留空表示不限制')
       return
     }
     if (nextMin !== null && nextMax !== null && nextMin > nextMax) {
+      setTab('reasoning')
       setError('思考预算下限不能大于上限')
       return
     }
@@ -238,7 +245,10 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
     setError('')
     try {
       const res = await api.updateModel(providerId, { modelId: model.id, restoreAuto: true })
-      onSaved({ provider: res.provider ?? null, model: res.model ?? null }, isCloud ? `模型「${model.id}」已重新同步，恢复为账号返回的值` : `模型「${model.id}」已恢复自动获取的值`)
+      onSaved(
+        { provider: res.provider ?? null, model: res.model ?? null },
+        isCloud ? `模型「${model.id}」已重新同步，恢复为账号返回的值` : `模型「${model.id}」已恢复自动获取的值`
+      )
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -256,7 +266,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
       }}
       size="lg"
       title="编辑模型信息"
-      description="这些参数用于展示并随 /v1/models 返回给客户端；不会校验或改写客户端传入的参数，仅在客户端未传 max_tokens 时用这里的最大输出自动补全。"
+      description={model ? `模型 ID：${model.id}` : undefined}
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <Pencil className="h-4 w-4" />
@@ -286,126 +296,148 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
     >
       {model && (
         <form id="model-meta-form" onSubmit={submit} className="space-y-4">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5 text-[12px] text-ink-2">
-            <span>
-              模型 ID：<code className="font-mono text-ink">{model.id}</code>
-            </span>
-            {isCloud && manualFields.length > 0 && (
-              <span className="text-warn">已手动覆盖：{manualFields.map((field) => MANUAL_FIELD_LABELS[field] || field).join('、')}（同步模型时将恢复为自动值）</span>
-            )}
-          </div>
+          {isCloud && manualFields.length > 0 && (
+            <Notice tone="warn">
+              已手动覆盖：{manualFields.map((field) => MANUAL_FIELD_LABELS[field] || field).join('、')}（同步模型时将恢复为自动值）。
+            </Notice>
+          )}
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="显示名称" htmlFor="mm-name" className="sm:col-span-2" hint="仅用于界面展示，留空则使用模型 ID。">
-              <Input id="mm-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={model.id} maxLength={200} />
-            </Field>
-            <Field label="上下文窗口（Token）" htmlFor="mm-context" hint="随 /v1/models 返回；留空表示未知，不返回该字段。">
-              <Input
-                id="mm-context"
-                inputMode="numeric"
-                value={contextWindow}
-                onChange={(event) => setContextWindow(event.target.value)}
-                placeholder="例如 128000"
-              />
-            </Field>
-            <Field label="最大输出（Token）" htmlFor="mm-maxout" hint="随 /v1/models 返回；客户端未传 max_tokens 时网关自动填入该值；留空表示不补全（由上游默认决定）。">
-              <Input
-                id="mm-maxout"
-                inputMode="numeric"
-                value={maxOutputTokens}
-                onChange={(event) => setMaxOutputTokens(event.target.value)}
-                placeholder="例如 64000"
-              />
-            </Field>
-          </div>
+          <Tabs<MetaTab>
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'general', label: '基础与能力', icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+              { value: 'reasoning', label: '思考与推理', icon: <Brain className="h-3.5 w-3.5" />, dot: reasoningOn }
+            ]}
+            extra={reasoningOn ? '已启用思考标记' : '普通对话模型'}
+          />
 
-          <Field label="输入能力" hint="随 /v1/models 返回；不做请求校验。">
-            <ChipGroup
-              ariaLabel="输入能力"
-              options={INPUT_MODALITY_OPTIONS}
-              labels={inputModalityLabel}
-              selected={inputModalities}
-              onToggle={(value) => toggle(inputModalities, value, setInputModalities)}
-            />
-          </Field>
-          <Field label="输出能力" hint="随 /v1/models 返回。">
-            <ChipGroup
-              ariaLabel="输出能力"
-              options={OUTPUT_MODALITY_OPTIONS}
-              labels={outputModalityLabel}
-              selected={outputModalities}
-              onToggle={(value) => toggle(outputModalities, value, setOutputModalities)}
-            />
-          </Field>
-          <Field label="功能标签" hint="随 /v1/models 返回；目录或账号返回的未知标签会保留为选项。">
-            <ChipGroup
-              ariaLabel="功能标签"
-              options={capabilityOptions}
-              labels={capabilityLabel}
-              selected={capabilities}
-              onToggle={(value) => toggle(capabilities, value, setCapabilities)}
-            />
-          </Field>
-
-          <div className="rounded-xl border border-line bg-surface-2/40 p-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[13px] font-medium text-ink">支持思考（推理）</div>
-                <div className="mt-0.5 text-[11px] leading-relaxed text-ink-3">
-                  记录模型是否支持思考以及可选档位与预算；网关不会据此改写请求参数。
-                </div>
-              </div>
-              <Switch checked={reasoningOn} onChange={setReasoningOn} label="支持思考" />
-            </div>
-            {reasoningOn && (
-              <div className="mt-3.5 space-y-3">
-                <Field label="可选思考档位" hint="选中模型支持的档位；不选表示只标记支持思考、不区分档位。">
-                  <ChipGroup
-                    ariaLabel="可选思考档位"
-                    options={effortOptions}
-                    labels={reasoningEffortLabel}
-                    selected={efforts}
-                    onToggle={toggleEffort}
+          {tab === 'general' && (
+            <div className="space-y-4">
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <Field label="显示名称" htmlFor="mm-name" className="sm:col-span-2">
+                  <Input id="mm-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={model.id} maxLength={200} />
+                </Field>
+                <Field label="上下文窗口（Token）" htmlFor="mm-context">
+                  <Input
+                    id="mm-context"
+                    inputMode="numeric"
+                    value={contextWindow}
+                    onChange={(event) => setContextWindow(event.target.value)}
+                    placeholder="例如 128000"
+                    className="font-mono"
                   />
                 </Field>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <Field label="默认档位" htmlFor="mm-default-effort">
-                    <Select
-                      id="mm-default-effort"
-                      value={orderedEfforts.includes(defaultEffort) ? defaultEffort : ''}
-                      onChange={(event) => setDefaultEffort(event.target.value)}
-                      disabled={orderedEfforts.length === 0}
-                    >
-                      <option value="">未设置</option>
-                      {orderedEfforts.map((effort) => (
-                        <option key={effort} value={effort}>
-                          {reasoningEffortLabel(effort)}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                  <Field label="思考预算下限" htmlFor="mm-budget-min" hint="Token，留空不限制">
-                    <Input
-                      id="mm-budget-min"
-                      inputMode="numeric"
-                      value={budgetMin}
-                      onChange={(event) => setBudgetMin(event.target.value)}
-                      placeholder="例如 1024"
-                    />
-                  </Field>
-                  <Field label="思考预算上限" htmlFor="mm-budget-max" hint="Token，留空不限制">
-                    <Input
-                      id="mm-budget-max"
-                      inputMode="numeric"
-                      value={budgetMax}
-                      onChange={(event) => setBudgetMax(event.target.value)}
-                      placeholder="例如 64000"
-                    />
-                  </Field>
-                </div>
+                <Field label="最大输出（Token）" htmlFor="mm-maxout" hint="客户端未传 max_tokens 时自动补全">
+                  <Input
+                    id="mm-maxout"
+                    inputMode="numeric"
+                    value={maxOutputTokens}
+                    onChange={(event) => setMaxOutputTokens(event.target.value)}
+                    placeholder="例如 64000"
+                    className="font-mono"
+                  />
+                </Field>
               </div>
-            )}
-          </div>
+
+              <div className="space-y-3.5 rounded-xl border border-line bg-surface-2/40 p-4">
+                <Field label="输入模态">
+                  <ChipGroup
+                    ariaLabel="输入能力"
+                    options={INPUT_MODALITY_OPTIONS}
+                    labels={inputModalityLabel}
+                    selected={inputModalities}
+                    onToggle={(value) => toggle(inputModalities, value, setInputModalities)}
+                  />
+                </Field>
+                <Field label="输出模态">
+                  <ChipGroup
+                    ariaLabel="输出能力"
+                    options={OUTPUT_MODALITY_OPTIONS}
+                    labels={outputModalityLabel}
+                    selected={outputModalities}
+                    onToggle={(value) => toggle(outputModalities, value, setOutputModalities)}
+                  />
+                </Field>
+                <Field label="功能标签">
+                  <ChipGroup
+                    ariaLabel="功能标签"
+                    options={capabilityOptions}
+                    labels={capabilityLabel}
+                    selected={capabilities}
+                    onToggle={(value) => toggle(capabilities, value, setCapabilities)}
+                  />
+                </Field>
+              </div>
+
+              <Disclosure title="元数据如何生效？">
+                这些字段会随 <code className="font-mono">/v1/models</code> 返回给客户端用于展示与能力识别；网关不会拦截或改写客户端入参，仅在客户端未传 <code className="font-mono">max_tokens</code> 时使用「最大输出」自动补全。
+              </Disclosure>
+            </div>
+          )}
+
+          {tab === 'reasoning' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-2/50 p-4">
+                <div>
+                  <div className="text-[13.5px] font-medium text-ink">标记支持思考（推理）</div>
+                  <div className="mt-0.5 text-xs text-ink-3">向客户端声明思考档位与预算区间，不改写请求参数。</div>
+                </div>
+                <Switch checked={reasoningOn} onChange={setReasoningOn} size="md" label="支持思考" />
+              </div>
+
+              {reasoningOn && (
+                <div className="space-y-4 rounded-xl border border-line bg-surface-2/30 p-4">
+                  <Field label="可选思考档位" hint="不选则仅标记支持思考、不区分档位。">
+                    <ChipGroup
+                      ariaLabel="可选思考档位"
+                      options={effortOptions}
+                      labels={reasoningEffortLabel}
+                      selected={efforts}
+                      onToggle={toggleEffort}
+                    />
+                  </Field>
+                  <div className="grid gap-3.5 sm:grid-cols-3">
+                    <Field label="默认档位" htmlFor="mm-default-effort">
+                      <Select
+                        id="mm-default-effort"
+                        value={orderedEfforts.includes(defaultEffort) ? defaultEffort : ''}
+                        onChange={(event) => setDefaultEffort(event.target.value)}
+                        disabled={orderedEfforts.length === 0}
+                      >
+                        <option value="">未设置</option>
+                        {orderedEfforts.map((effort) => (
+                          <option key={effort} value={effort}>
+                            {reasoningEffortLabel(effort)}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Field label="思考预算下限" htmlFor="mm-budget-min" hint="Token，留空不限">
+                      <Input
+                        id="mm-budget-min"
+                        inputMode="numeric"
+                        value={budgetMin}
+                        onChange={(event) => setBudgetMin(event.target.value)}
+                        placeholder="例如 1024"
+                        className="font-mono"
+                      />
+                    </Field>
+                    <Field label="思考预算上限" htmlFor="mm-budget-max" hint="Token，留空不限">
+                      <Input
+                        id="mm-budget-max"
+                        inputMode="numeric"
+                        value={budgetMax}
+                        onChange={(event) => setBudgetMax(event.target.value)}
+                        placeholder="例如 64000"
+                        className="font-mono"
+                      />
+                    </Field>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {error && (
             <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>

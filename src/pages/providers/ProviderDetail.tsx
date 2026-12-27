@@ -40,6 +40,7 @@ import {
   Select,
   Spinner,
   Switch,
+  Tabs,
   useToast
 } from '../../components/ui'
 
@@ -285,37 +286,16 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           </div>
         </div>
 
-        <div className="mt-4 flex items-center justify-between gap-2 border-b border-line">
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setTab('models')}
-              className={cn(
-                '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
-                tab === 'models' ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
-              )}
-            >
-              <Boxes className="h-3.5 w-3.5" />
-              模型管理
-              <span className={cn('rounded-full px-1.5 text-[10.5px] leading-4', tab === 'models' ? 'bg-brand-soft text-brand' : 'bg-surface-3 text-ink-3')}>{total}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('connection')}
-              className={cn(
-                '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
-                tab === 'connection' ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
-              )}
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              连接设置
-              {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warn" title="有未保存的修改" />}
-            </button>
-          </div>
-          <div className="hidden text-[11px] text-ink-3 sm:block">
-            {tab === 'models' ? `${enabledCount} 个已启用 · 启用的模型会暴露在 /v1/models` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
-          </div>
-        </div>
+        <Tabs<'models' | 'connection'>
+          className="mt-4"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'models', label: '模型管理', icon: <Boxes className="h-3.5 w-3.5" />, count: total },
+            { value: 'connection', label: '连接设置', icon: <Settings2 className="h-3.5 w-3.5" />, dot: dirty }
+          ]}
+          extra={tab === 'models' ? `${enabledCount} 个已启用` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
+        />
 
         {tab === 'connection' && (
           <div className="pt-4">

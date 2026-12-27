@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
   Boxes,
@@ -41,6 +41,7 @@ import {
   Card,
   CodeBlock,
   ConfirmModal,
+  Disclosure,
   EmptyState,
   Field,
   Input,
@@ -51,6 +52,7 @@ import {
   Select,
   Spinner,
   Switch,
+  Tabs,
   Textarea,
   useToast
 } from '../components/ui'
@@ -369,8 +371,9 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
   return (
     <div>
       <PageHeader
+        eyebrow="模型与网关"
         title="对外模型"
-        description="只有在这里添加的单个模型或模型组，才会出现在 /v1/models 并可被客户端调用；未添加的真实模型默认不对外。"
+        description="只有在这里添加的单模型或模型组才会暴露在 /v1/models 并供客户端调用。"
         actions={
           <>
             <Button
@@ -1402,39 +1405,24 @@ function GroupDetail({
           </Notice>
         )}
 
-        <div className="mt-4 flex items-center justify-between gap-2 border-b border-line">
-          <div className="flex items-center gap-1" role="tablist" aria-label="模型组详情">
-            <DetailTabButton active={tab === 'monitor'} onClick={() => onTabChange('monitor')} icon={<Activity className="h-3.5 w-3.5" />} label="概览监控" />
-            <DetailTabButton active={tab === 'config'} onClick={() => onTabChange('config')} icon={<Settings2 className="h-3.5 w-3.5" />} label="成员与策略" />
-          </div>
-          <div className="hidden text-[11px] text-ink-3 xl:block">
-            {tab === 'monitor'
-              ? `熔断中 ${openCircuits} · 健康检查不通过 ${unhealthy} · 每 5 秒刷新`
-              : '修改成员或策略请点击「编辑配置」'}
-          </div>
-        </div>
+        <Tabs<'monitor' | 'config'>
+          className="mt-4"
+          value={tab}
+          onChange={onTabChange}
+          options={[
+            { value: 'monitor', label: '概览监控', icon: <Activity className="h-3.5 w-3.5" /> },
+            { value: 'config', label: '成员与策略', icon: <Settings2 className="h-3.5 w-3.5" /> }
+          ]}
+          extra={
+            tab === 'monitor'
+              ? `熔断中 ${openCircuits} · 不健康 ${unhealthy} · 每 5 秒刷新`
+              : '修改成员或策略请点击「编辑配置」'
+          }
+        />
 
         {tab === 'monitor' ? <MonitorTab group={group} /> : <ConfigTab group={group} />}
       </div>
     </Card>
-  )
-}
-
-function DetailTabButton({ active, onClick, icon, label }: { active: boolean; onClick: () => void; icon: ReactNode; label: string }) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
-      className={cn(
-        '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
-        active ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
-      )}
-    >
-      {icon}
-      {label}
-    </button>
   )
 }
 
@@ -1786,6 +1774,7 @@ function GroupModal({
   onSaved: (state: ModelGroupsState, message: string) => void
 }) {
   const { toast } = useToast()
+  const [modalTab, setModalTab] = useState<'basic' | 'resilience'>('basic')
   const [form, setForm] = useState<GroupFormState>(DEFAULT_FORM)
   const [pickModel, setPickModel] = useState('')
   const [saving, setSaving] = useState(false)
@@ -1793,6 +1782,7 @@ function GroupModal({
 
   useEffect(() => {
     if (!open) return
+    setModalTab('basic')
     setForm(editing ? formFromGroup(editing) : { ...DEFAULT_FORM, members: [] })
     setPickModel('')
     setError('')
@@ -1846,10 +1836,12 @@ function GroupModal({
     event.preventDefault()
     if (saving) return
     if (!form.name.trim()) {
+      setModalTab('basic')
       setError('请填写模型组名称')
       return
     }
     if (form.members.length === 0) {
+      setModalTab('basic')
       setError('请至少添加一个成员模型')
       return
     }
@@ -1900,242 +1892,317 @@ function GroupModal({
     }
   }
 
+  const resilienceSummary = [
+    `超时 ${form.timeoutMs}ms`,
+    `重试 ${form.retries} 次`,
+    form.cbEnabled ? '熔断已开' : '熔断关',
+    form.hcEnabled ? '主动检查开' : '被动检查'
+  ].join(' · ')
+
   return (
     <Modal
       open={open}
       onClose={() => {
         if (!saving) onClose()
       }}
-      size="2xl"
+      size="xl"
       title={editing ? '编辑模型组' : '添加模型组'}
-      description="模型组名直接作为对外模型 ID。成员可以是任意已启用的真实模型（可来自不同供应商），无需先发布为对外单模型；组名可与对外模型同名（同名时模型组优先，同名单模型被覆盖），但不能与别名重名。"
+      description="将多个供应商的真实模型组合为一个高可用对外模型 ID，支持优先级、权重随机与轮询调度。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <Layers className="h-4 w-4" />
         </span>
       }
+      footer={
+        <>
+          <div className="mr-auto flex items-center gap-2">
+            <Switch checked={form.enabled} onChange={(next) => patch({ enabled: next })} label="启用模型组" />
+            <span className="text-xs font-medium text-ink-2">{form.enabled ? '启用模型组' : '已停用'}</span>
+          </div>
+          <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button
+            type="submit"
+            form="model-group-form"
+            variant="primary"
+            size="sm"
+            loading={saving}
+            disabled={!form.name.trim() || form.members.length === 0}
+          >
+            {editing ? '保存修改' : '创建模型组'}
+          </Button>
+        </>
+      }
     >
-      <form onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required hint="中文、字母或数字开头，可含中文、字母、数字、空格与 . _ - / ( ) [ ] @ +，≤ 80 字符，不能含冒号、连续空格或以空格结尾；可与对外模型同名（同名时模型组优先），不能与别名重名">
-            <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
-          </Field>
-          <Field label="策略" htmlFor="mg-strategy" required hint={form.strategy === 'priority' ? '按优先级数字从小到大依次尝试，同优先级按权重降序' : form.strategy === 'weighted' ? '每次请求在可用成员中按权重随机选择，失败后从剩余成员按权重继续' : '按配置顺序轮流选择成员（可在下方配置等权或按权重轮询）'}>
-            <Select id="mg-strategy" value={form.strategy} onChange={(event) => patch({ strategy: event.target.value as ModelGroupStrategy })}>
-              <option value="priority">优先级（priority）</option>
-              <option value="weighted">权重随机（weighted）</option>
-              <option value="round_robin">轮询（round_robin）</option>
-            </Select>
-          </Field>
-        </div>
+      <form id="model-group-form" onSubmit={submit} className="space-y-4">
+        <Tabs<'basic' | 'resilience'>
+          value={modalTab}
+          onChange={setModalTab}
+          options={[
+            { value: 'basic', label: '基础与成员', icon: <Layers className="h-3.5 w-3.5" />, count: form.members.length },
+            { value: 'resilience', label: '容错与监控', icon: <ShieldCheck className="h-3.5 w-3.5" /> }
+          ]}
+          extra={modalTab === 'resilience' ? resilienceSummary : `策略：${STRATEGY_LABEL[form.strategy]}`}
+        />
 
-        <Field label="描述（可选）" htmlFor="mg-desc">
-          <Input id="mg-desc" value={form.description} onChange={(event) => patch({ description: event.target.value })} placeholder="例如：主力 DeepSeek，备用 GLM / Qwen，限流或故障时自动切换" maxLength={500} />
-        </Field>
+        {modalTab === 'basic' && (
+          <div className="space-y-4">
+            <div className="grid gap-3.5 sm:grid-cols-2">
+              <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required>
+                <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
+              </Field>
+              <Field
+                label="调度策略"
+                htmlFor="mg-strategy"
+                required
+                hint={
+                  form.strategy === 'priority'
+                    ? '按优先级从小到大依次尝试'
+                    : form.strategy === 'weighted'
+                      ? '按权重随机分配，失败自动切下一个'
+                      : '按顺序或权重平滑轮流分配'
+                }
+              >
+                <Select id="mg-strategy" value={form.strategy} onChange={(event) => patch({ strategy: event.target.value as ModelGroupStrategy })}>
+                  <option value="priority">优先级（priority）</option>
+                  <option value="weighted">权重随机（weighted）</option>
+                  <option value="round_robin">轮询（round_robin）</option>
+                </Select>
+              </Field>
+            </div>
 
-        {form.strategy === 'round_robin' && (
-          <div className="rounded-xl border border-line bg-surface-2/50 p-3.5">
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-ink">
-              <Clock className="h-3.5 w-3.5 text-brand" />
-              轮询配置
+            <Field label="描述（可选）" htmlFor="mg-desc">
+              <Input
+                id="mg-desc"
+                value={form.description}
+                onChange={(event) => patch({ description: event.target.value })}
+                placeholder="例如：主力 DeepSeek，备用 GLM / Qwen，限流时自动切换"
+                maxLength={500}
+              />
+            </Field>
+
+            {form.strategy === 'round_robin' && (
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 rounded-xl border border-line bg-surface-2/50 px-4 py-3">
+                <label className="inline-flex items-center gap-2 text-[13px] text-ink-2">
+                  <Switch checked={form.roundRobinEnabled} onChange={(next) => patch({ roundRobinEnabled: next })} label="启用轮询" />
+                  启用轮询（关闭后回退优先级）
+                </label>
+                <label className="inline-flex items-center gap-2 text-[13px] text-ink-2">
+                  <Switch
+                    checked={form.roundRobinWeighted}
+                    onChange={(next) => patch({ roundRobinWeighted: next })}
+                    disabled={!form.roundRobinEnabled}
+                    label="按权重轮询"
+                  />
+                  按权重平滑轮询
+                </label>
+              </div>
+            )}
+
+            {/* Members */}
+            <div className="space-y-3 rounded-xl border border-line bg-surface-2/40 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                    <ShieldCheck className="h-4 w-4 text-ok" />
+                    成员模型（{form.members.length}）
+                  </div>
+                  <div className="mt-0.5 text-xs text-ink-3">优先级 1–100（越小越优先）· 权重 1–100 · 最多 20 个成员</div>
+                </div>
+                <div className="flex min-w-0 items-center gap-2">
+                  <Select
+                    value={pickModel}
+                    onChange={(event) => setPickModel(event.target.value)}
+                    disabled={addableModels.length === 0}
+                    aria-label="选择要添加的模型"
+                    selectSize="sm"
+                    className="max-w-[260px]"
+                  >
+                    {addableModels.length === 0 && <option value="">没有可添加的模型</option>}
+                    {addableModels.map((model) => (
+                      <option key={model.qualified} value={model.qualified}>
+                        {model.providerName} · {model.id}
+                      </option>
+                    ))}
+                  </Select>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    onClick={addMember}
+                    disabled={addableModels.length === 0 || form.members.length >= 20}
+                  >
+                    添加成员
+                  </Button>
+                </div>
+              </div>
+
+              {form.members.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-line px-4 py-6 text-center text-xs text-ink-3">
+                  请从右上角选择已启用的真实模型并添加；建议至少配置 2 个不同供应商的模型。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {form.members.map((member, index) => (
+                    <div key={`${member.id || 'new'}-${index}`} className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2.5">
+                      <Select
+                        value={member.model}
+                        onChange={(event) => updateMember(index, { model: event.target.value })}
+                        aria-label={`成员 ${index + 1} 模型`}
+                        selectSize="sm"
+                        wrapperClassName="min-w-[200px] flex-1"
+                      >
+                        {!models.some((model) => model.qualified === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
+                        {models.map((model) => (
+                          <option key={model.qualified} value={model.qualified} disabled={usedModels.has(model.qualified) && model.qualified !== member.model}>
+                            {model.providerName} · {model.id}
+                          </option>
+                        ))}
+                      </Select>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11.5px] text-ink-3">优先级</span>
+                        <Input
+                          id={`mg-member-priority-${index}`}
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={member.priority}
+                          onChange={(event) => updateMember(index, { priority: event.target.value })}
+                          inputSize="sm"
+                          className="w-16 font-mono"
+                          aria-label={`成员 ${index + 1} 优先级`}
+                        />
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11.5px] text-ink-3">权重</span>
+                        <Input
+                          id={`mg-member-weight-${index}`}
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={member.weight}
+                          onChange={(event) => updateMember(index, { weight: event.target.value })}
+                          inputSize="sm"
+                          className="w-16 font-mono"
+                          aria-label={`成员 ${index + 1} 权重`}
+                        />
+                      </div>
+                      <Switch checked={member.enabled} onChange={(next) => updateMember(index, { enabled: next })} label={`启用成员 ${index + 1}`} />
+                      <Button
+                        type="button"
+                        variant="danger-ghost"
+                        size="icon-sm"
+                        icon={<Trash2 className="h-3.5 w-3.5" />}
+                        onClick={() => removeMember(index)}
+                        title="移除成员"
+                        aria-label={`移除成员 ${index + 1}`}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
-              <label className="inline-flex items-center gap-2 text-[13px] text-ink-2">
-                <Switch checked={form.roundRobinEnabled} onChange={(next) => patch({ roundRobinEnabled: next })} label="启用轮询" />
-                启用轮询（关闭后回退为优先级顺序）
-              </label>
-              <label className="inline-flex items-center gap-2 text-[13px] text-ink-2">
-                <Switch checked={form.roundRobinWeighted} onChange={(next) => patch({ roundRobinWeighted: next })} disabled={!form.roundRobinEnabled} label="按权重轮询" />
-                按权重平滑轮询（否则按配置顺序等权轮询）
-              </label>
-            </div>
+
+            <Disclosure title="名称与优先级规则">
+              模型组名称支持中文、字母、数字、单个空格与 <code className="font-mono">. _ - / ( ) [ ] @ +</code>（≤ 80 字符，不含冒号）。可与对外单模型同名（同名时模型组优先），不能与别名重名。成员直接引用已启用的真实模型，无需先发布为对外单模型。
+            </Disclosure>
           </div>
         )}
 
-        <div className="rounded-xl border border-line bg-surface-2/40 p-3.5">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                <ShieldCheck className="h-3.5 w-3.5 text-ok" />
-                成员模型（{form.members.length}）
-              </div>
-              <div className="mt-0.5 text-[11px] text-ink-3">优先级 1-100（越小越先尝试）；权重 1-100；最多 20 个成员。</div>
+        {modalTab === 'resilience' && (
+          <div className="space-y-4">
+            <div className="grid gap-3.5 sm:grid-cols-3">
+              <Field label="单次尝试超时（ms）" htmlFor="mg-timeout" required hint="1000–180000">
+                <Input id="mg-timeout" type="number" min={1000} max={180000} step={500} value={form.timeoutMs} onChange={(event) => patch({ timeoutMs: event.target.value })} className="font-mono" />
+              </Field>
+              <Field label="同成员重试次数" htmlFor="mg-retries" required hint="0–5 次">
+                <Input id="mg-retries" type="number" min={0} max={5} value={form.retries} onChange={(event) => patch({ retries: event.target.value })} className="font-mono" />
+              </Field>
+              <Field label="重试退避基数（ms）" htmlFor="mg-backoff" required hint="0–5000，按次递增">
+                <Input id="mg-backoff" type="number" min={0} max={5000} step={100} value={form.retryBackoffMs} onChange={(event) => patch({ retryBackoffMs: event.target.value })} className="font-mono" />
+              </Field>
             </div>
-            <div className="flex min-w-0 items-center gap-2">
-              <Select value={pickModel} onChange={(event) => setPickModel(event.target.value)} disabled={addableModels.length === 0} aria-label="选择要添加的模型" className="max-w-[280px]">
-                {addableModels.length === 0 && <option value="">没有可添加的模型</option>}
-                {addableModels.map((model) => (
-                  <option key={model.qualified} value={model.qualified}>
-                    {model.providerName} · {model.id}
-                  </option>
-                ))}
-              </Select>
-              <Button type="button" variant="secondary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={addMember} disabled={addableModels.length === 0 || form.members.length >= 20}>
-                添加成员
-              </Button>
-            </div>
-          </div>
 
-          {form.members.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-line px-3 py-5 text-center text-xs text-ink-3">
-              还没有成员。请从上方选择已启用的真实模型并点击「添加成员」；至少添加 1 个，建议配置 2 个以上来自不同供应商的模型。
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {form.members.map((member, index) => (
-                <div key={`${member.id || 'new'}-${index}`} className="rounded-xl border border-line bg-surface px-3 py-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Select value={member.model} onChange={(event) => updateMember(index, { model: event.target.value })} aria-label={`成员 ${index + 1} 模型`} className="min-w-[220px] flex-1">
-                      {!models.some((model) => model.qualified === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
-                      {models.map((model) => (
-                        <option key={model.qualified} value={model.qualified} disabled={usedModels.has(model.qualified) && model.qualified !== member.model}>
-                          {model.providerName} · {model.id}
-                        </option>
-                      ))}
-                    </Select>
-                    <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-2">
-                      <Switch checked={member.enabled} onChange={(next) => updateMember(index, { enabled: next })} label={`启用成员 ${index + 1}`} />
-                      启用
-                    </label>
-                    <Button type="button" variant="danger-ghost" size="icon-sm" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => removeMember(index)} title="移除成员" aria-label={`移除成员 ${index + 1}`} />
-                  </div>
-                  <div className="mt-2 grid grid-cols-2 gap-2.5 sm:max-w-sm">
-                    <Field label="优先级" htmlFor={`mg-member-priority-${index}`} hint="1 最高，100 最低">
-                      <Input
-                        id={`mg-member-priority-${index}`}
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={member.priority}
-                        onChange={(event) => updateMember(index, { priority: event.target.value })}
-                        inputSize="sm"
-                        className="font-mono"
-                      />
-                    </Field>
-                    <Field label="权重" htmlFor={`mg-member-weight-${index}`} hint="weighted / 加权轮询使用">
-                      <Input
-                        id={`mg-member-weight-${index}`}
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={member.weight}
-                        onChange={(event) => updateMember(index, { weight: event.target.value })}
-                        inputSize="sm"
-                        className="font-mono"
-                      />
-                    </Field>
-                  </div>
+            <div className="grid gap-4 rounded-xl border border-line bg-surface-2/40 p-4 lg:grid-cols-2">
+              <div>
+                <div className="mb-2 text-xs font-semibold text-ink">可重试错误</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {RETRY_OPTIONS.map((option) => (
+                    <ReasonCheckbox key={option.value} checked={form.retryOn.includes(option.value)} onChange={() => toggleReason('retryOn', option.value)} label={option.label} />
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="单次尝试超时（毫秒）" htmlFor="mg-timeout" required hint="1000-180000">
-            <Input id="mg-timeout" type="number" min={1000} max={180000} step={500} value={form.timeoutMs} onChange={(event) => patch({ timeoutMs: event.target.value })} className="font-mono" />
-          </Field>
-          <Field label="同成员重试次数" htmlFor="mg-retries" required hint="0-5">
-            <Input id="mg-retries" type="number" min={0} max={5} value={form.retries} onChange={(event) => patch({ retries: event.target.value })} className="font-mono" />
-          </Field>
-          <Field label="重试退避基数（毫秒）" htmlFor="mg-backoff" required hint="0-5000，按尝试次数递增">
-            <Input id="mg-backoff" type="number" min={0} max={5000} step={100} value={form.retryBackoffMs} onChange={(event) => patch({ retryBackoffMs: event.target.value })} className="font-mono" />
-          </Field>
-        </div>
-
-        <div className="grid gap-3 rounded-xl border border-line bg-surface-2/40 p-3.5 lg:grid-cols-2">
-          <div>
-            <div className="mb-2 text-xs font-semibold text-ink">可重试原因</div>
-            <div className="flex flex-wrap gap-1.5">
-              {RETRY_OPTIONS.map((option) => (
-                <ReasonCheckbox key={option.value} checked={form.retryOn.includes(option.value)} onChange={() => toggleReason('retryOn', option.value)} label={option.label} />
-              ))}
-            </div>
-          </div>
-          <div>
-            <div className="mb-2 text-xs font-semibold text-ink">故障转移触发原因</div>
-            <div className="flex flex-wrap gap-1.5">
-              {FAILOVER_OPTIONS.map((option) => (
-                <ReasonCheckbox key={option.value} checked={form.failoverOn.includes(option.value)} onChange={() => toggleReason('failoverOn', option.value)} label={option.label} />
-              ))}
-            </div>
-            <div className="mt-2 text-[11px] leading-relaxed text-ink-3">400 / 413 / 422 属于请求本身错误，始终不重试、不切换、不计熔断。</div>
-          </div>
-        </div>
-
-        <div className="grid gap-3 lg:grid-cols-2">
-          <div className="rounded-xl border border-line bg-surface-2/40 p-3.5">
-            <div className="mb-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                <Zap className="h-3.5 w-3.5 text-warn" />
-                熔断器
               </div>
-              <Switch checked={form.cbEnabled} onChange={(next) => patch({ cbEnabled: next })} label="启用熔断器" />
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <Field label="失败阈值" htmlFor="mg-cb-threshold" hint="1-20 次">
-                <Input id="mg-cb-threshold" type="number" min={1} max={20} value={form.cbThreshold} onChange={(event) => patch({ cbThreshold: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="统计窗口（毫秒）" htmlFor="mg-cb-window" hint="1000-600000">
-                <Input id="mg-cb-window" type="number" min={1000} max={600000} step={1000} value={form.cbWindow} onChange={(event) => patch({ cbWindow: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="冷却时间（毫秒）" htmlFor="mg-cb-cooldown" hint="500-600000">
-                <Input id="mg-cb-cooldown" type="number" min={500} max={600000} step={500} value={form.cbCooldown} onChange={(event) => patch({ cbCooldown: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="半开探测并发数" htmlFor="mg-cb-halfopen" hint="1-10">
-                <Input id="mg-cb-halfopen" type="number" min={1} max={10} value={form.cbHalfOpen} onChange={(event) => patch({ cbHalfOpen: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-line bg-surface-2/40 p-3.5">
-            <div className="mb-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                <Activity className="h-3.5 w-3.5 text-info" />
-                主动健康检查
+              <div>
+                <div className="mb-2 text-xs font-semibold text-ink">故障转移触发错误</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {FAILOVER_OPTIONS.map((option) => (
+                    <ReasonCheckbox key={option.value} checked={form.failoverOn.includes(option.value)} onChange={() => toggleReason('failoverOn', option.value)} label={option.label} />
+                  ))}
+                </div>
+                <div className="mt-2 text-xs text-ink-3">400 / 413 / 422 属请求错误，永不重试、不切换、不熔断。</div>
               </div>
-              <Switch checked={form.hcEnabled} onChange={(next) => patch({ hcEnabled: next })} label="启用主动健康检查" />
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <Field label="检查间隔（毫秒）" htmlFor="mg-hc-interval" hint={`最小 ${minHealthIntervalMs}`}>
-                <Input id="mg-hc-interval" type="number" min={minHealthIntervalMs} max={3600000} step={1000} value={form.hcInterval} onChange={(event) => patch({ hcInterval: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="探测超时（毫秒）" htmlFor="mg-hc-timeout" hint="500-60000">
-                <Input id="mg-hc-timeout" type="number" min={500} max={60000} step={500} value={form.hcTimeout} onChange={(event) => patch({ hcTimeout: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="连续失败阈值" htmlFor="mg-hc-threshold" hint="1-10 次">
-                <Input id="mg-hc-threshold" type="number" min={1} max={10} value={form.hcThreshold} onChange={(event) => patch({ hcThreshold: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
-              </Field>
-              <Field label="探测提示词" htmlFor="mg-hc-prompt" hint="max_tokens=1 的极小请求">
-                <Input id="mg-hc-prompt" value={form.hcPrompt} onChange={(event) => patch({ hcPrompt: event.target.value })} disabled={!form.hcEnabled} maxLength={200} inputSize="sm" />
-              </Field>
-            </div>
-            <div className="mt-2 text-[11px] leading-relaxed text-ink-3">主动探测会对每个成员发起一次 max_tokens=1 的对话请求并消耗少量 Token；默认关闭，仅靠真实请求与熔断被动判断健康。</div>
-          </div>
-        </div>
 
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-          <div>
-            <div className="text-[13px] font-medium text-ink">启用模型组</div>
-            <div className="mt-0.5 text-[11px] text-ink-3">停用后从 /v1/models 与请求解析中移除，配置和监控计数保留。</div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-line bg-surface-2/40 p-4">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                    <Zap className="h-4 w-4 text-warn" />
+                    熔断器
+                  </div>
+                  <Switch checked={form.cbEnabled} onChange={(next) => patch({ cbEnabled: next })} label="启用熔断器" />
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="失败阈值" htmlFor="mg-cb-threshold" hint="1–20 次">
+                    <Input id="mg-cb-threshold" type="number" min={1} max={20} value={form.cbThreshold} onChange={(event) => patch({ cbThreshold: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="统计窗口（ms）" htmlFor="mg-cb-window" hint="1000–600000">
+                    <Input id="mg-cb-window" type="number" min={1000} max={600000} step={1000} value={form.cbWindow} onChange={(event) => patch({ cbWindow: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="冷却时间（ms）" htmlFor="mg-cb-cooldown" hint="500–600000">
+                    <Input id="mg-cb-cooldown" type="number" min={500} max={600000} step={500} value={form.cbCooldown} onChange={(event) => patch({ cbCooldown: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="半开探测并发" htmlFor="mg-cb-halfopen" hint="1–10">
+                    <Input id="mg-cb-halfopen" type="number" min={1} max={10} value={form.cbHalfOpen} onChange={(event) => patch({ cbHalfOpen: event.target.value })} disabled={!form.cbEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-surface-2/40 p-4">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                    <Activity className="h-4 w-4 text-info" />
+                    主动健康检查
+                  </div>
+                  <Switch checked={form.hcEnabled} onChange={(next) => patch({ hcEnabled: next })} label="启用主动健康检查" />
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="检查间隔（ms）" htmlFor="mg-hc-interval" hint={`最小 ${minHealthIntervalMs}`}>
+                    <Input id="mg-hc-interval" type="number" min={minHealthIntervalMs} max={3600000} step={1000} value={form.hcInterval} onChange={(event) => patch({ hcInterval: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="探测超时（ms）" htmlFor="mg-hc-timeout" hint="500–60000">
+                    <Input id="mg-hc-timeout" type="number" min={500} max={60000} step={500} value={form.hcTimeout} onChange={(event) => patch({ hcTimeout: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="连续失败阈值" htmlFor="mg-hc-threshold" hint="1–10 次">
+                    <Input id="mg-hc-threshold" type="number" min={1} max={10} value={form.hcThreshold} onChange={(event) => patch({ hcThreshold: event.target.value })} disabled={!form.hcEnabled} inputSize="sm" className="font-mono" />
+                  </Field>
+                  <Field label="探测提示词" htmlFor="mg-hc-prompt" hint="max_tokens=1">
+                    <Input id="mg-hc-prompt" value={form.hcPrompt} onChange={(event) => patch({ hcPrompt: event.target.value })} disabled={!form.hcEnabled} maxLength={200} inputSize="sm" />
+                  </Field>
+                </div>
+                <p className="mt-2 text-xs text-ink-3">默认关闭，仅通过真实请求被动熔断；开启后会定时发送极小探测请求。</p>
+              </div>
+            </div>
           </div>
-          <Switch checked={form.enabled} onChange={(next) => patch({ enabled: next })} label="启用模型组" />
-        </div>
+        )}
 
         {error && (
           <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>
             {error}
           </Notice>
         )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button type="submit" variant="primary" size="sm" loading={saving} disabled={!form.name.trim() || form.members.length === 0}>
-            {editing ? '保存修改' : '创建模型组'}
-          </Button>
-        </div>
       </form>
     </Modal>
   )

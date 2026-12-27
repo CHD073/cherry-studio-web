@@ -27,18 +27,23 @@ import {
   Card,
   ConfirmModal,
   CopyButton,
+  Disclosure,
   Dot,
   EmptyState,
   Input,
   MenuIconTrigger,
   PageHeader,
-  Spinner,
+  PageState,
+  StatCard,
+  Tabs,
   useToast
 } from '../components/ui'
 import { McpGatewayCard } from './mcp/McpGatewayCard'
 import { WebToolsCard } from './mcp/WebToolsCard'
 import { McpServerDrawer, type McpDrawerTab } from './mcp/McpServerDrawer'
 import { McpServerModal } from './mcp/McpServerModal'
+
+type McpTab = 'servers' | 'gateway' | 'web-tools'
 
 const STATUS_META: Record<McpServerView['status'], { label: string; tone: 'ok' | 'brand' | 'err' | 'neutral' }> = {
   connected: { label: '已连接', tone: 'ok' },
@@ -67,6 +72,7 @@ function templateToInput(template: McpTemplate): McpServerInput {
 
 export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
   const { toast } = useToast()
+  const [tab, setTab] = useState<McpTab>('servers')
   const [servers, setServers] = useState<McpServerView[]>([])
   const [templates, setTemplates] = useState<McpTemplate[]>([])
   const [loading, setLoading] = useState(true)
@@ -171,14 +177,15 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
     setModalOpen(true)
   }
 
-  const openDetail = (server: McpServerView, tab?: McpDrawerTab) => {
-    setDetailTab(tab)
+  const openDetail = (server: McpServerView, nextTab?: McpDrawerTab) => {
+    setDetailTab(nextTab)
     setDetailId(server.id)
   }
 
   const handleCreated = (server: McpServerView) => {
     setServers((prev) => [...prev, server])
     closeModal()
+    setTab('servers')
     toast(`已添加「${server.name}」，正在连接…`, 'info')
     void connectServer(server)
   }
@@ -198,6 +205,7 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
   const handleImported = (created: McpServerView[], errors: string[]) => {
     setServers((prev) => [...prev, ...created])
     closeModal()
+    setTab('servers')
     if (errors.length > 0) {
       toast(`已导入 ${created.length} 个服务器，${errors.length} 个失败：${errors[0]}`, 'error')
     } else {
@@ -257,15 +265,19 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
   return (
     <div>
       <PageHeader
-        title="MCP 服务器"
-        description="连接 Model Context Protocol 服务器，集中查看并调试它们提供的工具、资源与 Prompt，并通过聚合网关把全部工具提供给本地 Agent。支持 stdio 本地进程、SSE 与 Streamable HTTP。"
+        eyebrow="能力与工具"
+        title="MCP 与联网工具"
+        description="管理本地与远程 MCP 服务器，统一聚合为 /mcp 端点，并配置内置网页搜索与抓取工具。"
         actions={
           <>
             <Button
               variant="ghost"
               size="sm"
               icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />}
-              onClick={() => void load()}
+              onClick={() => {
+                void load()
+                setGatewayRefresh((prev) => prev + 1)
+              }}
               disabled={loading}
             >
               刷新
@@ -278,137 +290,149 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
       />
 
       {loading && servers.length === 0 ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-20">
-          <Spinner className="h-6 w-6 text-brand" />
-          <div className="text-sm text-ink-2">正在载入 MCP 服务器与模板…</div>
-        </Card>
+        <PageState kind="loading" message="正在载入 MCP 服务器与模板…" />
       ) : loadError && servers.length === 0 ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
-            <CircleAlert className="h-6 w-6" />
-          </span>
-          <div className="text-base font-semibold text-ink">加载失败</div>
-          <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{loadError}</div>
-          <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()}>
-            重试
-          </Button>
-        </Card>
+        <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : (
         <div className="space-y-5">
-          <McpGatewayCard servers={servers} onOpenGateway={onOpenGateway} refreshKey={gatewayRefresh} />
-          <WebToolsCard onChanged={() => setGatewayRefresh((prev) => prev + 1)} />
+          <Tabs<McpTab>
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'servers', label: 'MCP 服务器', icon: <Plug className="h-3.5 w-3.5" />, count: servers.length },
+              { value: 'gateway', label: '聚合网关 (/mcp)', icon: <Globe className="h-3.5 w-3.5" /> },
+              { value: 'web-tools', label: '内置联网工具', icon: <Wrench className="h-3.5 w-3.5" /> }
+            ]}
+            extra={
+              tab === 'servers'
+                ? `${connectedCount}/${servers.length} 已连接 · ${toolCount} 个工具`
+                : tab === 'gateway'
+                  ? '统一 Streamable HTTP 入口'
+                  : 'web_search / web_fetch 无需额外安装'
+            }
+          />
 
-          {servers.length > 0 && (
-            <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-              <SummaryTile icon={<Boxes className="h-4 w-4" />} label="MCP 服务器" value={String(servers.length)} hint="已添加的服务器总数" />
-              <SummaryTile
-                icon={<Plug className="h-4 w-4" />}
-                label="已连接"
-                value={String(connectedCount)}
-                hint={connectedCount === servers.length ? '全部连接正常' : `${servers.length - connectedCount} 个未连接或异常`}
-                tone={connectedCount > 0 ? 'ok' : 'neutral'}
-              />
-              <SummaryTile icon={<Wrench className="h-4 w-4" />} label="可用工具" value={String(toolCount)} hint="来自已连接的服务器" />
-              <SummaryTile icon={<Layers className="h-4 w-4" />} label="资源与 Prompt" value={String(assetCount)} hint="可在详情中读取与调试" />
+          {tab === 'servers' && (
+            <div className="space-y-5">
+              {servers.length > 0 && (
+                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+                  <StatCard icon={<Boxes className="h-4 w-4" />} label="MCP 服务器" value={String(servers.length)} unit="个" hint="支持 stdio / SSE / HTTP" />
+                  <StatCard
+                    icon={<Plug className="h-4 w-4" />}
+                    label="已连接"
+                    value={String(connectedCount)}
+                    unit={`/ ${servers.length}`}
+                    hint={connectedCount === servers.length ? '全部连接正常' : `${servers.length - connectedCount} 个未连接或异常`}
+                    tone={connectedCount > 0 ? 'ok' : 'neutral'}
+                  />
+                  <StatCard icon={<Wrench className="h-4 w-4" />} label="可用工具" value={String(toolCount)} unit="个" hint="来自已连接服务器" tone="brand" />
+                  <StatCard icon={<Layers className="h-4 w-4" />} label="资源与 Prompt" value={String(assetCount)} unit="项" hint="可在详情中调试" tone="info" />
+                </div>
+              )}
+
+              {servers.length === 0 ? (
+                <Card padded={false} className="overflow-hidden">
+                  <div className="border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
+                    <EmptyState
+                      className="border-0 bg-transparent py-0"
+                      icon={<Plug className="h-6 w-6" />}
+                      title="还没有 MCP 服务器"
+                      description="添加 MCP 服务器来扩展模型能力：操作文件、查询数据库或接入外部工具。也可以先添加离线可用的演示服务器体验。"
+                    >
+                      <Button variant="primary" icon={<Sparkles className="h-4 w-4" />} onClick={handleQuickDemo} loading={addingDemo}>
+                        一键添加演示服务器
+                      </Button>
+                      <Button variant="secondary" icon={<Plus className="h-4 w-4" />} onClick={openAdd}>
+                        浏览模板与导入
+                      </Button>
+                    </EmptyState>
+                  </div>
+                  {templates.length > 0 && (
+                    <div className="px-6 py-5 sm:px-10">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-ink-2">
+                          <Sparkles className="h-3.5 w-3.5 text-brand" /> 内置模板
+                        </span>
+                        <span className="hidden sm:inline">·</span>
+                        <span>支持一键配置 Filesystem、Memory、GitHub、Playwright，或导入 mcpServers JSON</span>
+                      </div>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {templates.slice(0, 8).map((template) => (
+                          <span
+                            key={template.key}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-2/60 px-2.5 py-1.5 text-xs text-ink-2"
+                          >
+                            {template.transport === 'stdio' ? <Terminal className="h-3 w-3 text-ink-3" /> : <Globe className="h-3 w-3 text-ink-3" />}
+                            {template.name}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </Card>
+              ) : (
+                <>
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="relative sm:w-80">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-3" />
+                      <Input
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        placeholder="搜索名称、命令或地址…"
+                        className="pl-9"
+                        aria-label="搜索 MCP 服务器"
+                      />
+                    </div>
+                    <div className="text-xs text-ink-3">
+                      显示 {filteredServers.length} / {servers.length} 个服务器
+                    </div>
+                  </div>
+
+                  {filteredServers.length === 0 ? (
+                    <Card>
+                      <EmptyState
+                        compact
+                        className="border-0 bg-transparent py-6"
+                        icon={<Search className="h-5 w-5" />}
+                        title={`没有匹配「${search}」的服务器`}
+                        description="试试搜索其他关键字，或清除搜索条件查看全部服务器。"
+                      >
+                        <Button variant="secondary" size="sm" onClick={() => setSearch('')}>
+                          清除搜索
+                        </Button>
+                      </EmptyState>
+                    </Card>
+                  ) : (
+                    <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
+                      {filteredServers.map((server) => (
+                        <ServerCard
+                          key={server.id}
+                          server={server}
+                          busy={busyIds.has(server.id)}
+                          onConnect={() => handleConnect(server)}
+                          onDisconnect={() => void handleDisconnect(server)}
+                          onDetail={(drawerTab) => openDetail(server, drawerTab)}
+                          onEdit={() => openEdit(server)}
+                          onDelete={() => setDeleteTarget(server)}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  <Disclosure title="安全运行说明">
+                    MCP 服务器以本机当前用户权限运行，请仅添加可信来源的服务器。stdio 类型会在本机启动子进程，环境变量与请求头均加密保存在本机 data 目录。
+                  </Disclosure>
+                </>
+              )}
             </div>
           )}
 
-          {servers.length === 0 ? (
-            <Card padded={false} className="overflow-hidden">
-              <div className="grid-dots border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
-                <EmptyState
-                  className="border-0 bg-transparent py-0"
-                  icon={<Plug className="h-6 w-6" />}
-                  title="还没有 MCP 服务器"
-                  description="添加一个 MCP 服务器来扩展模型能力：读取文件、搜索网页、操作数据库或调用自定义工具。可以先从离线可用的演示服务器开始体验。"
-                >
-                  <Button variant="primary" icon={<Sparkles className="h-4 w-4" />} onClick={handleQuickDemo} loading={addingDemo}>
-                    一键添加演示服务器
-                  </Button>
-                  <Button variant="secondary" icon={<Plus className="h-4 w-4" />} onClick={openAdd}>
-                    浏览模板与导入
-                  </Button>
-                </EmptyState>
-              </div>
-              {templates.length > 0 && (
-                <div className="px-6 py-5 sm:px-10">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-ink-2">
-                      <Sparkles className="h-3.5 w-3.5 text-brand" /> 内置模板
-                    </span>
-                    <span className="hidden sm:inline">·</span>
-                    <span>包含内置演示服务器、Filesystem、Memory、GitHub、Playwright 等，也可以导入 mcpServers JSON</span>
-                  </div>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {templates.slice(0, 8).map((template) => (
-                      <span
-                        key={template.key}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-2/60 px-2.5 py-1.5 text-xs text-ink-2"
-                      >
-                        {template.transport === 'stdio' ? <Terminal className="h-3 w-3 text-ink-3" /> : <Globe className="h-3 w-3 text-ink-3" />}
-                        {template.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </Card>
-          ) : (
-            <>
-              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="relative sm:w-80">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-3" />
-                  <Input
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    placeholder="搜索名称、命令或地址…"
-                    className="pl-9"
-                    aria-label="搜索 MCP 服务器"
-                  />
-                </div>
-                <div className="text-xs text-ink-3">
-                  共 {servers.length} 个服务器{connectedCount > 0 ? `，${connectedCount} 个已连接` : ''}
-                </div>
-              </div>
+          {tab === 'gateway' && (
+            <McpGatewayCard servers={servers} onOpenKeys={onOpenGateway} refreshKey={gatewayRefresh} />
+          )}
 
-              {filteredServers.length === 0 ? (
-                <Card>
-                  <EmptyState
-                    compact
-                    className="border-0 bg-transparent py-6"
-                    icon={<Search className="h-5 w-5" />}
-                    title={`没有匹配「${search}」的服务器`}
-                    description="试试搜索其他关键字，或清除搜索条件查看全部服务器。"
-                  >
-                    <Button variant="secondary" size="sm" onClick={() => setSearch('')}>
-                      清除搜索
-                    </Button>
-                  </EmptyState>
-                </Card>
-              ) : (
-                <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
-                  {filteredServers.map((server) => (
-                    <ServerCard
-                      key={server.id}
-                      server={server}
-                      busy={busyIds.has(server.id)}
-                      onConnect={() => handleConnect(server)}
-                      onDisconnect={() => void handleDisconnect(server)}
-                      onDetail={(tab) => openDetail(server, tab)}
-                      onEdit={() => openEdit(server)}
-                      onDelete={() => setDeleteTarget(server)}
-                    />
-                  ))}
-                </div>
-              )}
-
-              <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
-                <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>
-                  MCP 服务器以你的本机权限运行。请只添加可信来源的服务器；stdio 类型的服务器会在本机启动子进程，环境变量与请求头仅加密保存在本机 data 目录中。
-                </span>
-              </div>
-            </>
+          {tab === 'web-tools' && (
+            <WebToolsCard onChanged={() => setGatewayRefresh((prev) => prev + 1)} />
           )}
         </div>
       )}
@@ -457,37 +481,6 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
 }
 
 // ---------------------------------------------------------------------------
-// Summary tile
-// ---------------------------------------------------------------------------
-
-function SummaryTile({
-  icon,
-  label,
-  value,
-  hint,
-  tone = 'neutral'
-}: {
-  icon: React.ReactNode
-  label: string
-  value: string
-  hint: string
-  tone?: 'ok' | 'neutral'
-}) {
-  return (
-    <div className="rounded-2xl border border-line bg-surface px-4 py-3.5 shadow-card">
-      <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-ink-3">
-        <span className={tone === 'ok' ? 'text-ok' : 'text-ink-3'}>{icon}</span>
-        {label}
-      </div>
-      <div className="mt-1.5 flex items-baseline gap-2">
-        <span className="text-xl font-semibold tracking-tight text-ink">{value}</span>
-        <span className="truncate text-[11px] text-ink-3">{hint}</span>
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
 // Server card
 // ---------------------------------------------------------------------------
 
@@ -522,11 +515,11 @@ function ServerCard({
         <div className="flex items-start gap-3">
           <span
             className={cn(
-              'flex h-11 w-11 shrink-0 items-center justify-center rounded-xl shadow-xs',
+              'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl shadow-xs',
               server.transport === 'stdio' ? 'bg-[#1f2937] text-white dark:bg-[#e7e5e4] dark:text-[#1c1917]' : 'bg-info-soft text-info'
             )}
           >
-            {server.transport === 'stdio' ? <Terminal className="h-5 w-5" /> : <Globe className="h-5 w-5" />}
+            {server.transport === 'stdio' ? <Terminal className="h-4.5 w-4.5" /> : <Globe className="h-4.5 w-4.5" />}
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -535,7 +528,7 @@ function ServerCard({
                 {meta.label}
               </Badge>
             </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
               <span>{transportLabel(server.transport)}</span>
               {server.serverInfo?.name && (
                 <>
@@ -544,6 +537,12 @@ function ServerCard({
                     {server.serverInfo.title || server.serverInfo.name}
                     {server.serverInfo.version ? ` v${server.serverInfo.version}` : ''}
                   </span>
+                </>
+              )}
+              {credentialCount > 0 && (
+                <>
+                  <span className="opacity-50">·</span>
+                  <span>{credentialCount} 个{server.transport === 'stdio' ? '环境变量' : '请求头'}</span>
                 </>
               )}
             </div>
@@ -557,23 +556,12 @@ function ServerCard({
           />
         </div>
 
-        <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-line bg-surface-2/70 px-3 py-2.5">
-          <div className="min-w-0 flex-1">
-            <div className="text-[10px] font-semibold uppercase tracking-[0.1em] text-ink-3">
-              {server.transport === 'stdio' ? '启动命令' : server.transport === 'sse' ? 'SSE 地址' : 'Streamable HTTP 地址'}
-            </div>
-            <code className="mt-0.5 line-clamp-2 break-all font-mono text-[11.5px] leading-relaxed text-ink-2" title={target}>
-              {target || '—'}
-            </code>
-          </div>
+        <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-line bg-surface-2/60 px-3 py-2">
+          <code className="min-w-0 flex-1 truncate font-mono text-xs text-ink-2" title={target}>
+            {target || '—'}
+          </code>
           {target && <CopyButton text={target} size="icon-sm" variant="ghost" title="复制命令或地址" className="shrink-0" />}
         </div>
-
-        {credentialCount > 0 && (
-          <div className="mt-2 text-[11px] text-ink-3">
-            已配置 {credentialCount} 个{server.transport === 'stdio' ? '环境变量' : '请求头'}（已加密保存）
-          </div>
-        )}
 
         {limitedError && (
           <div
@@ -616,41 +604,19 @@ function ServerCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-2/50 px-4 py-3 sm:px-5">
+      <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-2/40 px-4 py-3 sm:px-5">
         {connected ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Unplug className="h-3.5 w-3.5" />}
-            onClick={onDisconnect}
-            loading={busy}
-          >
+          <Button variant="secondary" size="sm" icon={<Unplug className="h-3.5 w-3.5" />} onClick={onDisconnect} loading={busy}>
             断开连接
           </Button>
         ) : (
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Link2 className="h-3.5 w-3.5" />}
-            onClick={onConnect}
-            loading={actionBusy}
-            disabled={false}
-          >
+          <Button variant="primary" size="sm" icon={<Link2 className="h-3.5 w-3.5" />} onClick={onConnect} loading={actionBusy}>
             {connecting || busy ? '连接中…' : server.status === 'error' ? '重新连接' : '连接'}
           </Button>
         )}
         <Button variant="secondary" size="sm" icon={<Wrench className="h-3.5 w-3.5" />} onClick={() => onDetail()}>
           {connected ? '详情与调用' : '查看详情'}
         </Button>
-        <span className="ml-auto hidden text-[11px] text-ink-3 sm:block">
-          {connected
-            ? server.serverInfo?.name
-              ? `服务端：${server.serverInfo.name}`
-              : '连接正常'
-            : server.status === 'error'
-              ? '连接异常，可查看详情排查'
-              : '连接后可查看工具列表'}
-        </span>
       </div>
     </Card>
   )
@@ -686,8 +652,8 @@ function CapabilityTile({
     >
       <span className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-lg', toneClass)}>{icon}</span>
       <span className="min-w-0">
-        <span className="block text-[15px] font-semibold leading-5 text-ink">{count}</span>
-        <span className="block truncate text-[10.5px] leading-4 text-ink-3">{label}</span>
+        <span className="block text-[15px] font-semibold leading-5 text-ink tabular-nums">{count}</span>
+        <span className="block truncate text-[11px] leading-4 text-ink-3">{label}</span>
       </span>
     </button>
   )
