@@ -1,7 +1,9 @@
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelAlias, ModelConfig, ProviderConfig } from '../../shared/types'
+import { modelMetaPayload } from '../modelMeta'
 import { newId, sha256 } from '../security'
 import { addLog, getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
 import { findExposedModelByName, listExposedGatewayModels } from './exposedModels'
+import { resolveModelGroupAdvertisedMeta } from './modelGroups'
 import { resolveRealModel } from './realModels'
 import {
   callOpenAIJson,
@@ -82,7 +84,9 @@ export function listGatewayModels(): GatewayModel[] {
       providerName: '模型组',
       name: group.name,
       shared: false,
-      kind: 'group'
+      kind: 'group',
+      // No metadata of its own: advertise the first currently available member's settings.
+      ...modelMetaPayload(resolveModelGroupAdvertisedMeta(group))
     })
   }
   return models
@@ -369,7 +373,9 @@ export function buildModelsResponse() {
       object: 'model',
       created: now,
       owned_by: model.providerId,
-      ...(model.providerId === 'model-group' ? { provider_name: model.providerName } : {})
+      ...(model.providerId === 'model-group' ? { provider_name: model.providerName } : {}),
+      // Model parameters configured in "模型服务" (empty fields are omitted).
+      ...modelMetaPayload(model)
     })
   }
   return { object: 'list', data }

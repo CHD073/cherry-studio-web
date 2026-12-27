@@ -8,6 +8,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { GatewayLog } from '../../shared/types'
+import { modelMetaPayload } from '../modelMeta'
 import { addLog, persist, type GatewayKeyRecord } from '../store'
 import { makeLog, listGatewayModels, resolveGatewayModel, type ChatHandlerOptions, type ChatHandlerResult } from './gateway'
 import { createChatCompletion, GatewayError, type Tracker } from './llm'
@@ -333,7 +334,9 @@ export function buildAnthropicModelsResponse(): any {
       type: 'model',
       id: model.id,
       display_name: model.providerId === 'model-group' ? `${model.providerName} / ${model.name}` : model.name,
-      created_at: now
+      created_at: now,
+      // Model parameters configured in "模型服务" (empty fields are omitted).
+      ...modelMetaPayload(model)
     })
   }
   return {

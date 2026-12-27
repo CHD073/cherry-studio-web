@@ -34,7 +34,7 @@ import type {
 } from '../../shared/types'
 import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import { newId } from '../security'
-import { withDefaultMaxTokens } from '../modelMeta'
+import { modelMetaPayload, withDefaultMaxTokens, type ModelMetaSource } from '../modelMeta'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
@@ -642,6 +642,43 @@ export function findAnyModelGroupByName(name: string): ModelGroup | null {
   return getState().modelGroups.find((group) => group.name === name) || null
 }
 
+/**
+ * Read-only: metadata advertised for a model group in model lists and admin cards. Groups have
+ * no metadata of their own — it is taken live from the first currently available member in
+ * priority order (same order as priority routing): members that are disabled, whose real model
+ * cannot be resolved, whose health check failed or whose circuit is open are skipped. Returns
+ * null when no member is currently available (the group then only lists basic fields).
+ * Does not mutate circuit / round-robin state.
+ */
+export function resolveModelGroupAdvertisedMeta(group: ModelGroup): ModelMetaSource | null {
+  const now = Date.now()
+  const ordered = prioritySort(group.members.map((member, index) => ({ member, index })))
+  for (const { member } of ordered) {
+    if (!member.enabled) continue
+    const resolved = resolveMemberModel(member)
+    if (!resolved) continue
+    const runtime = memberRuntime.get(runtimeKey(group.id, member.id))
+    if (runtime) {
+      if (runtime.health === 'unhealthy') continue
+      if (group.circuitBreaker.enabled) {
+        const circuitOpen = runtime.circuit === 'open' && !(runtime.circuitOpenUntil !== null && now >= runtime.circuitOpenUntil)
+        if (circuitOpen) continue
+        if (runtime.circuit === 'half_open' && runtime.halfOpenInFlight >= group.circuitBreaker.halfOpenMaxAttempts) continue
+      }
+    }
+    const { model } = resolved
+    return {
+      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
+      ...(model.inputModalities ? { inputModalities: model.inputModalities } : {}),
+      ...(model.outputModalities ? { outputModalities: model.outputModalities } : {}),
+      ...(model.reasoning ? { reasoning: model.reasoning } : {}),
+      ...(model.capabilities ? { capabilities: model.capabilities } : {})
+    }
+  }
+  return null
+}
+
 export function listModelGroupGatewayModels(): GatewayModel[] {
   const models: GatewayModel[] = []
   for (const group of getState().modelGroups) {
@@ -654,7 +691,8 @@ export function listModelGroupGatewayModels(): GatewayModel[] {
       providerName: '模型组',
       name: group.name,
       shared: false,
-      kind: 'group'
+      kind: 'group',
+      ...modelMetaPayload(resolveModelGroupAdvertisedMeta(group))
     })
   }
   return models

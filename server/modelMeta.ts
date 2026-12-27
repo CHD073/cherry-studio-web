@@ -173,6 +173,38 @@ export function overlayManualFields(next: ModelConfig, previous?: ModelConfig | 
   return result
 }
 
+/** Display metadata subset shared by model configs, gateway models and admin options. */
+export interface ModelMetaSource {
+  contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
+  capabilities?: string[]
+}
+
+/**
+ * Pick the non-empty display metadata fields for API responses (`/v1/models`): sanitized,
+ * empty values omitted so clients only receive values configured in "模型服务".
+ */
+export function modelMetaPayload(source: ModelMetaSource | null | undefined): Partial<ModelMetaSource> {
+  if (!source) return {}
+  const payload: Partial<ModelMetaSource> = {}
+  const contextWindow = positiveInt(source.contextWindow)
+  if (contextWindow) payload.contextWindow = contextWindow
+  const maxOutputTokens = positiveInt(source.maxOutputTokens)
+  if (maxOutputTokens) payload.maxOutputTokens = maxOutputTokens
+  const inputModalities = sanitizeInputModalities(source.inputModalities)
+  if (inputModalities) payload.inputModalities = inputModalities
+  const outputModalities = sanitizeOutputModalities(source.outputModalities)
+  if (outputModalities) payload.outputModalities = outputModalities
+  const reasoning = sanitizeReasoning(source.reasoning)
+  if (reasoning) payload.reasoning = reasoning
+  const capabilities = sanitizeCapabilities(source.capabilities)
+  if (capabilities) payload.capabilities = capabilities
+  return payload
+}
+
 /** True when the request already carries a client-provided output limit. */
 export function hasExplicitMaxTokens(body: Record<string, any> | null | undefined): boolean {
   if (!body) return false

@@ -1414,9 +1414,172 @@ async function testGateway(mockUrl, providers) {
   )
   await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: false, fallbackModels: [] })
 
+  // ---- Model parameters in /v1/models (from 模型服务 settings; groups from the current member) ----
+  section('API 网关 · /v1/models 返回模型参数')
+  // Restore the Anthropic / Gemini models from the auto-fill checks so claude-mock has no metadata.
+  await patchModelMeta(geminiProvider.id, 'gemini-mock', { maxOutputTokens: null })
+  await patchModelMeta(anthropicProvider.id, 'claude-mock', { maxOutputTokens: null })
+  await patchModelMeta(openaiProvider.id, 'mock-chat', {
+    contextWindow: 111000,
+    maxOutputTokens: 12345,
+    capabilities: ['function-call', 'reasoning'],
+    inputModalities: ['text', 'image'],
+    outputModalities: ['text'],
+    reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'high' }
+  })
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', {
+    contextWindow: 222000,
+    maxOutputTokens: 4321,
+    capabilities: ['reasoning'],
+    inputModalities: ['text'],
+    outputModalities: ['text'],
+    reasoning: { supportedEfforts: ['medium'], defaultEffort: 'medium' }
+  })
+  const v1Meta = await api('GET', '/v1/models', undefined, auth)
+  const v1Entries = new Map((v1Meta.json?.data || []).map((item) => [item.id, item]))
+  const metaChat = v1Entries.get('mock-chat')
+  const metaReasoner = v1Entries.get('mock-reasoner')
+  const metaClaude = v1Entries.get('claude-mock')
+  check(
+    '/v1/models 对外单模型带出模型服务里设置的参数（上下文 / 最大输出 / 输入输出能力 / 思考 / 功能标签）',
+    v1Meta.status === 200 &&
+      metaChat?.object === 'model' &&
+      metaChat?.owned_by === openaiProvider.id &&
+      metaChat?.contextWindow === 111000 &&
+      metaChat?.maxOutputTokens === 12345 &&
+      metaChat?.inputModalities?.join(',') === 'text,image' &&
+      metaChat?.outputModalities?.join(',') === 'text' &&
+      metaChat?.capabilities?.join(',') === 'function-call,reasoning' &&
+      metaChat?.reasoning?.supportedEfforts?.join(',') === 'low,high' &&
+      metaChat?.reasoning?.defaultEffort === 'high' &&
+      metaReasoner?.maxOutputTokens === 4321,
+    JSON.stringify(metaChat).slice(0, 380)
+  )
+  check(
+    '/v1/models 单模型参数为空时不返回对应字段',
+    Boolean(metaClaude) &&
+      !('contextWindow' in metaClaude) &&
+      !('maxOutputTokens' in metaClaude) &&
+      !('inputModalities' in metaClaude) &&
+      !('outputModalities' in metaClaude) &&
+      !('reasoning' in metaClaude) &&
+      !('capabilities' in metaClaude),
+    JSON.stringify(metaClaude).slice(0, 220)
+  )
+
+  const metaGroupRes = await api('POST', '/api/model-groups', {
+    name: 'meta-group',
+    strategy: 'priority',
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [
+      { model: `${openaiProvider.id}:mock-chat`, priority: 1, weight: 1 },
+      { model: `${openaiProvider.id}:mock-reasoner`, priority: 2, weight: 1 }
+    ]
+  })
+  const metaGroupId = metaGroupRes.json?.groups?.find((g) => g.name === 'meta-group')?.id
+  if (metaGroupId) created.modelGroups.push(metaGroupId)
+  const v1Group = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-group')
+  const gwGroup = (await api('GET', '/api/gateway')).json?.models?.find((item) => item.id === 'meta-group')
+  check(
+    '/v1/models 模型组取当前可用成员（首个成员）的参数，管理端 /api/gateway 一致',
+    metaGroupRes.status === 201 &&
+      Boolean(metaGroupId) &&
+      v1Group?.object === 'model' &&
+      v1Group?.owned_by === 'model-group' &&
+      v1Group?.provider_name === '模型组' &&
+      v1Group?.contextWindow === 111000 &&
+      v1Group?.maxOutputTokens === 12345 &&
+      v1Group?.inputModalities?.join(',') === 'text,image' &&
+      v1Group?.capabilities?.join(',') === 'function-call,reasoning' &&
+      v1Group?.reasoning?.defaultEffort === 'high' &&
+      gwGroup?.contextWindow === 111000 &&
+      gwGroup?.maxOutputTokens === 12345,
+    JSON.stringify(v1Group).slice(0, 360)
+  )
+
+  if (metaGroupId) {
+    await api('PATCH', `/api/model-groups/${metaGroupId}`, {
+      members: [
+        { model: `${openaiProvider.id}:mock-chat`, priority: 1, weight: 1, enabled: false },
+        { model: `${openaiProvider.id}:mock-reasoner`, priority: 2, weight: 1, enabled: true }
+      ]
+    })
+  }
+  const v1GroupNext = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-group')
+  check(
+    '模型组首选成员停用后改用下一个可用成员的参数',
+    v1GroupNext?.contextWindow === 222000 &&
+      v1GroupNext?.maxOutputTokens === 4321 &&
+      v1GroupNext?.capabilities?.join(',') === 'reasoning' &&
+      v1GroupNext?.reasoning?.defaultEffort === 'medium' &&
+      v1GroupNext?.inputModalities?.join(',') === 'text',
+    JSON.stringify(v1GroupNext).slice(0, 320)
+  )
+
+  const orphanProviderRes = await api('POST', '/api/providers', {
+    name: `Meta Orphan ${SUFFIX}`,
+    protocol: 'openai',
+    baseUrl: `${mockUrl}/v1`,
+    apiKey: 'test-key',
+    models: [{ id: 'orphan-member', contextWindow: 333000, maxOutputTokens: 777 }]
+  })
+  const orphanProviderId = orphanProviderRes.json?.provider?.id
+  const orphanGroupRes = orphanProviderId
+    ? await api('POST', '/api/model-groups', {
+        name: 'meta-orphan-group',
+        strategy: 'priority',
+        circuitBreaker: { enabled: false },
+        healthCheck: { enabled: false },
+        members: [{ model: `${orphanProviderId}:orphan-member`, priority: 1, weight: 1 }]
+      })
+    : { status: 0, json: null }
+  const orphanGroupId = orphanGroupRes.json?.groups?.find((g) => g.name === 'meta-orphan-group')?.id
+  if (orphanGroupId) created.modelGroups.push(orphanGroupId)
+  const orphanBefore = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-orphan-group')
+  if (orphanProviderId) await api('DELETE', `/api/providers/${orphanProviderId}`)
+  const orphanAfter = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-orphan-group')
+  check(
+    '模型组没有可用成员（成员模型不可解析）时仅返回基础字段',
+    orphanBefore?.contextWindow === 333000 &&
+      orphanBefore?.maxOutputTokens === 777 &&
+      Boolean(orphanAfter) &&
+      !('contextWindow' in orphanAfter) &&
+      !('maxOutputTokens' in orphanAfter) &&
+      !('capabilities' in orphanAfter) &&
+      orphanAfter?.owned_by === 'model-group',
+    JSON.stringify({ before: orphanBefore, after: orphanAfter }).slice(0, 360)
+  )
+  if (orphanGroupId) {
+    await api('DELETE', `/api/model-groups/${orphanGroupId}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== orphanGroupId)
+  }
+
+  const v1Anthropic = await api('GET', '/v1/models', undefined, { ...auth, 'anthropic-version': '2023-06-01' })
+  const anthChat = (v1Anthropic.json?.data || []).find((item) => item.id === 'mock-chat')
+  const anthGroup = (v1Anthropic.json?.data || []).find((item) => item.id === 'meta-group')
+  check(
+    'Anthropic 格式 /v1/models 同样附带模型参数（单模型与模型组）',
+    v1Anthropic.status === 200 &&
+      anthChat?.type === 'model' &&
+      anthChat?.contextWindow === 111000 &&
+      anthChat?.maxOutputTokens === 12345 &&
+      anthChat?.capabilities?.join(',') === 'function-call,reasoning' &&
+      anthChat?.reasoning?.defaultEffort === 'high' &&
+      anthGroup?.contextWindow === 222000 &&
+      anthGroup?.maxOutputTokens === 4321,
+    JSON.stringify({ chat: anthChat, group: anthGroup }).slice(0, 360)
+  )
+
+  if (metaGroupId) {
+    await api('DELETE', `/api/model-groups/${metaGroupId}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== metaGroupId)
+  }
+
   // Clear the temporary metadata overrides so later sections keep their original defaults.
-  await patchModelMeta(openaiProvider.id, 'mock-chat', { maxOutputTokens: null })
-  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: null })
+  const clearMeta = { contextWindow: null, maxOutputTokens: null, capabilities: null, inputModalities: null, outputModalities: null, reasoning: null }
+  await patchModelMeta(openaiProvider.id, 'mock-chat', clearMeta)
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', clearMeta)
   await patchModelMeta(geminiProvider.id, 'gemini-mock', { maxOutputTokens: null })
   await patchModelMeta(anthropicProvider.id, 'claude-mock', { maxOutputTokens: null })
 

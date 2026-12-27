@@ -256,7 +256,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
       }}
       size="lg"
       title="编辑模型信息"
-      description="最大输出、思考能力与输入 / 输出能力仅用于展示与编辑，不会校验或改写下发的请求；客户端未传 max_tokens 时，网关会用这里填写的最大输出自动补全。"
+      description="这些参数用于展示并随 /v1/models 返回给客户端；不会校验或改写客户端传入的参数，仅在客户端未传 max_tokens 时用这里的最大输出自动补全。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <Pencil className="h-4 w-4" />
@@ -299,7 +299,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
             <Field label="显示名称" htmlFor="mm-name" className="sm:col-span-2" hint="仅用于界面展示，留空则使用模型 ID。">
               <Input id="mm-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={model.id} maxLength={200} />
             </Field>
-            <Field label="上下文窗口（Token）" htmlFor="mm-context" hint="留空表示未知。">
+            <Field label="上下文窗口（Token）" htmlFor="mm-context" hint="随 /v1/models 返回；留空表示未知，不返回该字段。">
               <Input
                 id="mm-context"
                 inputMode="numeric"
@@ -308,7 +308,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
                 placeholder="例如 128000"
               />
             </Field>
-            <Field label="最大输出（Token）" htmlFor="mm-maxout" hint="客户端未传 max_tokens 时网关自动填入该值；留空表示不自动填入。">
+            <Field label="最大输出（Token）" htmlFor="mm-maxout" hint="随 /v1/models 返回；客户端未传 max_tokens 时网关自动填入该值；留空表示不补全（由上游默认决定）。">
               <Input
                 id="mm-maxout"
                 inputMode="numeric"
@@ -319,7 +319,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
             </Field>
           </div>
 
-          <Field label="输入能力" hint="模型接受的输入类型（仅展示与编辑，不做请求校验）。">
+          <Field label="输入能力" hint="随 /v1/models 返回；不做请求校验。">
             <ChipGroup
               ariaLabel="输入能力"
               options={INPUT_MODALITY_OPTIONS}
@@ -328,7 +328,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
               onToggle={(value) => toggle(inputModalities, value, setInputModalities)}
             />
           </Field>
-          <Field label="输出能力" hint="模型可以产出的内容类型。">
+          <Field label="输出能力" hint="随 /v1/models 返回。">
             <ChipGroup
               ariaLabel="输出能力"
               options={OUTPUT_MODALITY_OPTIONS}
@@ -337,7 +337,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
               onToggle={(value) => toggle(outputModalities, value, setOutputModalities)}
             />
           </Field>
-          <Field label="功能标签" hint="如工具调用、推理、图像理解等；目录或账号返回的未知标签会保留为选项。">
+          <Field label="功能标签" hint="随 /v1/models 返回；目录或账号返回的未知标签会保留为选项。">
             <ChipGroup
               ariaLabel="功能标签"
               options={capabilityOptions}
