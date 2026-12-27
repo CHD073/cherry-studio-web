@@ -35,12 +35,14 @@ import {
   Modal,
   Notice,
   PageHeader,
+  PageState,
   ProviderAvatar,
   SectionTitle,
   Segmented,
   Select,
   Spinner,
   Switch,
+  Tabs,
   useToast
 } from '../components/ui'
 
@@ -79,7 +81,15 @@ async function playgroundChatError(res: Response): Promise<string> {
   return message
 }
 
-export function GatewayPage({ onOpenProviders, onOpenExposedModels }: { onOpenProviders: () => void; onOpenExposedModels: () => void }) {
+export function GatewayPage({
+  onOpenProviders,
+  onOpenExposedModels,
+  onOpenKeys
+}: {
+  onOpenProviders: () => void
+  onOpenExposedModels: () => void
+  onOpenKeys?: () => void
+}) {
   const { toast } = useToast()
   const [gateway, setGateway] = useState<GatewayState | null>(null)
   const [loading, setLoading] = useState(true)
@@ -268,8 +278,9 @@ export function GatewayPage({ onOpenProviders, onOpenExposedModels }: { onOpenPr
   return (
     <div>
       <PageHeader
+        eyebrow="模型与网关"
         title="API 网关"
-        description="把已启用的模型统一封装成 OpenAI 兼容与 Anthropic Messages 兼容接口。创建网关密钥后，OpenAI SDK、Anthropic SDK 与 Claude Code 都可以通过一个地址调用所有供应商。"
+        description="统一封装 OpenAI 与 Anthropic 兼容接口，内置 Playground 调试与实时请求日志。"
         actions={
           <Button
             variant="ghost"
@@ -284,21 +295,9 @@ export function GatewayPage({ onOpenProviders, onOpenExposedModels }: { onOpenPr
       />
 
       {loading && !gateway ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-20">
-          <Spinner className="h-6 w-6 text-brand" />
-          <div className="text-sm text-ink-2">正在载入网关状态…</div>
-        </Card>
+        <PageState kind="loading" message="正在载入网关状态…" />
       ) : loadError && !gateway ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
-            <CircleAlert className="h-6 w-6" />
-          </span>
-          <div className="text-base font-semibold text-ink">加载失败</div>
-          <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{loadError}</div>
-          <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()}>
-            重试
-          </Button>
-        </Card>
+        <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : gateway ? (
         <div className="space-y-5">
           <GatewayOverview
@@ -311,21 +310,21 @@ export function GatewayPage({ onOpenProviders, onOpenExposedModels }: { onOpenPr
             onOpenPlayground={() => setTab('playground')}
           />
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <Segmented<GatewayTab>
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: 'keys', label: '接入与密钥', icon: <KeyRound className="h-3.5 w-3.5" />, count: gateway.keys.length },
-                { value: 'playground', label: 'Playground', icon: <Sparkles className="h-3.5 w-3.5" /> },
-                { value: 'logs', label: '请求日志', icon: <History className="h-3.5 w-3.5" />, count: gateway.logs.length }
-              ]}
-            />
-            <div className="hidden items-center gap-1.5 text-xs text-ink-3 sm:flex">
-              <Zap className="h-3.5 w-3.5 text-ok" />
-              支持流式（SSE）与非流式响应
-            </div>
-          </div>
+          <Tabs<GatewayTab>
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'keys', label: '接入与密钥', icon: <KeyRound className="h-3.5 w-3.5" />, count: gateway.keys.length },
+              { value: 'playground', label: 'Playground', icon: <Sparkles className="h-3.5 w-3.5" /> },
+              { value: 'logs', label: '请求日志', icon: <History className="h-3.5 w-3.5" />, count: gateway.logs.length }
+            ]}
+            extra={
+              <span className="inline-flex items-center gap-1.5">
+                <Zap className="h-3.5 w-3.5 text-ok" />
+                支持流式（SSE）与非流式响应
+              </span>
+            }
+          />
 
           {/* Keep panels mounted so Playground conversations survive tab switches. */}
           <div className={tab === 'keys' ? 'space-y-5' : 'hidden'}>
@@ -336,9 +335,16 @@ export function GatewayPage({ onOpenProviders, onOpenExposedModels }: { onOpenPr
                   title="网关密钥"
                   subtitle="调用 /v1/* 时放在 Authorization: Bearer <密钥> 请求头中。密钥明文只在创建时显示一次，服务端仅保存哈希。"
                   actions={
-                    <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openCreateKey}>
-                      创建密钥
-                    </Button>
+                    <>
+                      {onOpenKeys && (
+                        <Button variant="secondary" size="sm" onClick={onOpenKeys}>
+                          配额与权限
+                        </Button>
+                      )}
+                      <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openCreateKey}>
+                        创建密钥
+                      </Button>
+                    </>
                   }
                 />
 
@@ -548,135 +554,102 @@ function GatewayOverview({
   const promptTokens = gateway.logs.reduce((sum, log) => sum + (log.promptTokens || 0), 0)
 
   return (
-    <Card padded={false} className="relative overflow-hidden">
-      <div
-        className="pointer-events-none absolute -right-20 -top-24 h-64 w-64 rounded-full opacity-70 blur-3xl dark:opacity-40"
-        style={{ background: 'radial-gradient(circle, var(--brand-soft), transparent 70%)' }}
-      />
-      <div className="relative p-5 sm:p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div className="flex min-w-0 items-start gap-3.5">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#f0606f] to-[#c73c4e] text-white shadow-sm">
-              <Router className="h-6 w-6" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-lg font-semibold tracking-tight text-ink">模型 API 网关</h2>
-                <Badge tone={gateway.enabled ? 'ok' : 'neutral'} icon={<Dot tone={gateway.enabled ? 'ok' : 'neutral'} pulse={gateway.enabled} />}>
-                  {gateway.enabled ? '运行中' : '已停用'}
-                </Badge>
-              </div>
-              <p className="mt-1 max-w-2xl text-[13px] leading-relaxed text-ink-2">
-                一个端点汇聚所有已启用模型，同时提供 OpenAI 兼容与 Anthropic Messages 兼容接口，自动适配 OpenAI、Anthropic 与 Gemini 上游协议，并在本机记录每次调用的耗时与 Token 用量。
-              </p>
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-3 self-stretch rounded-xl border border-line bg-surface-2/80 px-3.5 py-2.5 sm:self-start">
-            <div className="text-right">
-              <div className="text-xs font-semibold text-ink">{gateway.enabled ? '网关已开启' : '网关已关闭'}</div>
-              <div className="mt-0.5 text-[11px] text-ink-3">{gateway.enabled ? '接受外部 /v1 请求' : '外部请求将返回 503'}</div>
-            </div>
-            <Switch checked={gateway.enabled} onChange={onToggle} disabled={toggling || loading} size="md" label="启用 API 网关" />
+    <Card padded={false} className="overflow-hidden">
+      {/* Top status + endpoint strip */}
+      <div className="flex flex-col gap-3 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand">
+            <Router className="h-4.5 w-4.5" />
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[14.5px] font-semibold tracking-tight text-ink">模型网关</span>
+            <Badge tone={gateway.enabled ? 'ok' : 'neutral'} icon={<Dot tone={gateway.enabled ? 'ok' : 'neutral'} pulse={gateway.enabled} />}>
+              {gateway.enabled ? '运行中' : '已停用'}
+            </Badge>
           </div>
         </div>
 
-        <div className="mt-5 flex flex-col gap-3 rounded-xl border border-line bg-surface-2/70 p-3.5 sm:flex-row sm:items-center">
-          <div className="min-w-0 flex-1">
-            <div className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-ink-3">Base URL</div>
-            <code className="mt-1 block break-all font-mono text-[13px] font-medium text-ink sm:truncate">{gateway.endpoint}</code>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Badge tone="outline">POST /chat/completions</Badge>
-            <Badge tone="outline">POST /messages</Badge>
-            <Badge tone="outline">GET /models</Badge>
-            <CopyButtonInline text={gateway.endpoint} label="复制地址" />
-          </div>
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-surface-2/70 px-3 py-1.5">
+          <span className="shrink-0 text-[11px] font-medium text-ink-3">Base URL</span>
+          <code className="min-w-0 flex-1 truncate font-mono text-xs text-ink" title={gateway.endpoint}>
+            {gateway.endpoint}
+          </code>
+          <CopyButtonInline text={gateway.endpoint} label="复制" />
         </div>
 
-        {!gateway.enabled && (
-          <Notice tone="warn" className="mt-3.5">
-            网关当前已停用：携带密钥访问 <code className="font-mono">/v1/*</code> 会返回 503。下方的 Playground 仍可用于本地测试。
-          </Notice>
-        )}
-
-        {gateway.models.length === 0 && (
-          <Notice
-            tone="info"
-            className="mt-3.5"
-            actions={
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <Button variant="primary" size="xs" onClick={onOpenExposedModels}>
-                  前往对外模型
-                </Button>
-                <Button variant="secondary" size="xs" onClick={onOpenProviders}>
-                  模型服务
-                </Button>
-              </div>
-            }
-          >
-            还没有对外模型。请先在「对外模型」中添加单个模型或模型组；未添加的真实模型不会出现在 <code className="font-mono">/v1/models</code>，也不能被客户端调用。
-          </Notice>
-        )}
-
-        <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <StatTile
-            icon={<Activity className="h-4 w-4" />}
-            label="总请求数"
-            value={formatNumber(stats.totalRequests)}
-            hint={`${formatNumber(stats.successRequests)} 次成功`}
-          />
-          <StatTile
-            icon={<CircleCheck className="h-4 w-4" />}
-            label="成功率"
-            value={successRate === null ? '—' : `${successRate}%`}
-            hint={stats.totalRequests === 0 ? '暂无调用记录' : `${stats.totalRequests - stats.successRequests} 次失败`}
-          />
-          <StatTile
-            icon={<Gauge className="h-4 w-4" />}
-            label="Token 消耗"
-            value={formatTokens(stats.totalTokens)}
-            hint={
-              promptTokens > 0
-                ? `缓存命中 ${formatCacheHitRate(stats.totalCachedTokens || 0, promptTokens)} · 输入 ${formatTokens(promptTokens)}`
-                : '由上游返回的 usage 统计'
-            }
-          />
-          <StatTile
-            icon={<Sparkles className="h-4 w-4" />}
-            label="可用模型"
-            value={formatNumber(gateway.models.length)}
-            hint={
-              <button type="button" onClick={onOpenPlayground} className="font-medium text-brand hover:underline">
-                在 Playground 中测试
-              </button>
-            }
-          />
+        <div className="flex shrink-0 items-center justify-end gap-2.5">
+          <span className="text-xs text-ink-3">{gateway.enabled ? '接受 /v1 请求' : '返回 503'}</span>
+          <Switch checked={gateway.enabled} onChange={onToggle} disabled={toggling || loading} size="md" label="启用 API 网关" />
         </div>
       </div>
+
+      {/* Compact horizontal metrics strip */}
+      <div className="grid grid-cols-2 divide-y divide-line border-t border-line bg-surface-2/40 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5 sm:px-5">
+          <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+            <Activity className="h-3.5 w-3.5" />
+            请求
+          </span>
+          <span className="font-mono text-sm font-semibold text-ink tabular-nums">{formatNumber(stats.totalRequests)}</span>
+        </div>
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5 sm:px-5">
+          <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+            <CircleCheck className="h-3.5 w-3.5" />
+            成功率
+          </span>
+          <span className="font-mono text-sm font-semibold text-ink tabular-nums">{successRate === null ? '—' : `${successRate}%`}</span>
+        </div>
+        <div
+          className="flex items-center justify-between gap-2 px-4 py-2.5 sm:px-5"
+          title={promptTokens > 0 ? `缓存命中 ${formatCacheHitRate(stats.totalCachedTokens || 0, promptTokens)}` : undefined}
+        >
+          <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+            <Gauge className="h-3.5 w-3.5" />
+            Token
+          </span>
+          <span className="font-mono text-sm font-semibold text-ink tabular-nums">{formatTokens(stats.totalTokens)}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenPlayground}
+          className="flex items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-surface-2 sm:px-5"
+          title="前往 Playground 调试模型"
+        >
+          <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+            <Sparkles className="h-3.5 w-3.5 text-brand" />
+            可用模型
+          </span>
+          <span className="font-mono text-sm font-semibold text-brand tabular-nums">{formatNumber(gateway.models.length)}</span>
+        </button>
+      </div>
+
+      {(!gateway.enabled || gateway.models.length === 0) && (
+        <div className="space-y-2 border-t border-line px-4 py-3 sm:px-5">
+          {!gateway.enabled && (
+            <Notice tone="warn">
+              网关当前已停用：外部 <code className="font-mono">/v1/*</code> 请求将返回 503，Playground 仍可本地调试。
+            </Notice>
+          )}
+          {gateway.models.length === 0 && (
+            <Notice
+              tone="info"
+              actions={
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Button variant="primary" size="xs" onClick={onOpenExposedModels}>
+                    前往对外模型
+                  </Button>
+                  <Button variant="secondary" size="xs" onClick={onOpenProviders}>
+                    模型服务
+                  </Button>
+                </div>
+              }
+            >
+              还没有对外模型，请先在「对外模型」中发布单模型或模型组。
+            </Notice>
+          )}
+        </div>
+      )}
     </Card>
-  )
-}
-
-function StatTile({
-  icon,
-  label,
-  value,
-  hint
-}: {
-  icon: React.ReactNode
-  label: string
-  value: string
-  hint?: React.ReactNode
-}) {
-  return (
-    <div className="rounded-xl border border-line bg-surface px-3.5 py-3">
-      <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-ink-3">
-        <span className="text-ink-3">{icon}</span>
-        {label}
-      </div>
-      <div className="mt-1.5 text-xl font-semibold tracking-tight text-ink">{value}</div>
-      {hint && <div className="mt-0.5 text-[11px] leading-4 text-ink-3">{hint}</div>}
-    </div>
   )
 }
 

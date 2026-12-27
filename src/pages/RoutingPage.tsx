@@ -1,27 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BarChart3, CircleAlert, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
+import { BarChart3, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
 import type { GatewayModel, RoutingState } from '../../shared/types'
 import { api, errorMessage } from '../api'
 import { cn } from '../utils'
-import { UsageStatsPanel } from './usage/UsageDashboard'
 import {
-  Badge,
   Button,
   Card,
-  EmptyState,
+  Disclosure,
   Field,
   Input,
-  Notice,
   PageHeader,
+  PageState,
   SectionTitle,
-  Segmented,
   Select,
-  Spinner,
   Switch,
+  Tabs,
   useToast
 } from '../components/ui'
 
-type RoutingTab = 'aliases' | 'policy' | 'pricing' | 'usage'
+type RoutingTab = 'aliases' | 'policy' | 'pricing'
 
 interface PricingRow {
   id?: string
@@ -30,22 +27,23 @@ interface PricingRow {
   outputPer1M: string
 }
 
-/**
- * Model routing & usage page: aliases, retry / fallback policy, model pricing and the cumulative
- * usage / cost dashboard (backed by the gateway log aggregator).
- */
 function initialRoutingTab(): RoutingTab {
   if (typeof window === 'undefined') return 'aliases'
   const hash = window.location.hash
   const queryIndex = hash.indexOf('?')
   if (queryIndex >= 0) {
     const tabParam = new URLSearchParams(hash.slice(queryIndex + 1)).get('tab')
-    if (tabParam === 'usage' || tabParam === 'policy' || tabParam === 'pricing' || tabParam === 'aliases') return tabParam
+    if (tabParam === 'policy' || tabParam === 'pricing' || tabParam === 'aliases') return tabParam
   }
   return 'aliases'
 }
 
-export function RoutingPage() {
+/**
+ * Focused Model Routing & Pricing page:
+ * aliases, global retry/fallback policy, and reference model pricing.
+ * (Usage analytics now lives on its own first-class UsagePage.)
+ */
+export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) {
   const { toast } = useToast()
   const [routing, setRouting] = useState<RoutingState | null>(null)
   const [models, setModels] = useState<GatewayModel[]>([])
@@ -53,7 +51,6 @@ export function RoutingPage() {
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState('')
   const [tab, setTab] = useState<RoutingTab>(() => initialRoutingTab())
-  const [usageRefreshKey, setUsageRefreshKey] = useState(0)
 
   // Alias form
   const [aliasName, setAliasName] = useState('')
@@ -98,8 +95,9 @@ export function RoutingPage() {
         applyRouting(routingRes)
         if (gatewayRes) {
           setModels(gatewayRes.models)
-          // Legacy fallback entries pointing at raw real models are dropped locally; only exposed single models can be fallbacks.
-          const exposedSingle = new Set(gatewayRes.models.filter((model) => model.providerId !== 'model-group').map((model) => model.qualified))
+          const exposedSingle = new Set(
+            gatewayRes.models.filter((model) => model.providerId !== 'model-group').map((model) => model.qualified)
+          )
           setFallbackModels((prev) => prev.filter((ref) => exposedSingle.has(ref)))
         }
         setAliasTarget((prev) => prev || gatewayRes?.models[0]?.qualified || '')
@@ -120,7 +118,6 @@ export function RoutingPage() {
     if (!aliasTarget && models.length > 0) setAliasTarget(models[0].qualified)
   }, [models, aliasTarget])
 
-  // Support `#/routing?tab=usage` deep links (e.g. from 总览 → 查看用量看板).
   useEffect(() => {
     const handleHash = () => setTab(initialRoutingTab())
     window.addEventListener('hashchange', handleHash)
@@ -192,8 +189,7 @@ export function RoutingPage() {
           }))
       })
       applyRouting(res)
-      setUsageRefreshKey((value) => value + 1)
-      toast('模型单价已保存，费用看板已更新')
+      toast('模型单价已保存')
     } catch (error) {
       toast(errorMessage(error), 'error')
     } finally {
@@ -205,7 +201,7 @@ export function RoutingPage() {
   const groupModels = useMemo(() => models.filter((model) => model.providerId === 'model-group'), [models])
   const aliasTargets = useMemo(() => [...singleModels, ...groupModels], [singleModels, groupModels])
 
-  const aliasDirty =
+  const policyDirty =
     Boolean(routing) &&
     (Number(retries) !== routing?.settings.retries ||
       fallbackEnabled !== routing?.settings.fallbackEnabled ||
@@ -214,238 +210,275 @@ export function RoutingPage() {
   return (
     <div>
       <PageHeader
-        title="路由与用量"
-        description="模型别名、重试与回退、模型单价和用量费用看板。四类配置分标签展示，按需切换。"
+        eyebrow="模型与网关"
+        title="路由与单价"
+        description="管理模型别名映射、全局重试与回退策略，以及用量看板的费用参考单价。"
         actions={
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />}
-            onClick={() => {
-              void load()
-              setUsageRefreshKey((value) => value + 1)
-            }}
-            disabled={loading}
-          >
-            刷新
-          </Button>
+          <>
+            {onOpenUsage && (
+              <Button variant="secondary" size="sm" icon={<BarChart3 className="h-3.5 w-3.5" />} onClick={onOpenUsage}>
+                用量统计
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />}
+              onClick={() => void load()}
+              disabled={loading}
+            >
+              刷新
+            </Button>
+          </>
         }
       />
 
       {loading && !routing ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-20">
-          <Spinner className="h-6 w-6 text-brand" />
-          <div className="text-sm text-ink-2">正在载入路由与用量数据…</div>
-        </Card>
+        <PageState kind="loading" message="正在载入路由与单价配置…" />
       ) : !routing && loadError ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
-            <CircleAlert className="h-6 w-6" />
-          </span>
-          <div className="text-base font-semibold text-ink">加载失败</div>
-          <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{loadError}</div>
-          <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()}>
-            重试
-          </Button>
-        </Card>
+        <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : routing ? (
         <div className="space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <Segmented<RoutingTab>
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: 'aliases', label: '模型别名', icon: <Route className="h-3.5 w-3.5" />, count: routing.aliases.length },
-                { value: 'policy', label: '重试与回退', icon: <Shuffle className="h-3.5 w-3.5" /> },
-                { value: 'pricing', label: '模型单价', icon: <Gauge className="h-3.5 w-3.5" />, count: pricingRows.length },
-                { value: 'usage', label: '用量与费用', icon: <BarChart3 className="h-3.5 w-3.5" /> }
-              ]}
-            />
-            <div className="hidden items-center gap-1.5 text-xs text-ink-3 sm:flex">
-              {tab === 'aliases' && '别名可指向对外单模型或模型组'}
-              {tab === 'policy' && '408 / 429 / 5xx / 网络错误才会重试与回退'}
-              {tab === 'pricing' && '单价仅用于看板估算，不参与计费'}
-              {tab === 'usage' && '累计所有 /v1 网关请求'}
-            </div>
-          </div>
+          <Tabs<RoutingTab>
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'aliases', label: '模型别名', icon: <Route className="h-3.5 w-3.5" />, count: routing.aliases.length },
+              { value: 'policy', label: '重试与回退', icon: <Shuffle className="h-3.5 w-3.5" />, dot: policyDirty },
+              { value: 'pricing', label: '模型单价', icon: <Gauge className="h-3.5 w-3.5" />, count: pricingRows.length }
+            ]}
+            extra={
+              tab === 'aliases'
+                ? '别名优先于对外模型名解析'
+                : tab === 'policy'
+                  ? '仅对 408 / 429 / 5xx / 网络错误触发'
+                  : '仅用于用量统计费用估算'
+            }
+          />
 
           {tab === 'aliases' && (
-          <Card>
-            <SectionTitle
-              icon={<Route className="h-4 w-4" />}
-              title={`模型别名（${routing.aliases.length}）`}
-              subtitle="别名优先于对外模型名解析；目标必须是已发布的对外单模型或已启用的模型组（同名时模型组优先），不能指向另一个别名。别名不能与对外模型、模型组重名。客户端可继续使用 Claude 官方模型名，由别名映射到对外模型或模型组。"
-            />
-            <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-line bg-surface-2/40 p-3.5 lg:flex-row lg:items-end">
-              <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1" hint="支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号、连续空格，不能以空格结尾）">
-                <Input
-                  id="alias-name"
-                  value={aliasName}
-                  onChange={(event) => setAliasName(event.target.value)}
-                  placeholder="例如：claude-sonnet-4-5-20250929"
-                  spellCheck={false}
-                  className="font-mono"
-                  maxLength={80}
+            <div className="space-y-4">
+              <Card>
+                <SectionTitle
+                  icon={<Route className="h-4 w-4" />}
+                  title={`模型别名（${routing.aliases.length}）`}
+                  subtitle="将客户端请求的模型名映射到已发布的对外单模型或模型组。"
                 />
-              </Field>
-              <Field label="目标（对外单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
-                <Select id="alias-target" value={aliasTarget} onChange={(event) => setAliasTarget(event.target.value)} disabled={aliasTargets.length === 0}>
-                  {!aliasTarget && <option value="">请选择对外模型或模型组</option>}
-                  {singleModels.length > 0 && (
-                    <optgroup label="对外单模型">
-                      {singleModels.map((model) => (
-                        <option key={model.qualified} value={model.qualified}>
-                          {model.name}（{model.providerName}）
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupModels.length > 0 && (
-                    <optgroup label="模型组">
-                      {groupModels.map((model) => (
-                        <option key={model.qualified} value={model.qualified}>
-                          {model.id}（模型组）
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </Select>
-              </Field>
-              <Button
-                variant="primary"
-                size="md"
-                icon={<Plus className="h-4 w-4" />}
-                onClick={() => void addAlias()}
-                loading={addingAlias}
-                disabled={!aliasName.trim() || !aliasTarget || aliasTargets.length === 0}
-              >
-                添加别名
-              </Button>
-            </div>
-            {routing.aliases.length === 0 ? (
-              <p className="mt-3 text-xs text-ink-3">
-                还没有模型别名。{aliasTargets.length === 0 ? '请先到「对外模型」添加对外单模型或模型组。' : ''}
-              </p>
-            ) : (
-              <ul className="mt-3 divide-y divide-line overflow-hidden rounded-xl border border-line">
-                {routing.aliases.map((item) => (
-                  <li key={item.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3.5 py-2.5 text-xs">
-                    <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] text-ink">{item.alias}</code>
-                    <span className="text-ink-3">→</span>
-                    <code className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11.5px] text-ink-2">{item.target}</code>
-                    <Button
-                      variant="danger-ghost"
-                      size="icon-sm"
-                      icon={<Trash2 className="h-3.5 w-3.5" />}
-                      onClick={() => void removeAlias(item.id, item.alias)}
-                      loading={busy === `alias:${item.id}`}
-                      title="删除别名"
-                      aria-label={`删除别名 ${item.alias}`}
-                      className="ml-auto"
+                <div className="mt-4 flex flex-col gap-3 rounded-xl border border-line bg-surface-2/50 p-4 lg:flex-row lg:items-end">
+                  <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1">
+                    <Input
+                      id="alias-name"
+                      value={aliasName}
+                      onChange={(event) => setAliasName(event.target.value)}
+                      placeholder="例如：claude-sonnet-4-5-20250929"
+                      spellCheck={false}
+                      className="font-mono"
+                      maxLength={80}
                     />
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
+                  </Field>
+                  <Field label="目标（对外单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
+                    <Select
+                      id="alias-target"
+                      value={aliasTarget}
+                      onChange={(event) => setAliasTarget(event.target.value)}
+                      disabled={aliasTargets.length === 0}
+                    >
+                      {!aliasTarget && <option value="">请选择对外模型或模型组</option>}
+                      {singleModels.length > 0 && (
+                        <optgroup label="对外单模型">
+                          {singleModels.map((model) => (
+                            <option key={model.qualified} value={model.qualified}>
+                              {model.name}（{model.providerName}）
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {groupModels.length > 0 && (
+                        <optgroup label="模型组">
+                          {groupModels.map((model) => (
+                            <option key={model.qualified} value={model.qualified}>
+                              {model.id}（模型组）
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </Select>
+                  </Field>
+                  <Button
+                    variant="primary"
+                    size="md"
+                    icon={<Plus className="h-4 w-4" />}
+                    onClick={() => void addAlias()}
+                    loading={addingAlias}
+                    disabled={!aliasName.trim() || !aliasTarget || aliasTargets.length === 0}
+                  >
+                    添加别名
+                  </Button>
+                </div>
+
+                {routing.aliases.length === 0 ? (
+                  <p className="mt-4 text-xs text-ink-3">
+                    还没有模型别名。{aliasTargets.length === 0 ? '请先到「对外模型」发布模型或模型组。' : ''}
+                  </p>
+                ) : (
+                  <ul className="mt-4 divide-y divide-line overflow-hidden rounded-xl border border-line">
+                    {routing.aliases.map((item) => (
+                      <li key={item.id} className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-3 text-[13px]">
+                        <code className="rounded bg-surface-3 px-2 py-0.5 font-mono text-xs text-ink">{item.alias}</code>
+                        <span className="text-ink-3">→</span>
+                        <code className="rounded bg-surface-2 px-2 py-0.5 font-mono text-xs text-ink-2">{item.target}</code>
+                        <Button
+                          variant="danger-ghost"
+                          size="icon-sm"
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onClick={() => void removeAlias(item.id, item.alias)}
+                          loading={busy === `alias:${item.id}`}
+                          title="删除别名"
+                          aria-label={`删除别名 ${item.alias}`}
+                          className="ml-auto"
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
+
+              <Disclosure title="别名命名与解析规则">
+                别名支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号或连续空格）。别名优先于对外模型名解析，不能与对外模型或模型组重名，也不能指向另一个别名。
+              </Disclosure>
+            </div>
           )}
 
           {tab === 'policy' && (
-            <Card>
-              <SectionTitle
-                icon={<Shuffle className="h-4 w-4" />}
-                title="重试与回退"
-                subtitle="只有可重试错误（408 / 429 / 5xx / 网络错误）才会重试同一模型；重试耗尽后按顺序尝试回退模型（仅可选择对外单模型，模型组自带成员故障转移）。400 / 401 / 404 等不重试、不回退；主模型解析失败也不会回退。"
-              />
-              <div className="mt-4 space-y-3.5">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Field label="每个模型的最大重试次数" htmlFor="routing-retries" hint="0-5 次；两次尝试之间有短暂退避">
-                    <Select id="routing-retries" value={retries} onChange={(event) => setRetries(event.target.value)}>
-                      {['0', '1', '2', '3', '4', '5'].map((value) => (
-                        <option key={value} value={value}>
-                          {value} 次
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                  <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-3.5 py-3">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-ink">启用回退模型</div>
-                      <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-3">开启后按下方顺序尝试，最多 10 个；日志会记录 fallbackUsed 与实际使用的模型。</p>
+            <div className="space-y-4">
+              <Card>
+                <SectionTitle
+                  icon={<Shuffle className="h-4 w-4" />}
+                  title="全局重试与回退"
+                  subtitle="遇到上游超时、限流或 5xx 时自动重试同一模型，耗尽后按顺序回退到备用单模型。"
+                />
+                <div className="mt-4 space-y-4">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label="单模型最大重试次数" htmlFor="routing-retries" hint="0–5 次，两次尝试之间有短暂退避">
+                      <Select id="routing-retries" value={retries} onChange={(event) => setRetries(event.target.value)}>
+                        {['0', '1', '2', '3', '4', '5'].map((value) => (
+                          <option key={value} value={value}>
+                            {value} 次
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                    <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-4 py-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium text-ink">启用回退模型</div>
+                        <p className="mt-0.5 text-xs leading-relaxed text-ink-3">最多选择 10 个对外单模型，按顺序依次尝试。</p>
+                      </div>
+                      <Switch checked={fallbackEnabled} onChange={setFallbackEnabled} label="启用回退模型" />
                     </div>
-                    <Switch checked={fallbackEnabled} onChange={setFallbackEnabled} label="启用回退模型" />
                   </div>
-                </div>
-                <Field label="回退顺序（点击选择）" hint="按选择顺序依次尝试；再次点击取消。仅列出已发布的对外单模型；模型组请使用自身的成员故障转移。">
-                  {singleModels.length === 0 ? (
-                    <p className="text-xs text-ink-3">当前没有已发布的对外单模型，请先到「对外模型」添加。</p>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {singleModels.map((model) => {
-                        const index = fallbackModels.indexOf(model.qualified)
-                        const selected = index >= 0
-                        return (
-                          <button
-                            key={model.qualified}
-                            type="button"
-                            onClick={() => toggleFallbackModel(model.qualified)}
-                            className={cn(
-                              'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-colors',
-                              selected ? 'border-brand/35 bg-brand-soft text-brand' : 'border-line bg-surface-2 text-ink-2 hover:border-line-strong hover:text-ink'
-                            )}
-                            title={model.qualified}
-                          >
-                            {selected && <span className="rounded bg-brand px-1 text-[10px] font-semibold text-white dark:text-[#22090d]">{index + 1}</span>}
-                            <span className="max-w-44 truncate">{model.name}</span>
-                            <span className="max-w-32 truncate font-mono text-[10.5px] opacity-60">{model.providerName}</span>
-                          </button>
-                        )
-                      })}
+
+                  <Field label="回退顺序（点击选择或取消）" hint="模型组自带成员故障转移，这里仅列出对外单模型。">
+                    {singleModels.length === 0 ? (
+                      <p className="text-xs text-ink-3">当前没有已发布的对外单模型，请先到「对外模型」添加。</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {singleModels.map((model) => {
+                          const index = fallbackModels.indexOf(model.qualified)
+                          const selected = index >= 0
+                          return (
+                            <button
+                              key={model.qualified}
+                              type="button"
+                              onClick={() => toggleFallbackModel(model.qualified)}
+                              className={cn(
+                                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors',
+                                selected
+                                  ? 'border-brand/40 bg-brand-soft font-medium text-brand'
+                                  : 'border-line bg-surface-2 text-ink-2 hover:border-line-strong hover:text-ink'
+                              )}
+                              title={model.qualified}
+                            >
+                              {selected && (
+                                <span className="rounded bg-brand px-1 text-[10.5px] font-semibold text-white dark:text-[#22090d]">
+                                  {index + 1}
+                                </span>
+                              )}
+                              <span className="max-w-44 truncate">{model.name}</span>
+                              <span className="max-w-32 truncate font-mono text-[11px] opacity-70">{model.providerName}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </Field>
+
+                  {fallbackModels.length > 0 && (
+                    <div className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5 text-xs text-ink-2">
+                      当前回退链路：{fallbackModels.map((ref, index) => `${index + 1}. ${ref}`).join(' → ')}
                     </div>
                   )}
-                </Field>
-                {fallbackModels.length > 0 && (
-                  <div className="rounded-xl border border-line bg-surface-2/50 px-3 py-2 text-[11.5px] text-ink-2">
-                    回退顺序：{fallbackModels.map((ref, index) => `${index + 1}. ${ref}`).join(' → ')}
+
+                  <div className="flex items-center gap-2.5 pt-1">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={<Save className="h-3.5 w-3.5" />}
+                      onClick={() => void savePolicy()}
+                      loading={savingPolicy}
+                      disabled={!policyDirty}
+                    >
+                      {policyDirty ? '保存重试与回退策略' : '策略已保存'}
+                    </Button>
+                    {policyDirty && <span className="text-xs text-warn">有未保存的修改</span>}
                   </div>
-                )}
-                <div className="flex items-center gap-2">
-                  <Button variant="primary" size="sm" icon={<Save className="h-3.5 w-3.5" />} onClick={() => void savePolicy()} loading={savingPolicy} disabled={!aliasDirty}>
-                    {aliasDirty ? '保存重试与回退策略' : '策略已保存'}
-                  </Button>
-                  {aliasDirty && <span className="text-[11px] text-ink-3">有未保存的修改</span>}
                 </div>
-                </div>
-            </Card>
+              </Card>
+
+              <Disclosure title="哪些错误会触发重试与回退？">
+                仅 408 / 429 / 5xx 及网络连接错误会触发重试和回退；400 / 401 / 404 等请求参数或鉴权错误不会重试也不会回退。日志会记录实际使用的模型与是否发生回退。
+              </Disclosure>
+            </div>
           )}
 
           {tab === 'pricing' && (
             <Card>
               <SectionTitle
                 icon={<Gauge className="h-4 w-4" />}
-                title="模型单价"
-                subtitle="用于估算费用：按模型累计的输入 / 输出 Token × 每百万 Token 单价。模型可填短 ID 或 providerId:modelId（短 ID 会匹配同名的所有供应商）。单价只是看板估算，不参与计费。"
+                title="模型参考单价"
+                subtitle="按每百万输入 / 输出 Token 单价估算费用，仅用于「用量统计」看板展示。"
               />
-              <div className="mt-4 space-y-3">
+              <div className="mt-4 space-y-4">
                 <div className="flex items-end gap-3">
                   <Field label="货币单位" htmlFor="routing-currency" className="w-28">
-                    <Input id="routing-currency" value={currency} onChange={(event) => setCurrency(event.target.value)} maxLength={12} placeholder="USD" />
+                    <Input
+                      id="routing-currency"
+                      value={currency}
+                      onChange={(event) => setCurrency(event.target.value)}
+                      maxLength={12}
+                      placeholder="USD"
+                    />
                   </Field>
-                  <span className="pb-2.5 text-[11.5px] text-ink-3">仅作为费用展示后缀（如 USD、CNY、¥）</span>
+                  <span className="pb-2.5 text-xs text-ink-3">展示后缀（如 USD、CNY、¥）</span>
                 </div>
+
                 {pricingRows.length === 0 ? (
-                  <p className="rounded-xl border border-dashed border-line bg-surface-2/40 px-3.5 py-3 text-xs text-ink-3">还没有单价配置，费用看板显示为 0。点击下方按钮为常用模型添加单价。</p>
+                  <p className="rounded-xl border border-dashed border-line bg-surface-2/40 px-4 py-4 text-xs text-ink-3">
+                    还没有单价配置，费用看板将显示为 0。点击下方按钮为常用模型添加参考单价。
+                  </p>
                 ) : (
-                  <ul className="space-y-2">
+                  <ul className="space-y-2.5">
                     {pricingRows.map((row, index) => (
-                      <li key={row.id || `new-${index}`} className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(0,0.8fr)_auto] items-end gap-2">
-                        <Field label={index === 0 ? '模型' : undefined} htmlFor={`pricing-model-${index}`}>
+                      <li
+                        key={row.id || `new-${index}`}
+                        className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(0,0.8fr)_auto] items-end gap-2.5"
+                      >
+                        <Field label={index === 0 ? '模型（短 ID 或 provider:model）' : undefined} htmlFor={`pricing-model-${index}`}>
                           <Input
                             id={`pricing-model-${index}`}
                             value={row.model}
                             onChange={(event) => updatePricingRow(index, { model: event.target.value })}
-                            placeholder="mock-chat 或 providerId:modelId"
-                            className="font-mono text-[12px]"
+                            placeholder="gpt-4o 或 providerId:modelId"
+                            className="font-mono text-xs"
                             list="routing-model-options"
                           />
                         </Field>
@@ -457,7 +490,7 @@ export function RoutingPage() {
                             step="0.01"
                             value={row.inputPer1M}
                             onChange={(event) => updatePricingRow(index, { inputPer1M: event.target.value })}
-                            className="font-mono text-[12px]"
+                            className="font-mono text-xs"
                           />
                         </Field>
                         <Field label={index === 0 ? '输出 / 1M' : undefined} htmlFor={`pricing-out-${index}`}>
@@ -468,7 +501,7 @@ export function RoutingPage() {
                             step="0.01"
                             value={row.outputPer1M}
                             onChange={(event) => updatePricingRow(index, { outputPer1M: event.target.value })}
-                            className="font-mono text-[12px]"
+                            className="font-mono text-xs"
                           />
                         </Field>
                         <Button
@@ -483,12 +516,14 @@ export function RoutingPage() {
                     ))}
                   </ul>
                 )}
+
                 <datalist id="routing-model-options">
                   {models.map((model) => (
                     <option key={model.qualified} value={model.qualified} />
                   ))}
                 </datalist>
-                <div className="flex flex-wrap items-center gap-2">
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button
                     variant="secondary"
                     size="sm"
@@ -505,8 +540,6 @@ export function RoutingPage() {
               </div>
             </Card>
           )}
-
-          {tab === 'usage' && <UsageStatsPanel pricingCount={routing.settings.pricing.length} refreshKey={usageRefreshKey} />}
         </div>
       ) : null}
     </div>

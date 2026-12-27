@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from 'react'
-import { KeyRound, LogOut, Menu, Moon, ShieldCheck, Sun, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import {
+  CornerDownLeft,
+  KeyRound,
+  LogOut,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  ShieldCheck,
+  Sun,
+  X
+} from 'lucide-react'
 import { cn } from './utils'
 import { api, errorMessage, setAdminToken } from './api'
-import { Button, Field, Input, Spinner, ToastProvider } from './components/ui'
-import {
-  NAV_GROUPS,
-  groupForRoute,
-  isRoute,
-  lastRouteForGroup,
-  rememberGroupRoute,
-  type Route
-} from './navigation'
+import { Button, Field, Input, Modal, Spinner, ToastProvider } from './components/ui'
+import { ALL_ITEMS, NAV_GROUPS, groupForRoute, isRoute, itemForRoute, type Route } from './navigation'
 import { ProvidersPage } from './pages/ProvidersPage'
 import { GatewayPage } from './pages/GatewayPage'
+import { KeysPage } from './pages/KeysPage'
 import { McpPage } from './pages/McpPage'
 import { KnowledgePage } from './pages/KnowledgePage'
 import { MemoryPage } from './pages/MemoryPage'
@@ -22,29 +28,55 @@ import { SkillsPage } from './pages/SkillsPage'
 import { ExposedModelsPage } from './pages/ExposedModelsPage'
 import { RoutingPage } from './pages/RoutingPage'
 import { OverviewPage } from './pages/OverviewPage'
+import { UsagePage } from './pages/UsagePage'
 import { ChannelsPage } from './pages/ChannelsPage'
 import { MiniAppsPage } from './pages/MiniAppsPage'
+import { AuditPage } from './pages/AuditPage'
 import { BackupPage } from './pages/BackupPage'
 
 type Theme = 'light' | 'dark'
 
+const SIDEBAR_COLLAPSED_KEY = 'csw-sidebar-collapsed'
+
+function normalizeLegacyHash(rawHash: string): string | null {
+  if (!rawHash) return '#/overview'
+  if (/^#\/groups(\/|\?|$)/.test(rawHash)) {
+    return rawHash.replace(/^#\/groups/, '#/exposed')
+  }
+  if (/^#\/routing\?/.test(rawHash)) {
+    const query = rawHash.slice(rawHash.indexOf('?') + 1)
+    if (new URLSearchParams(query).get('tab') === 'usage') {
+      return '#/usage'
+    }
+  }
+  return null
+}
+
 function parseRoute(): Route {
-  const value = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]
-  // Legacy `#/groups` route now lives at `#/exposed` (对外模型).
-  const normalized = value === 'groups' ? 'exposed' : value
-  return isRoute(normalized) ? normalized : 'overview'
+  const raw = window.location.hash
+  const redirected = normalizeLegacyHash(raw)
+  const effective = redirected ?? raw
+  const value = effective.replace(/^#\/?/, '').split(/[/?]/)[0]
+  return isRoute(value) ? value : 'overview'
 }
 
 function readTheme(): Theme {
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 }
 
+function readSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 function BrandMark({ className }: { className?: string }) {
-  // Unique gradient id per instance: the desktop sidebar and mobile drawer render BrandMark at the
-  // same time, and a gradient defined inside a display:none subtree is not reliably resolvable.
+  // Unique gradient id per instance: desktop sidebar and mobile drawer can render simultaneously.
   const gradientId = `csw-brand-gradient-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
   return (
-    <svg viewBox="0 0 64 64" className={cn('h-9 w-9 shrink-0 drop-shadow-sm', className)} aria-hidden="true">
+    <svg viewBox="0 0 64 64" className={cn('h-8 w-8 shrink-0 drop-shadow-xs', className)} aria-hidden="true">
       <defs>
         <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#f0606f" />
@@ -84,20 +116,20 @@ function AdminLogin({ onSuccess }: { onSuccess: () => void }) {
   }
 
   return (
-    <div className="grid-dots flex min-h-screen items-center justify-center bg-canvas px-4 py-10">
+    <div className="flex min-h-screen items-center justify-center bg-canvas px-4 py-10">
       <form onSubmit={submit} className="w-full max-w-md rounded-2xl border border-line bg-surface p-6 shadow-pop sm:p-8">
         <div className="flex items-center gap-3">
-          <BrandMark />
+          <BrandMark className="h-9 w-9" />
           <div className="min-w-0">
             <h1 className="text-[17px] font-semibold tracking-tight text-ink">Cherry Studio Web</h1>
-            <p className="mt-0.5 text-xs font-medium tracking-wide text-ink-3">管理界面登录</p>
+            <p className="mt-0.5 text-xs font-medium text-ink-3">管理界面登录</p>
           </div>
         </div>
 
         <p className="mt-5 text-[13px] leading-relaxed text-ink-2">
-          服务端已启用管理接口访问令牌（
-          <code className="rounded bg-surface-3 px-1 font-mono text-[11.5px]">CHERRY_WEB_ADMIN_TOKEN</code>
-          ）。请输入管理员令牌后继续。
+          服务端已启用管理访问令牌（
+          <code className="rounded bg-surface-3 px-1 font-mono text-xs">CHERRY_WEB_ADMIN_TOKEN</code>
+          ），请输入后继续。
         </p>
 
         <Field label="管理员令牌" htmlFor="csw-admin-token" error={error || undefined} className="mt-5">
@@ -125,10 +157,9 @@ function AdminLogin({ onSuccess }: { onSuccess: () => void }) {
           登录管理界面
         </Button>
 
-        <div className="mt-5 space-y-1.5 rounded-xl border border-line bg-surface-2/70 px-3.5 py-3 text-[11.5px] leading-relaxed text-ink-3">
-          <p>· 管理员令牌来自服务端环境变量 CHERRY_WEB_ADMIN_TOKEN；修改令牌并重启服务后，旧令牌立即失效。</p>
-          <p>· 登录后令牌只保存在本机浏览器的 localStorage 中，并随管理 API 请求以 Authorization: Bearer 发送。</p>
-          <p>· 模型网关（/v1/*）与 MCP 聚合网关（/mcp）不受影响，继续使用各自的网关密钥。</p>
+        <div className="mt-5 space-y-1.5 rounded-xl border border-line bg-surface-2/70 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
+          <p>· 令牌仅保存在本机浏览器的 localStorage 中，修改服务端环境变量后旧令牌立即失效。</p>
+          <p>· /v1 模型网关与 /mcp 聚合网关不受影响，继续使用网关密钥鉴权。</p>
         </div>
       </form>
     </div>
@@ -136,162 +167,342 @@ function AdminLogin({ onSuccess }: { onSuccess: () => void }) {
 }
 
 /**
- * Two-column Cherry Studio style sidebar: a slim icon rail for top-level groups (总览 / 模型 / 知识 /
- * 自动化 / 系统) and a secondary menu listing the pages of the active group. Clicking a rail icon
- * returns to the last visited page of that group.
+ * Fixed-width, manually collapsible grouped sidebar.
+ * Eliminates layout jumping across routes and surfaces all 5 top-level groups cleanly.
  */
 function SidebarContent({
   route,
+  collapsed,
+  onToggleCollapse,
   onNavigate,
+  onOpenSearch,
   theme,
   onToggleTheme,
   onCloseMobile,
   onLogout
 }: {
   route: Route
+  collapsed: boolean
+  onToggleCollapse?: () => void
   onNavigate: (route: Route) => void
+  onOpenSearch: () => void
   theme: Theme
   onToggleTheme: () => void
   onCloseMobile?: () => void
   onLogout?: () => void
 }) {
-  const activeGroup = groupForRoute(route)
-  // Single-page groups (总览 / 系统) skip the secondary menu and only show the icon rail.
-  const hasSecondary = activeGroup.items.length > 1
+  const activeNavRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    activeNavRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [route])
 
   return (
-    <div className="flex h-full">
-      {/* Icon rail */}
-      <div className={cn('flex shrink-0 flex-col items-center border-r border-line bg-surface-2/60 py-4', hasSecondary ? 'w-[68px]' : 'w-full')}>
-        <div className="mb-4 flex h-9 w-9 items-center justify-center" title="Cherry Studio Web">
-          <BrandMark className="h-9 w-9" />
-        </div>
-        <nav className="flex w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5" aria-label="主导航分组">
-          {NAV_GROUPS.map((group) => {
-            const Icon = group.icon
-            const active = group.id === activeGroup.id
-            return (
-              <button
-                key={group.id}
-                type="button"
-                onClick={() => onNavigate(lastRouteForGroup(group))}
-                aria-label={group.label}
-                aria-current={active ? 'true' : undefined}
-                title={`${group.label} · ${group.caption}`}
-                className={cn(
-                  'group relative flex w-full flex-col items-center gap-1 rounded-xl px-1 py-2 transition-colors duration-150',
-                  active ? 'bg-brand-soft text-brand' : 'text-ink-2 hover:bg-surface-3 hover:text-ink'
-                )}
-              >
-                {active && <span className="absolute -left-1.5 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-brand" />}
-                <Icon className="h-[18px] w-[18px]" />
-                <span className="text-[11px] font-medium leading-none">{group.label}</span>
-              </button>
-            )
-          })}
-        </nav>
-        <div className="mt-2 flex flex-col items-center gap-1 border-t border-line px-2 pt-2.5">
+    <div className="flex h-full flex-col">
+      {/* Brand header */}
+      <div
+        className={cn(
+          'flex h-14 shrink-0 items-center border-b border-line/80',
+          collapsed ? 'justify-center px-2' : 'justify-between gap-2 px-3.5'
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => onNavigate('overview')}
+          className={cn('flex min-w-0 items-center gap-2.5 rounded-lg text-left transition-opacity hover:opacity-90', collapsed && 'justify-center')}
+          title="Cherry Studio Web"
+        >
+          <BrandMark />
+          {!collapsed && (
+            <span className="min-w-0">
+              <span className="block truncate text-[14px] font-semibold leading-tight tracking-tight text-ink">
+                Cherry Studio
+              </span>
+              <span className="block truncate text-[11px] leading-tight text-ink-3">Web 管理台</span>
+            </span>
+          )}
+        </button>
+
+        {!collapsed && onToggleCollapse && (
           <button
             type="button"
-            onClick={onToggleTheme}
-            aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
-            title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
+            onClick={onToggleCollapse}
+            aria-label="收起侧边栏"
+            title="收起侧边栏"
+            className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink"
           >
-            {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+            <PanelLeftClose className="h-4 w-4" />
           </button>
-          {onLogout && (
-            <button
-              type="button"
-              onClick={onLogout}
-              aria-label="退出管理登录"
-              title="退出管理登录"
-              className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-err-soft hover:text-err"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          )}
-          {onCloseMobile && !hasSecondary && (
-            <button
-              type="button"
-              onClick={onCloseMobile}
-              aria-label="关闭导航"
-              title="关闭导航"
-              className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-        </div>
+        )}
+
+        {onCloseMobile && (
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="关闭导航"
+            className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
       </div>
 
-      {/* Secondary menu */}
-      {hasSecondary && (
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex items-start justify-between gap-2 px-4 pb-3 pt-5">
-          <div className="min-w-0">
-            <div className="truncate text-[15px] font-semibold leading-5 tracking-tight text-ink">{activeGroup.label}</div>
-            <div className="mt-0.5 truncate text-[11px] leading-4 text-ink-3">
-              {activeGroup.caption} · {activeGroup.items.length} 个页面
+      {/* Quick jump search trigger */}
+      <div className={cn('shrink-0 pt-3', collapsed ? 'px-2.5' : 'px-3')}>
+        <button
+          type="button"
+          onClick={onOpenSearch}
+          title="快速跳转（⌘K / Ctrl+K）"
+          aria-label="快速跳转页面"
+          className={cn(
+            'flex w-full items-center rounded-xl border border-line bg-surface-2/80 text-xs text-ink-3 transition-colors hover:border-line-strong hover:bg-surface-3/70 hover:text-ink',
+            collapsed ? 'h-9 justify-center' : 'h-9 justify-between px-2.5'
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <Search className="h-3.5 w-3.5 shrink-0" />
+            {!collapsed && <span>快速跳转…</span>}
+          </span>
+          {!collapsed && (
+            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-ink-3">
+              ⌘K
+            </kbd>
+          )}
+        </button>
+      </div>
+
+      {/* Grouped navigation */}
+      <nav
+        className={cn('scroll-area flex-1 overflow-y-auto py-2', collapsed ? 'px-2' : 'px-2.5')}
+        aria-label="主导航"
+      >
+        {NAV_GROUPS.map((group, groupIndex) => (
+          <div key={group.id} className={cn(groupIndex > 0 && (collapsed ? 'mt-2.5 border-t border-line/80 pt-2.5' : 'mt-4'))}>
+            {!collapsed && (
+              <div className="mb-1 px-2.5 text-[11px] font-semibold tracking-wider text-ink-3">
+                {group.label}
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {group.items.map((item) => {
+                const Icon = item.icon
+                const active = item.route === route
+                return (
+                  <button
+                    key={item.route}
+                    ref={active ? activeNavRef : undefined}
+                    type="button"
+                    onClick={() => onNavigate(item.route)}
+                    aria-current={active ? 'page' : undefined}
+                    title={collapsed ? `${group.label} · ${item.label} — ${item.description}` : item.description}
+                    className={cn(
+                      'group relative flex w-full items-center rounded-lg text-left transition-colors duration-150',
+                      collapsed ? 'mx-auto h-9 w-10 justify-center' : 'h-[34px] gap-2.5 px-2.5 text-[13px]',
+                      active
+                        ? 'bg-brand-soft font-medium text-brand'
+                        : 'text-ink-2 hover:bg-surface-3/80 hover:text-ink'
+                    )}
+                  >
+                    {active && (
+                      <span
+                        className={cn(
+                          'absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand',
+                          collapsed && '-left-1'
+                        )}
+                      />
+                    )}
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="truncate">{item.label}</span>}
+                  </button>
+                )
+              })}
             </div>
           </div>
-          {onCloseMobile && (
-            <button
-              type="button"
-              onClick={onCloseMobile}
-              aria-label="关闭导航"
-              className="-mr-1 rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
-            >
-              <X className="h-4 w-4" />
-            </button>
+        ))}
+      </nav>
+
+      {/* Footer actions */}
+      <div className={cn('shrink-0 border-t border-line/80 py-2.5', collapsed ? 'flex flex-col items-center gap-1 px-2' : 'space-y-1 px-2.5')}>
+        {collapsed && onToggleCollapse && (
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="展开侧边栏"
+            title="展开侧边栏"
+            className="flex h-9 w-10 items-center justify-center rounded-lg text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
+          >
+            <PanelLeftOpen className="h-4 w-4" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          className={cn(
+            'flex items-center rounded-lg text-[13px] text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink',
+            collapsed ? 'h-9 w-10 justify-center' : 'h-8 w-full gap-2.5 px-2.5'
           )}
-        </div>
+        >
+          {theme === 'dark' ? <Moon className="h-4 w-4 shrink-0" /> : <Sun className="h-4 w-4 shrink-0" />}
+          {!collapsed && <span>{theme === 'dark' ? '深色外观' : '浅色外观'}</span>}
+        </button>
 
-        <nav className="flex-1 overflow-y-auto px-2.5 py-1" aria-label={`${activeGroup.label}页面`}>
-          <div className="space-y-0.5">
-            {activeGroup.items.map((item) => {
-              const Icon = item.icon
-              const active = item.route === route
-              return (
-                <button
-                  key={item.route}
-                  type="button"
-                  onClick={() => onNavigate(item.route)}
-                  aria-current={active ? 'page' : undefined}
-                  title={item.description}
-                  className={cn(
-                    'relative flex h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium transition-colors duration-150',
-                    active ? 'bg-brand-soft text-brand' : 'text-ink-2 hover:bg-surface-3 hover:text-ink'
-                  )}
-                >
-                  {active && <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand" />}
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              )
-            })}
-          </div>
-        </nav>
+        {onLogout && (
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="退出管理登录"
+            title="退出管理登录"
+            className={cn(
+              'flex items-center rounded-lg text-[13px] text-ink-2 transition-colors hover:bg-err-soft hover:text-err',
+              collapsed ? 'h-9 w-10 justify-center' : 'h-8 w-full gap-2.5 px-2.5'
+            )}
+          >
+            <LogOut className="h-4 w-4 shrink-0" />
+            {!collapsed && <span>退出登录</span>}
+          </button>
+        )}
 
-        <div className="px-4 pb-4 pt-2">
+        {!collapsed && (
           <div
-            className="flex items-center gap-1.5 text-[11px] leading-4 text-ink-3"
-            title="供应商密钥与 MCP 凭据均在本机加密保存，请求直接从本机发往上游；网关密钥明文仅展示一次。"
+            className="flex items-center gap-1.5 px-2.5 pt-1 text-[11.5px] text-ink-3"
+            title="供应商密钥与 MCP 凭据均在本机加密保存，请求直接从本机发往上游。"
           >
             <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-ok" />
             <span className="truncate">本地优先 · 密钥加密保存</span>
           </div>
-        </div>
+        )}
       </div>
-      )}
     </div>
+  )
+}
+
+/** Command palette for instant keyboard navigation across all routes (⌘K / Ctrl+K). */
+function QuickJumpModal({
+  open,
+  currentRoute,
+  onClose,
+  onSelect
+}: {
+  open: boolean
+  currentRoute: Route
+  onClose: () => void
+  onSelect: (route: Route) => void
+}) {
+  const [query, setQuery] = useState('')
+  const [cursor, setCursor] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const matches = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    if (!keyword) return ALL_ITEMS
+    return ALL_ITEMS.filter((item) => {
+      const group = groupForRoute(item.route)
+      const haystack = [item.label, item.description, item.route, group.label, ...(item.keywords || [])]
+      return haystack.some((text) => text.toLowerCase().includes(keyword))
+    })
+  }, [query])
+
+  useEffect(() => {
+    if (!open) return
+    setQuery('')
+    setCursor(0)
+    window.setTimeout(() => inputRef.current?.focus(), 20)
+  }, [open])
+
+  useEffect(() => {
+    setCursor(0)
+  }, [query])
+
+  const choose = (next: Route) => {
+    onSelect(next)
+    onClose()
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} size="md" closable={false} bodyClassName="p-0">
+      <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
+        <Search className="h-4 w-4 shrink-0 text-ink-3" />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setCursor((prev) => (matches.length > 0 ? (prev + 1) % matches.length : 0))
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setCursor((prev) => (matches.length > 0 ? (prev - 1 + matches.length) % matches.length : 0))
+            } else if (event.key === 'Enter' && matches[cursor]) {
+              event.preventDefault()
+              choose(matches[cursor].route)
+            }
+          }}
+          placeholder="搜索页面、功能或关键词（如 配额、Playground、WebDAV）…"
+          className="min-w-0 flex-1 bg-transparent text-sm text-ink placeholder:text-ink-3 focus:outline-none"
+          aria-label="快速跳转搜索"
+        />
+        <kbd className="rounded border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-3">ESC</kbd>
+      </div>
+
+      <div className="scroll-area max-h-[360px] overflow-y-auto p-2">
+        {matches.length === 0 ? (
+          <div className="px-4 py-10 text-center text-[13px] text-ink-3">没有匹配的页面</div>
+        ) : (
+          <ul className="space-y-0.5">
+            {matches.map((item, index) => {
+              const Icon = item.icon
+              const group = groupForRoute(item.route)
+              const highlighted = index === cursor
+              const isCurrent = item.route === currentRoute
+              return (
+                <li key={item.route}>
+                  <button
+                    type="button"
+                    onMouseEnter={() => setCursor(index)}
+                    onClick={() => choose(item.route)}
+                    className={cn(
+                      'flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors',
+                      highlighted ? 'bg-brand-soft/80 text-ink' : 'text-ink-2 hover:bg-surface-2'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                        highlighted ? 'bg-brand text-white dark:text-[#22090d]' : 'bg-surface-3 text-ink-2'
+                      )}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-2">
+                        <span className="truncate text-[13.5px] font-medium text-ink">{item.label}</span>
+                        <span className="rounded bg-surface-3 px-1.5 py-px text-[11px] text-ink-3">{group.label}</span>
+                        {isCurrent && <span className="text-[11px] font-medium text-brand">当前</span>}
+                      </span>
+                      <span className="mt-0.5 block truncate text-xs text-ink-3">{item.description}</span>
+                    </span>
+                    {highlighted && <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-brand" />}
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </Modal>
   )
 }
 
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute())
   const [theme, setTheme] = useState<Theme>(() => readTheme())
+  const [collapsed, setCollapsed] = useState<boolean>(() => readSidebarCollapsed())
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
   const [authState, setAuthState] = useState<'checking' | 'ok' | 'required'>('checking')
   const [authEnabled, setAuthEnabled] = useState(false)
 
@@ -305,7 +516,6 @@ export default function App() {
         setAuthState(status.required && !status.authenticated ? 'required' : 'ok')
       })
       .catch(() => {
-        // Backend unreachable: let the pages show their own connection error instead of blocking on login.
         if (!cancelled) setAuthState('ok')
       })
     const handleAuthRequired = () => setAuthState('required')
@@ -317,13 +527,12 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!window.location.hash) window.history.replaceState(null, '', '#/overview')
-    else if (/^#\/groups(\/|\?|$)/.test(window.location.hash)) window.history.replaceState(null, '', '#/exposed')
+    const initialRedirect = normalizeLegacyHash(window.location.hash)
+    if (initialRedirect) window.history.replaceState(null, '', initialRedirect)
+
     const handleHash = () => {
-      // Normalize the legacy `#/groups` hash in place so the address bar reflects `#/exposed`.
-      if (/^#\/groups(\/|\?|$)/.test(window.location.hash)) {
-        window.history.replaceState(null, '', window.location.hash.replace(/^#\/groups/, '#/exposed'))
-      }
+      const redirected = normalizeLegacyHash(window.location.hash)
+      if (redirected) window.history.replaceState(null, '', redirected)
       setRoute(parseRoute())
       setMobileOpen(false)
       window.scrollTo({ top: 0 })
@@ -332,10 +541,24 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHash)
   }, [])
 
-  // Remember the last visited page per group so the icon rail can jump straight back to it.
+  // Keep page document.title synced with current route.
   useEffect(() => {
-    rememberGroupRoute(route)
+    const item = itemForRoute(route)
+    document.title = `${item.label} · Cherry Studio Web`
   }, [route])
+
+  // Global ⌘K / Ctrl+K shortcut for Quick Jump.
+  useEffect(() => {
+    if (authState !== 'ok') return
+    const handleKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setSearchOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [authState])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
@@ -345,6 +568,14 @@ export default function App() {
       // storage may be unavailable in private mode
     }
   }, [theme])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsed])
 
   useEffect(() => {
     if (!mobileOpen) return
@@ -371,9 +602,8 @@ export default function App() {
   }, [])
 
   const toggleTheme = useCallback(() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')), [])
-
+  const toggleCollapsed = useCallback(() => setCollapsed((prev) => !prev), [])
   const handleLoggedIn = useCallback(() => setAuthState('ok'), [])
-
   const handleLogout = useCallback(() => {
     setAdminToken('')
     setAuthState('required')
@@ -394,20 +624,23 @@ export default function App() {
     return <AdminLogin onSuccess={handleLoggedIn} />
   }
 
-  const sidebarHasSecondary = groupForRoute(route).items.length > 1
+  const activeItem = itemForRoute(route)
 
   return (
     <ToastProvider>
-      {/* Desktop sidebar */}
+      {/* Desktop fixed-width collapsible sidebar */}
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-30 hidden border-r border-line bg-surface lg:block',
-          sidebarHasSecondary ? 'w-64' : 'w-[68px]'
+          'fixed inset-y-0 left-0 z-30 hidden border-r border-line bg-surface transition-[width] duration-200 lg:block',
+          collapsed ? 'w-[68px]' : 'w-[244px]'
         )}
       >
         <SidebarContent
           route={route}
+          collapsed={collapsed}
+          onToggleCollapse={toggleCollapsed}
           onNavigate={navigate}
+          onOpenSearch={() => setSearchOpen(true)}
           theme={theme}
           onToggleTheme={toggleTheme}
           onLogout={authEnabled ? handleLogout : undefined}
@@ -415,7 +648,7 @@ export default function App() {
       </aside>
 
       {/* Mobile top bar */}
-      <header className="sticky top-0 z-30 flex items-center gap-2 border-b border-line bg-surface/90 px-3 py-2.5 backdrop-blur-md lg:hidden">
+      <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b border-line bg-surface/95 px-3 backdrop-blur-md lg:hidden">
         <button
           type="button"
           onClick={() => setMobileOpen(true)}
@@ -426,8 +659,16 @@ export default function App() {
         </button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <BrandMark className="h-7 w-7" />
-          <span className="truncate text-sm font-semibold tracking-tight text-ink">Cherry Studio Web</span>
+          <span className="truncate text-sm font-semibold tracking-tight text-ink">{activeItem.label}</span>
         </div>
+        <button
+          type="button"
+          onClick={() => setSearchOpen(true)}
+          aria-label="快速跳转"
+          className="rounded-lg p-2 text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
+        >
+          <Search className="h-4.5 w-4.5" />
+        </button>
         <button
           type="button"
           onClick={toggleTheme}
@@ -442,15 +683,15 @@ export default function App() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden" role="dialog" aria-modal="true" aria-label="导航">
           <div className="absolute inset-0 animate-fade-in bg-black/45 backdrop-blur-[2px] dark:bg-black/65" onClick={() => setMobileOpen(false)} />
-          <aside
-            className={cn(
-              'absolute inset-y-0 left-0 animate-pop-in border-r border-line bg-surface shadow-pop',
-              sidebarHasSecondary ? 'w-[min(264px,86vw)]' : 'w-[68px]'
-            )}
-          >
+          <aside className="absolute inset-y-0 left-0 w-[min(264px,86vw)] animate-pop-in border-r border-line bg-surface shadow-pop">
             <SidebarContent
               route={route}
+              collapsed={false}
               onNavigate={navigate}
+              onOpenSearch={() => {
+                setMobileOpen(false)
+                setSearchOpen(true)
+              }}
               theme={theme}
               onToggleTheme={toggleTheme}
               onCloseMobile={() => setMobileOpen(false)}
@@ -460,24 +701,36 @@ export default function App() {
         </div>
       )}
 
-      <div className={cn(sidebarHasSecondary ? 'lg:pl-64' : 'lg:pl-[68px]')}>
-        <main className="mx-auto w-full max-w-[1480px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {route === 'overview' && <OverviewPage onOpenUsage={() => { window.location.hash = '#/routing?tab=usage' }} />}
+      {/* Main workspace */}
+      <div className={cn('transition-[padding] duration-200', collapsed ? 'lg:pl-[68px]' : 'lg:pl-[244px]')}>
+        <main className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-7">
+          {route === 'overview' && <OverviewPage onNavigate={navigate} />}
+          {route === 'usage' && <UsagePage onOpenPricing={() => { window.location.hash = '#/routing?tab=pricing' }} />}
           {route === 'providers' && <ProvidersPage onOpenGateway={() => navigate('gateway')} />}
-          {route === 'gateway' && <GatewayPage onOpenProviders={() => navigate('providers')} onOpenExposedModels={() => navigate('exposed')} />}
-          {route === 'mcp' && <McpPage onOpenGateway={() => navigate('gateway')} />}
+          {route === 'exposed' && <ExposedModelsPage onOpenGateway={() => navigate('gateway')} />}
+          {route === 'gateway' && (
+            <GatewayPage
+              onOpenProviders={() => navigate('providers')}
+              onOpenExposedModels={() => navigate('exposed')}
+              onOpenKeys={() => navigate('keys')}
+            />
+          )}
+          {route === 'keys' && <KeysPage onOpenGateway={() => navigate('gateway')} onOpenMcp={() => navigate('mcp')} />}
+          {route === 'routing' && <RoutingPage onOpenUsage={() => navigate('usage')} />}
+          {route === 'mcp' && <McpPage onOpenGateway={() => navigate('keys')} />}
           {route === 'knowledge' && <KnowledgePage />}
           {route === 'memory' && <MemoryPage />}
-          {route === 'tasks' && <TasksPage />}
           {route === 'prompts' && <PromptsPage />}
           {route === 'skills' && <SkillsPage />}
+          {route === 'tasks' && <TasksPage />}
           {route === 'channels' && <ChannelsPage />}
           {route === 'apps' && <MiniAppsPage />}
-          {route === 'exposed' && <ExposedModelsPage onOpenGateway={() => navigate('gateway')} />}
-          {route === 'routing' && <RoutingPage />}
+          {route === 'audit' && <AuditPage />}
           {route === 'backup' && <BackupPage />}
         </main>
       </div>
+
+      <QuickJumpModal open={searchOpen} currentRoute={route} onClose={() => setSearchOpen(false)} onSelect={navigate} />
     </ToastProvider>
   )
 }

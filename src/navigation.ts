@@ -1,9 +1,12 @@
 import {
+  BarChart3,
   BookOpen,
   Boxes,
   Brain,
   CalendarClock,
   Cloud,
+  FileClock,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LayoutGrid,
@@ -11,24 +14,27 @@ import {
   MessageSquareText,
   PackageOpen,
   Plug,
-  Route,
+  Route as RouteIcon,
   Router
 } from 'lucide-react'
 
 export type Route =
   | 'overview'
+  | 'usage'
   | 'providers'
+  | 'exposed'
   | 'gateway'
+  | 'keys'
+  | 'routing'
   | 'mcp'
   | 'knowledge'
   | 'memory'
-  | 'tasks'
   | 'prompts'
   | 'skills'
+  | 'tasks'
   | 'channels'
   | 'apps'
-  | 'exposed'
-  | 'routing'
+  | 'audit'
   | 'backup'
 
 export type NavIcon = typeof LayoutDashboard
@@ -36,75 +42,172 @@ export type NavIcon = typeof LayoutDashboard
 export interface NavItem {
   route: Route
   label: string
-  /** Short one-line hint, shown as a tooltip and on the secondary menu row. */
+  /** Short one-line hint shown in tooltips and quick jump search. */
   description: string
   icon: NavIcon
+  /** Extra search keywords for quick jump (⌘K). */
+  keywords?: string[]
 }
 
 export interface NavGroup {
   id: string
   label: string
-  /** Small caption shown under the group title in the secondary menu. */
-  caption: string
-  icon: NavIcon
   items: NavItem[]
 }
 
 /**
- * Two-level navigation: the icon rail shows the groups below, and the secondary menu lists the
- * pages of the active group (Cherry Studio style). Keep this as the single source of truth for
- * routes, labels and icons.
+ * Single source of truth for top-level navigation groups, routes, labels, and icons.
+ * Grouped by user mental model so related capabilities live together and every group is balanced.
  */
 export const NAV_GROUPS: NavGroup[] = [
   {
-    id: 'overview',
-    label: '总览',
-    caption: '服务状态与用量',
-    icon: LayoutDashboard,
-    items: [{ route: 'overview', label: '总览', description: '服务状态、配额与审计', icon: LayoutDashboard }]
-  },
-  {
-    id: 'models',
-    label: '模型',
-    caption: '模型与接入',
-    icon: Boxes,
+    id: 'workbench',
+    label: '工作台',
     items: [
-      { route: 'providers', label: '模型服务', description: '供应商、账号与模型列表', icon: Boxes },
-      { route: 'exposed', label: '对外模型', description: '发布可被客户端调用的模型与模型组', icon: PackageOpen },
-      { route: 'gateway', label: 'API 网关', description: '统一接口与调用日志', icon: Router },
-      { route: 'routing', label: '路由与用量', description: '别名、回退、费用看板', icon: Route }
+      {
+        route: 'overview',
+        label: '总览',
+        description: '服务状态、核心指标与模块入口',
+        icon: LayoutDashboard,
+        keywords: ['dashboard', 'home', '状态', '首页']
+      },
+      {
+        route: 'usage',
+        label: '用量统计',
+        description: 'Token 构成、趋势、缓存命中与性能',
+        icon: BarChart3,
+        keywords: ['tokens', 'cost', '费用', '统计', '缓存']
+      }
     ]
   },
   {
-    id: 'knowledge',
-    label: '知识',
-    caption: '知识与工具',
-    icon: BookOpen,
+    id: 'models',
+    label: '模型与网关',
     items: [
-      { route: 'mcp', label: 'MCP 服务器', description: '工具、资源与 Prompt', icon: Plug },
-      { route: 'knowledge', label: '知识库', description: '文档向量化与检索', icon: BookOpen },
-      { route: 'memory', label: '记忆', description: '跨 Agent 长期记忆', icon: Brain },
-      { route: 'prompts', label: '提示词库', description: '模板与 MCP Prompts', icon: MessageSquareText },
-      { route: 'skills', label: 'Skills', description: '技能包与分发', icon: Layers }
+      {
+        route: 'providers',
+        label: '模型服务',
+        description: '供应商、Cherry Plus 与模型列表',
+        icon: Boxes,
+        keywords: ['provider', 'openai', 'anthropic', 'gemini', 'cherry plus', '提供商']
+      },
+      {
+        route: 'exposed',
+        label: '对外模型',
+        description: '发布对外单模型与高可用模型组',
+        icon: PackageOpen,
+        keywords: ['model group', 'failover', '模型组', '熔断', '负载均衡']
+      },
+      {
+        route: 'gateway',
+        label: 'API 网关',
+        description: '统一接口、Playground 调试与调用日志',
+        icon: Router,
+        keywords: ['playground', 'logs', 'v1', '调试', '日志', '端点']
+      },
+      {
+        route: 'keys',
+        label: '密钥与权限',
+        description: '网关密钥、请求配额与 MCP 权限',
+        icon: KeyRound,
+        keywords: ['api key', 'quota', 'token', 'mcp', '配额', '权限', '白名单']
+      },
+      {
+        route: 'routing',
+        label: '路由与单价',
+        description: '模型别名、重试回退与费用单价',
+        icon: RouteIcon,
+        keywords: ['alias', 'fallback', 'pricing', '别名', '回退', '重试', '单价']
+      }
+    ]
+  },
+  {
+    id: 'capabilities',
+    label: '能力与工具',
+    items: [
+      {
+        route: 'mcp',
+        label: 'MCP 与联网',
+        description: 'MCP 服务器、聚合网关与内置联网工具',
+        icon: Plug,
+        keywords: ['web_search', 'web_fetch', 'stdio', 'sse', '工具']
+      },
+      {
+        route: 'knowledge',
+        label: '知识库',
+        description: '文档向量化、切片与语义检索',
+        icon: BookOpen,
+        keywords: ['rag', 'embedding', '向量', '文档']
+      },
+      {
+        route: 'memory',
+        label: '长期记忆',
+        description: '跨 Agent 长期记忆与命名空间',
+        icon: Brain,
+        keywords: ['namespace', 'agent', '记忆']
+      },
+      {
+        route: 'prompts',
+        label: '提示词库',
+        description: '可复用提示词模板与 MCP Prompts',
+        icon: MessageSquareText,
+        keywords: ['template', 'prompt', '模板']
+      },
+      {
+        route: 'skills',
+        label: 'Skills',
+        description: '技能包管理与分发',
+        icon: Layers,
+        keywords: ['skill', '技能']
+      }
     ]
   },
   {
     id: 'automation',
-    label: '自动化',
-    caption: '自动化与分发',
-    icon: CalendarClock,
+    label: '自动化与扩展',
     items: [
-      { route: 'tasks', label: '定时任务', description: 'Cron 调度与 Webhook', icon: CalendarClock },
-      { route: 'channels', label: 'IM 频道', description: 'Telegram 与 Webhook 双向对话', icon: MessageCircle },
-      { route: 'apps', label: 'Mini Apps', description: '沙箱托管的 HTML 小工具', icon: LayoutGrid }
+      {
+        route: 'tasks',
+        label: '定时任务',
+        description: 'Cron 调度与入站 / 出站 Webhook',
+        icon: CalendarClock,
+        keywords: ['cron', 'webhook', 'schedule', '调度']
+      },
+      {
+        route: 'channels',
+        label: 'IM 频道',
+        description: 'Telegram Bot 与 Webhook 双向对话',
+        icon: MessageCircle,
+        keywords: ['telegram', 'bot', 'im', '机器人']
+      },
+      {
+        route: 'apps',
+        label: 'Mini Apps',
+        description: '沙箱托管的单文件 HTML 小工具',
+        icon: LayoutGrid,
+        keywords: ['html', 'widget', '沙箱', '小工具']
+      }
     ]
   },
   {
     id: 'system',
     label: '系统',
-    caption: '备份与安全',
-    icon: Cloud,
-    items: [{ route: 'backup', label: '备份与同步', description: '快照导出与 WebDAV', icon: Cloud }]
+    items: [
+      {
+        route: 'audit',
+        label: '审计日志',
+        description: '管理端写操作记录与安全追溯',
+        icon: FileClock,
+        keywords: ['security', 'log', '审计', '安全']
+      },
+      {
+        route: 'backup',
+        label: '备份与同步',
+        description: '本地 JSON 快照导出与 WebDAV 同步',
+        icon: Cloud,
+        keywords: ['webdav', 'export', 'import', '快照', '恢复']
+      }
+    ]
   }
 ]
 
@@ -122,26 +225,4 @@ export function groupForRoute(route: Route): NavGroup {
 
 export function itemForRoute(route: Route): NavItem {
   return ALL_ITEMS.find((item) => item.route === route) || ALL_ITEMS[0]
-}
-
-const LAST_ROUTE_KEY = 'csw-nav-last:'
-
-/** Remember the last visited page of each group so clicking a rail icon returns there. */
-export function rememberGroupRoute(route: Route): void {
-  try {
-    localStorage.setItem(`${LAST_ROUTE_KEY}${groupForRoute(route).id}`, route)
-  } catch {
-    // storage may be unavailable in private mode
-  }
-}
-
-/** Resolve the page to open when a group icon is clicked (falls back to the first page). */
-export function lastRouteForGroup(group: NavGroup): Route {
-  try {
-    const saved = localStorage.getItem(`${LAST_ROUTE_KEY}${group.id}`)
-    if (saved && group.items.some((item) => item.route === saved)) return saved as Route
-  } catch {
-    // ignore storage errors
-  }
-  return group.items[0].route
 }
