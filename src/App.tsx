@@ -1,29 +1,16 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import {
-  BookOpen,
-  Boxes,
-  Brain,
-  CalendarClock,
-  Cloud,
-  KeyRound,
-  Layers,
-  LayoutDashboard,
-  LayoutGrid,
-  LogOut,
-  Menu,
-  MessageCircle,
-  MessageSquareText,
-  Moon,
-  Plug,
-  Route,
-  Router,
-  ShieldCheck,
-  Sun,
-  X
-} from 'lucide-react'
+import { useCallback, useEffect, useId, useState, type FormEvent } from 'react'
+import { KeyRound, LogOut, Menu, Moon, ShieldCheck, Sun, X } from 'lucide-react'
 import { cn } from './utils'
 import { api, errorMessage, setAdminToken } from './api'
 import { Button, Field, Input, Spinner, ToastProvider } from './components/ui'
+import {
+  NAV_GROUPS,
+  groupForRoute,
+  isRoute,
+  lastRouteForGroup,
+  rememberGroupRoute,
+  type Route
+} from './navigation'
 import { ProvidersPage } from './pages/ProvidersPage'
 import { GatewayPage } from './pages/GatewayPage'
 import { McpPage } from './pages/McpPage'
@@ -39,60 +26,11 @@ import { ChannelsPage } from './pages/ChannelsPage'
 import { MiniAppsPage } from './pages/MiniAppsPage'
 import { BackupPage } from './pages/BackupPage'
 
-type Route =
-  | 'overview'
-  | 'providers'
-  | 'gateway'
-  | 'mcp'
-  | 'knowledge'
-  | 'memory'
-  | 'tasks'
-  | 'prompts'
-  | 'skills'
-  | 'channels'
-  | 'apps'
-  | 'groups'
-  | 'routing'
-  | 'backup'
 type Theme = 'light' | 'dark'
 
-const NAV_ITEMS: Array<{ route: Route; label: string; description: string; icon: typeof Boxes }> = [
-  { route: 'overview', label: '总览', description: '服务状态、配额与审计', icon: LayoutDashboard },
-  { route: 'providers', label: '模型服务', description: '供应商与模型列表', icon: Boxes },
-  { route: 'gateway', label: 'API 网关', description: '统一接口与调用日志', icon: Router },
-  { route: 'mcp', label: 'MCP 服务器', description: '工具、资源与 Prompt', icon: Plug },
-  { route: 'knowledge', label: '知识库', description: '文档向量化与检索', icon: BookOpen },
-  { route: 'memory', label: '记忆', description: '跨 Agent 长期记忆', icon: Brain },
-  { route: 'tasks', label: '定时任务', description: 'Cron 调度与 Webhook', icon: CalendarClock },
-  { route: 'prompts', label: '提示词库', description: '模板与 MCP Prompts', icon: MessageSquareText },
-  { route: 'skills', label: 'Skills', description: '技能包与分发', icon: Layers },
-  { route: 'channels', label: 'IM 频道', description: 'Telegram 与 Webhook 双向对话', icon: MessageCircle },
-  { route: 'apps', label: 'Mini Apps', description: '沙箱托管的 HTML 小工具', icon: LayoutGrid },
-  { route: 'groups', label: '模型组', description: '高可用、故障转移与健康检查', icon: Boxes },
-  { route: 'routing', label: '路由与用量', description: '别名、回退、费用看板', icon: Route },
-  { route: 'backup', label: '备份与同步', description: '快照导出与 WebDAV', icon: Cloud }
-]
-
-const ROUTES: Route[] = [
-  'overview',
-  'providers',
-  'gateway',
-  'mcp',
-  'knowledge',
-  'memory',
-  'tasks',
-  'prompts',
-  'skills',
-  'channels',
-  'apps',
-  'groups',
-  'routing',
-  'backup'
-]
-
 function parseRoute(): Route {
-  const value = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0] as Route
-  return ROUTES.includes(value) ? value : 'overview'
+  const value = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]
+  return isRoute(value) ? value : 'overview'
 }
 
 function readTheme(): Theme {
@@ -100,15 +38,18 @@ function readTheme(): Theme {
 }
 
 function BrandMark({ className }: { className?: string }) {
+  // Unique gradient id per instance: the desktop sidebar and mobile drawer render BrandMark at the
+  // same time, and a gradient defined inside a display:none subtree is not reliably resolvable.
+  const gradientId = `csw-brand-gradient-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
   return (
     <svg viewBox="0 0 64 64" className={cn('h-9 w-9 shrink-0 drop-shadow-sm', className)} aria-hidden="true">
       <defs>
-        <linearGradient id="csw-brand-gradient" x1="0" y1="0" x2="1" y2="1">
+        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#f0606f" />
           <stop offset="1" stopColor="#c73c4e" />
         </linearGradient>
       </defs>
-      <rect width="64" height="64" rx="16" fill="url(#csw-brand-gradient)" />
+      <rect width="64" height="64" rx="16" fill={`url(#${gradientId})`} />
       <circle cx="25" cy="38" r="12" fill="white" fillOpacity="0.95" />
       <circle cx="42" cy="38" r="12" fill="white" fillOpacity="0.7" />
       <path d="M33 28c0-8 4-13 10-15-1 7-5 12-10 15z" fill="#a7e3b5" />
@@ -192,6 +133,11 @@ function AdminLogin({ onSuccess }: { onSuccess: () => void }) {
   )
 }
 
+/**
+ * Two-column Cherry Studio style sidebar: a slim icon rail for top-level groups (总览 / 模型 / 知识 /
+ * 自动化 / 系统) and a secondary menu listing the pages of the active group. Clicking a rail icon
+ * returns to the last visited page of that group.
+ */
 function SidebarContent({
   route,
   onNavigate,
@@ -207,103 +153,119 @@ function SidebarContent({
   onCloseMobile?: () => void
   onLogout?: () => void
 }) {
-  return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center gap-3 px-5 pb-5 pt-5">
-        <BrandMark />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[15px] font-semibold leading-5 tracking-tight text-ink">Cherry Studio Web</div>
-          <div className="mt-0.5 text-[11px] font-medium tracking-wide text-ink-3">本地 Agent 的在线能力中心</div>
-        </div>
-        {onCloseMobile && (
-          <button
-            type="button"
-            onClick={onCloseMobile}
-            aria-label="关闭导航"
-            className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
-          >
-            <X className="h-4.5 w-4.5" />
-          </button>
-        )}
-      </div>
+  const activeGroup = groupForRoute(route)
 
-      <nav className="flex-1 overflow-y-auto px-3 py-2" aria-label="主导航">
-        <div className="px-2.5 pb-2 text-[10.5px] font-semibold uppercase tracking-[0.14em] text-ink-3">工作台</div>
-        <div className="space-y-1">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon
-            const active = route === item.route
+  return (
+    <div className="flex h-full">
+      {/* Icon rail */}
+      <div className="flex w-[68px] shrink-0 flex-col items-center border-r border-line bg-surface-2/60 py-4">
+        <div className="mb-4 flex h-9 w-9 items-center justify-center" title="Cherry Studio Web">
+          <BrandMark className="h-9 w-9" />
+        </div>
+        <nav className="flex w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5" aria-label="主导航分组">
+          {NAV_GROUPS.map((group) => {
+            const Icon = group.icon
+            const active = group.id === activeGroup.id
             return (
               <button
-                key={item.route}
+                key={group.id}
                 type="button"
-                onClick={() => onNavigate(item.route)}
-                aria-current={active ? 'page' : undefined}
+                onClick={() => onNavigate(lastRouteForGroup(group))}
+                aria-label={group.label}
+                aria-current={active ? 'true' : undefined}
+                title={`${group.label} · ${group.caption}`}
                 className={cn(
-                  'group relative flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-all duration-150',
-                  active
-                    ? 'bg-brand-soft text-brand shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--brand)_18%,transparent)]'
-                    : 'text-ink-2 hover:bg-surface-3 hover:text-ink'
+                  'group relative flex w-full flex-col items-center gap-1 rounded-xl px-1 py-2 transition-colors duration-150',
+                  active ? 'bg-brand-soft text-brand' : 'text-ink-2 hover:bg-surface-3 hover:text-ink'
                 )}
               >
-                <span
-                  className={cn(
-                    'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors',
-                    active ? 'bg-brand text-white shadow-xs dark:text-[#22090d]' : 'bg-surface-3 text-ink-2 group-hover:bg-surface group-hover:text-ink'
-                  )}
-                >
-                  <Icon className="h-4 w-4" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className={cn('block text-[13.5px] font-semibold leading-5', active ? 'text-brand' : 'text-ink')}>{item.label}</span>
-                  <span className="mt-0.5 block truncate text-[11px] leading-4 text-ink-3">{item.description}</span>
-                </span>
+                {active && <span className="absolute -left-1.5 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-brand" />}
+                <Icon className="h-[18px] w-[18px]" />
+                <span className="text-[11px] font-medium leading-none">{group.label}</span>
               </button>
             )
           })}
-        </div>
-      </nav>
-
-      <div className="space-y-2.5 px-3 pb-4">
-        <div className="rounded-xl border border-line bg-surface-2/80 p-3.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-            <ShieldCheck className="h-3.5 w-3.5 text-ok" />
-            本地优先
-          </div>
-          <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-3">
-            供应商密钥与 MCP 凭据均在本机加密保存，请求直接从本机发往上游。
-          </p>
-          <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-ink-3">
-            <KeyRound className="h-3 w-3" />
-            网关密钥明文仅展示一次
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-[13px] font-medium text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
-        >
-          <span className="inline-flex items-center gap-2">
-            {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
-            {theme === 'dark' ? '深色外观' : '浅色外观'}
-          </span>
-          <span className="rounded-md bg-surface-3 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-3">
-            {theme === 'dark' ? '切换到浅色' : '切换到深色'}
-          </span>
-        </button>
-        {onLogout && (
+        </nav>
+        <div className="mt-2 flex flex-col items-center gap-1 border-t border-line px-2 pt-2.5">
           <button
             type="button"
-            onClick={onLogout}
-            className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-[13px] font-medium text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
+            onClick={onToggleTheme}
+            aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+            title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
           >
-            <span className="inline-flex items-center gap-2">
-              <LogOut className="h-4 w-4" />
-              退出管理登录
-            </span>
-            <span className="rounded-md bg-surface-3 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-3">已启用令牌</span>
+            {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
-        )}
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label="退出管理登录"
+              title="退出管理登录"
+              className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-err-soft hover:text-err"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Secondary menu */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex items-start justify-between gap-2 px-4 pb-3 pt-5">
+          <div className="min-w-0">
+            <div className="truncate text-[15px] font-semibold leading-5 tracking-tight text-ink">{activeGroup.label}</div>
+            <div className="mt-0.5 truncate text-[11px] leading-4 text-ink-3">
+              {activeGroup.caption} · {activeGroup.items.length} 个页面
+            </div>
+          </div>
+          {onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="关闭导航"
+              className="-mr-1 rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-2.5 py-1" aria-label={`${activeGroup.label}页面`}>
+          <div className="space-y-0.5">
+            {activeGroup.items.map((item) => {
+              const Icon = item.icon
+              const active = item.route === route
+              return (
+                <button
+                  key={item.route}
+                  type="button"
+                  onClick={() => onNavigate(item.route)}
+                  aria-current={active ? 'page' : undefined}
+                  title={item.description}
+                  className={cn(
+                    'relative flex h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium transition-colors duration-150',
+                    active ? 'bg-brand-soft text-brand' : 'text-ink-2 hover:bg-surface-3 hover:text-ink'
+                  )}
+                >
+                  {active && <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand" />}
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </nav>
+
+        <div className="px-4 pb-4 pt-2">
+          <div
+            className="flex items-center gap-1.5 text-[11px] leading-4 text-ink-3"
+            title="供应商密钥与 MCP 凭据均在本机加密保存，请求直接从本机发往上游；网关密钥明文仅展示一次。"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-ok" />
+            <span className="truncate">本地优先 · 密钥加密保存</span>
+          </div>
+        </div>
       </div>
     </div>
   )
@@ -347,6 +309,11 @@ export default function App() {
     window.addEventListener('hashchange', handleHash)
     return () => window.removeEventListener('hashchange', handleHash)
   }, [])
+
+  // Remember the last visited page per group so the icon rail can jump straight back to it.
+  useEffect(() => {
+    rememberGroupRoute(route)
+  }, [route])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
@@ -446,7 +413,7 @@ export default function App() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden" role="dialog" aria-modal="true" aria-label="导航">
           <div className="absolute inset-0 animate-fade-in bg-black/45 backdrop-blur-[2px] dark:bg-black/65" onClick={() => setMobileOpen(false)} />
-          <aside className="absolute inset-y-0 left-0 w-[min(290px,86vw)] animate-pop-in border-r border-line bg-surface shadow-pop">
+          <aside className="absolute inset-y-0 left-0 w-[min(264px,86vw)] animate-pop-in border-r border-line bg-surface shadow-pop">
             <SidebarContent
               route={route}
               onNavigate={navigate}

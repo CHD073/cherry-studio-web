@@ -57,6 +57,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl)
   const [apiKey, setApiKey] = useState(provider.apiKey)
   const [protocol, setProtocol] = useState<Protocol>(provider.protocol)
+  const [tab, setTab] = useState<'models' | 'connection'>(() => (provider.models.length === 0 ? 'connection' : 'models'))
 
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -216,9 +217,8 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const showLinks = Boolean(provider.website || provider.docsUrl || provider.apiKeyUrl)
 
   return (
-    <div className="space-y-4 sm:space-y-5">
-      <Card>
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+    <div className="p-4 sm:p-5">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex min-w-0 items-start gap-3.5">
             <ProviderAvatar name={name || provider.name} color={provider.color} size="xl" />
             <div className="min-w-0">
@@ -266,16 +266,46 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           </div>
         </div>
 
-        <div className="mt-5 border-t border-line pt-5">
-          <div className="mb-4 flex items-center gap-2">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-surface-3 text-ink-2">
+        <div className="mt-4 flex items-center justify-between gap-2 border-b border-line">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTab('models')}
+              className={cn(
+                '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
+                tab === 'models' ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
+              )}
+            >
+              <Boxes className="h-3.5 w-3.5" />
+              模型管理
+              <span className={cn('rounded-full px-1.5 text-[10.5px] leading-4', tab === 'models' ? 'bg-brand-soft text-brand' : 'bg-surface-3 text-ink-3')}>{total}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('connection')}
+              className={cn(
+                '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
+                tab === 'connection' ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
+              )}
+            >
               <Settings2 className="h-3.5 w-3.5" />
-            </span>
-            <h3 className="text-[13px] font-semibold text-ink">连接设置</h3>
-            <span className="text-xs text-ink-3">测试连接会使用下方表单中当前填写的地址与密钥，无需先保存</span>
+              连接设置
+              {dirty && <span className="h-1.5 w-1.5 rounded-full bg-warn" title="有未保存的修改" />}
+            </button>
           </div>
+          <div className="hidden text-[11px] text-ink-3 sm:block">
+            {tab === 'models' ? `${enabledCount} 个已启用 · 启用的模型会暴露在 /v1/models` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
+          </div>
+        </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {tab === 'connection' && (
+          <div className="pt-4">
+            <div className="mb-4 flex items-center gap-2">
+              <h3 className="text-[13px] font-semibold text-ink">连接设置</h3>
+              <span className="text-xs text-ink-3">测试连接使用当前填写的地址与密钥，无需先保存</span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="显示名称" htmlFor="detail-provider-name">
               <Input id="detail-provider-name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} placeholder="提供商名称" />
             </Field>
@@ -380,16 +410,17 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             >
               删除提供商
             </Button>
+            </div>
           </div>
-        </div>
-      </Card>
+        )}
 
-      <Card>
-        <SectionTitle
-          icon={<Boxes className="h-4 w-4" />}
-          title="模型列表"
-          subtitle={`共 ${total} 个模型，${enabledCount} 个已启用。启用的模型会暴露在 API 网关的 /v1/models 中。`}
-          actions={
+        {tab === 'models' && (
+          <div className="pt-4">
+            <SectionTitle
+              icon={<Boxes className="h-4 w-4" />}
+              title="模型列表"
+              subtitle={`共 ${total} 个模型，${enabledCount} 个已启用。启用的模型会暴露在 API 网关的 /v1/models 中。`}
+              actions={
             <>
               <Button variant="secondary" size="sm" icon={<Download className="h-3.5 w-3.5" />} onClick={() => setFetchOpen(true)} disabled={bulkBusy}>
                 从上游获取
@@ -561,7 +592,8 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             前往网关测试 <ArrowUpRight className="h-3 w-3" />
           </button>
         </div>
-      </Card>
+          </div>
+        )}
 
       {fetchOpen && (
         <FetchModelsModal

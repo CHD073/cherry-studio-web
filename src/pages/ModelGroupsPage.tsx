@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Activity,
   Boxes,
+  ChevronRight,
   CircleAlert,
   Clock,
   Pencil,
   Plus,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Trash2,
   Zap
@@ -34,11 +36,9 @@ import {
   Modal,
   Notice,
   PageHeader,
-  SectionTitle,
   Select,
   Spinner,
   Switch,
-  Textarea,
   useToast
 } from '../components/ui'
 
@@ -61,6 +61,8 @@ const FAILOVER_OPTIONS: Array<{ value: ModelGroupFailoverReason; label: string }
   { value: 'not_found', label: '模型不存在 404' }
 ]
 
+const REASON_LABEL: Record<string, string> = Object.fromEntries(FAILOVER_OPTIONS.map((item) => [item.value, item.label]))
+
 const EVENT_TONE: Record<string, 'ok' | 'err' | 'warn' | 'brand' | 'neutral'> = {
   failover: 'brand',
   failure: 'err',
@@ -76,6 +78,8 @@ const EVENT_TONE: Record<string, 'ok' | 'err' | 'warn' | 'brand' | 'neutral'> = 
   created: 'ok',
   updated: 'neutral'
 }
+
+type DetailTab = 'monitor' | 'config'
 
 interface MemberDraft {
   id?: string
@@ -175,9 +179,18 @@ function strategySummary(group: ModelGroup): string {
   return group.roundRobin.weighted ? '加权平滑轮询' : '等权轮询'
 }
 
+function strategySummaryShort(group: ModelGroup): string {
+  if (group.strategy === 'priority') return '优先级'
+  if (group.strategy === 'weighted') return '权重随机'
+  if (!group.roundRobin.enabled) return '轮询→优先级'
+  return group.roundRobin.weighted ? '加权轮询' : '轮询'
+}
+
 /**
- * Model groups page: configure multi-provider failover groups, priority / weighted / round-robin
- * selection, retry & timeout policies, circuit breakers, active health checks and live monitoring.
+ * Model groups page: a left list of groups and a right workspace with two tabs. "概览监控" shows
+ * live stats, per-member health / circuit state and recent events; "成员与策略" shows the member
+ * table and the active timeout / retry / circuit breaker / health check configuration. Editing
+ * happens in a dedicated modal.
  */
 export function ModelGroupsPage() {
   const { toast } = useToast()
@@ -191,6 +204,8 @@ export function ModelGroupsPage() {
   const [deleting, setDeleting] = useState(false)
   const [busyId, setBusyId] = useState('')
   const [busyAction, setBusyAction] = useState('')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [detailTab, setDetailTab] = useState<DetailTab>('monitor')
 
   const load = useCallback(async (silent = false) => {
     if (!silent) {
@@ -217,6 +232,39 @@ export function ModelGroupsPage() {
     const timer = window.setInterval(() => void load(true), 5000)
     return () => window.clearInterval(timer)
   }, [load])
+
+  const groups = data?.groups || []
+
+  // Keep the selection valid as groups are created or deleted.
+  useEffect(() => {
+    if (groups.length === 0) {
+      if (selectedId !== null) setSelectedId(null)
+      return
+    }
+    if (!selectedId || !groups.some((group) => group.id === selectedId)) {
+      setSelectedId(groups[0].id)
+    }
+  }, [groups, selectedId])
+
+  useEffect(() => {
+    setDetailTab('monitor')
+  }, [selectedId])
+
+  const selectedGroup = useMemo(() => groups.find((group) => group.id === selectedId) || null, [groups, selectedId])
+
+  const totals = useMemo(
+    () => ({
+      enabled: groups.filter((group) => group.enabled).length,
+      requests: groups.reduce((sum, group) => sum + group.runtime.stats.requests, 0),
+      failover: groups.reduce((sum, group) => sum + group.runtime.stats.failoverSuccesses, 0)
+    }),
+    [groups]
+  )
+
+  const openCreate = () => {
+    setEditing(null)
+    setModalOpen(true)
+  }
 
   const runAction = async (group: ModelGroup, action: 'toggle' | 'health' | 'reset', nextEnabled?: boolean) => {
     if (busyId) return
@@ -262,32 +310,22 @@ export function ModelGroupsPage() {
   }
 
   const handleSaved = (state: ModelGroupsState, message: string) => {
+    const previousIds = new Set(groups.map((group) => group.id))
     setData(state)
     setModalOpen(false)
+    if (!editing) {
+      const created = state.groups.find((group) => !previousIds.has(group.id))
+      if (created) setSelectedId(created.id)
+    }
     setEditing(null)
     toast(message)
   }
-
-  const groups = data?.groups || []
-  const stats = useMemo(() => {
-    const members = groups.reduce((sum, group) => sum + group.members.length, 0)
-    const unhealthy = groups.reduce((sum, group) => sum + group.runtime.members.filter((member) => member.health === 'unhealthy').length, 0)
-    const openCircuits = groups.reduce((sum, group) => sum + group.runtime.members.filter((member) => member.circuit === 'open').length, 0)
-    return {
-      enabled: groups.filter((group) => group.enabled).length,
-      members,
-      unhealthy,
-      openCircuits,
-      requests: groups.reduce((sum, group) => sum + group.runtime.stats.requests, 0),
-      failover: groups.reduce((sum, group) => sum + group.runtime.stats.failoverSuccesses, 0)
-    }
-  }, [groups])
 
   return (
     <div>
       <PageHeader
         title="模型组"
-        description="把不同供应商的多个模型组成一个高可用模型：对外暴露统一模型名，按优先级 / 权重 / 轮询选择成员；失败、超时、限流或健康检查不通过时自动故障转移，支持重试、熔断、主动健康检查与实时监控。"
+        description="把不同供应商的多个模型组成一个高可用模型：对外暴露统一模型名，失败、超时或限流时自动故障转移。"
         actions={
           <>
             <Button
@@ -296,18 +334,11 @@ export function ModelGroupsPage() {
               icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />}
               onClick={() => void load()}
               disabled={loading}
+              className="hidden sm:inline-flex"
             >
               刷新
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<Plus className="h-4 w-4" />}
-              onClick={() => {
-                setEditing(null)
-                setModalOpen(true)
-              }}
-            >
+            <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
               新建模型组
             </Button>
           </>
@@ -331,73 +362,137 @@ export function ModelGroupsPage() {
           </Button>
         </Card>
       ) : data ? (
-        <div className="space-y-5">
-          <Card>
-            <SectionTitle
-              icon={<Boxes className="h-4 w-4" />}
-              title="模型组与自动故障转移"
-              subtitle="模型组名称直接作为对外模型 ID（同时支持 group:<组名>），优先级高于模型别名与真实模型。组请求使用组内故障转移策略；直接请求真实模型时保留原有全局重试与回退。"
-            />
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-              <MiniStat label="模型组" value={formatNumber(groups.length)} hint={`${stats.enabled} 个已启用 / 上限 50`} />
-              <MiniStat label="成员模型" value={formatNumber(stats.members)} hint="跨供应商真实模型" />
-              <MiniStat label="累计请求" value={formatNumber(stats.requests)} hint="含失败请求" />
-              <MiniStat label="故障转移成功" value={formatNumber(stats.failover)} hint="主成员失败后切到备用" />
-              <MiniStat label="熔断中成员" value={formatNumber(stats.openCircuits)} hint={stats.openCircuits > 0 ? '正在跳过' : '无'} />
-              <MiniStat label="健康检查" value={formatNumber(data.activeHealthChecks)} hint={`最小间隔 ${data.minHealthIntervalMs} ms`} />
+        groups.length === 0 ? (
+          <Card padded={false} className="overflow-hidden">
+            <div className="grid-dots border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
+              <EmptyState
+                className="border-0 bg-transparent py-0"
+                icon={<Boxes className="h-6 w-6" />}
+                title="还没有模型组"
+                description="把同一用途的多个供应商模型加入模型组（例如主用 DeepSeek、备用 GLM / Qwen），客户端只需填写模型组名称即可获得自动重试、超时切换、熔断与健康检查能力。"
+              >
+                <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
+                  新建模型组
+                </Button>
+              </EmptyState>
+            </div>
+            <div className="flex items-start gap-2 px-6 py-4 text-xs leading-relaxed text-ink-3 sm:px-10">
+              <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                模型组名称直接作为对外模型 ID（同时支持 <code className="font-mono">group:&lt;组名&gt;</code>），优先级高于模型别名与真实模型。
+              </span>
             </div>
           </Card>
-
-          {groups.length === 0 ? (
-            <Card padded={false} className="overflow-hidden">
-              <div className="grid-dots border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
-                <EmptyState
-                  className="border-0 bg-transparent py-0"
-                  icon={<Boxes className="h-6 w-6" />}
-                  title="还没有模型组"
-                  description="把同一用途的多个供应商模型加入模型组（例如主用 DeepSeek、备用 GLM / Qwen），客户端只需填写模型组名称即可获得自动重试、超时切换、熔断与健康检查能力。"
-                >
+        ) : (
+          <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[280px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)]">
+            {/* Left list */}
+            <Card
+              padded={false}
+              className="flex max-h-[360px] flex-col overflow-hidden xl:sticky xl:top-6 xl:max-h-[calc(100vh-3rem)]"
+            >
+              <div className="border-b border-line px-3 pb-3 pt-3.5">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="text-[13px] font-semibold text-ink">模型组列表</h2>
+                    <Badge tone="neutral">{groups.length}</Badge>
+                  </div>
                   <Button
-                    variant="primary"
+                    variant="soft"
+                    size="icon-sm"
                     icon={<Plus className="h-4 w-4" />}
-                    onClick={() => {
-                      setEditing(null)
-                      setModalOpen(true)
-                    }}
-                  >
-                    新建模型组
-                  </Button>
-                </EmptyState>
+                    onClick={openCreate}
+                    title="新建模型组"
+                    aria-label="新建模型组"
+                  />
+                </div>
+                <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                  <ListStat label="已启用" value={`${totals.enabled}/${groups.length}`} />
+                  <ListStat label="请求" value={formatNumber(totals.requests)} />
+                  <ListStat label="转移" value={formatNumber(totals.failover)} />
+                </div>
+              </div>
+
+              <div className="scroll-area flex-1 space-y-1 overflow-y-auto p-2">
+                {groups.map((group) => {
+                  const active = group.id === selectedId
+                  const openCircuits = group.runtime.members.filter((member) => member.circuit === 'open').length
+                  const unhealthy = group.runtime.members.filter((member) => member.health === 'unhealthy').length
+                  const stopped = group.members.filter((member) => !member.enabled).length
+                  const stateBadge = !group.enabled ? (
+                    <Badge tone="neutral">停用</Badge>
+                  ) : openCircuits > 0 ? (
+                    <Badge tone="err">熔断 {openCircuits}</Badge>
+                  ) : unhealthy > 0 ? (
+                    <Badge tone="warn">不健康 {unhealthy}</Badge>
+                  ) : stopped === group.members.length ? (
+                    <Badge tone="warn">无可用成员</Badge>
+                  ) : (
+                    <Badge tone="ok">正常</Badge>
+                  )
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => setSelectedId(group.id)}
+                      aria-current={active ? 'true' : undefined}
+                      className={cn(
+                        'group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors',
+                        active ? 'bg-brand-soft' : 'hover:bg-surface-2'
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors',
+                          active ? 'bg-brand text-white dark:text-[#22090d]' : 'bg-surface-3 text-ink-2'
+                        )}
+                      >
+                        <Boxes className="h-4 w-4" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className={cn('truncate text-[13px] font-semibold', active ? 'text-brand' : 'text-ink')}>{group.name}</span>
+                          {stateBadge}
+                        </span>
+                        <span className="mt-0.5 block truncate text-[11px] text-ink-3">
+                          {strategySummaryShort(group)} · {group.members.length} 成员 · {formatNumber(group.runtime.stats.requests)} 请求
+                        </span>
+                      </span>
+                      <ChevronRight
+                        className={cn('h-4 w-4 shrink-0 transition-colors', active ? 'text-brand' : 'text-ink-3/50 group-hover:text-ink-3')}
+                      />
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="border-t border-line bg-surface-2/50 px-3.5 py-2.5 text-[11px] leading-relaxed text-ink-3">
+                组名即对外模型 ID · 监控每 5 秒自动刷新
               </div>
             </Card>
-          ) : (
-            <div className="space-y-4">
-              {groups.map((group) => (
-                <GroupCard
-                  key={group.id}
-                  group={group}
-                  busy={busyId === group.id}
+
+            {/* Right workspace */}
+            <div className="min-w-0">
+              {selectedGroup && (
+                <GroupDetail
+                  key={selectedGroup.id}
+                  group={selectedGroup}
+                  tab={detailTab}
+                  onTabChange={setDetailTab}
+                  busy={busyId === selectedGroup.id}
                   busyAction={busyAction}
                   onEdit={() => {
-                    setEditing(group)
+                    setEditing(selectedGroup)
                     setModalOpen(true)
                   }}
-                  onDelete={() => setDeleteTarget(group)}
-                  onToggle={(enabled) => void runAction(group, 'toggle', enabled)}
-                  onHealthCheck={() => void runAction(group, 'health')}
-                  onReset={() => void runAction(group, 'reset')}
+                  onDelete={() => setDeleteTarget(selectedGroup)}
+                  onToggle={(enabled) => void runAction(selectedGroup, 'toggle', enabled)}
+                  onHealthCheck={() => void runAction(selectedGroup, 'health')}
+                  onReset={() => void runAction(selectedGroup, 'reset')}
                 />
-              ))}
+              )}
             </div>
-          )}
-
-          <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
-            <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              API 与调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 填模型组名称即可；<code className="font-mono">GET /v1/models</code> 会列出组名与 <code className="font-mono">group:&lt;组名&gt;</code>。故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
-            </span>
           </div>
-        </div>
+        )
       ) : null}
 
       <GroupModal
@@ -427,8 +522,19 @@ export function ModelGroupsPage() {
   )
 }
 
-function GroupCard({
+function ListStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border border-line bg-surface-2/60 px-2 py-1.5">
+      <div className="text-[10.5px] leading-4 text-ink-3">{label}</div>
+      <div className="truncate font-mono text-[13px] font-semibold leading-5 text-ink">{value}</div>
+    </div>
+  )
+}
+
+function GroupDetail({
   group,
+  tab,
+  onTabChange,
   busy,
   busyAction,
   onEdit,
@@ -438,6 +544,8 @@ function GroupCard({
   onReset
 }: {
   group: ModelGroupView
+  tab: DetailTab
+  onTabChange: (tab: DetailTab) => void
   busy: boolean
   busyAction: string
   onEdit: () => void
@@ -447,37 +555,43 @@ function GroupCard({
   onReset: () => void
 }) {
   const runtime = group.runtime
-  const runtimeByMember = new Map(runtime.members.map((member) => [member.memberId, member]))
-  const stats = runtime.stats
-  const successRate = stats.requests > 0 ? Math.round((stats.successes / stats.requests) * 1000) / 10 : null
-  const failoverRate = stats.failoverRequests > 0 ? Math.round((stats.failoverSuccesses / stats.failoverRequests) * 1000) / 10 : null
+  const openCircuits = runtime.members.filter((member) => member.circuit === 'open').length
+  const unhealthy = runtime.members.filter((member) => member.health === 'unhealthy').length
 
   return (
-    <Card padded={false} className={cn('overflow-hidden transition-colors', group.enabled ? 'hover:border-line-strong' : 'opacity-80')}>
+    <Card padded={false} className="overflow-hidden">
       <div className="p-4 sm:p-5">
-        <div className="flex flex-wrap items-start gap-3">
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Boxes className="h-5 w-5" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h2 className="break-words text-[15px] font-semibold leading-6 tracking-tight text-ink">{group.name}</h2>
-              <Badge tone="brand">{strategySummary(group)}</Badge>
-              {!group.enabled && <Badge tone="neutral">已停用</Badge>}
-              <Badge tone="neutral">{group.members.length} 个成员</Badge>
-              {runtime.healthCheckRunning && <Badge tone="info">健康检查中</Badge>}
-            </div>
-            {group.description && <p className="mt-1 text-[12px] leading-relaxed text-ink-2">{group.description}</p>}
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
-              <span>超时 {formatDuration(group.timeoutMs)}</span>
-              <span>重试 {group.retries} 次（退避 {group.retryBackoffMs} ms）</span>
-              <span>熔断 {group.circuitBreaker.enabled ? `${group.circuitBreaker.failureThreshold} 次 / ${Math.round(group.circuitBreaker.cooldownMs / 1000)}s` : '关闭'}</span>
-              <span>健康检查 {group.healthCheck.enabled ? `每 ${Math.round(group.healthCheck.intervalMs / 1000)}s` : '关闭'}</span>
-              {runtime.nextHealthCheckAt && <span>下次检查 {formatTime(runtime.nextHealthCheckAt)}</span>}
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+          <div className="flex min-w-0 items-start gap-3.5">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-brand-soft text-brand">
+              <Boxes className="h-5 w-5" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                <h2 className="break-words text-lg font-semibold tracking-tight text-ink">{group.name}</h2>
+                <Badge tone="brand">{strategySummary(group)}</Badge>
+                <Badge tone={group.enabled ? 'ok' : 'neutral'}>{group.enabled ? '已启用' : '已停用'}</Badge>
+                <Badge tone="neutral">{group.members.length} 个成员</Badge>
+                {runtime.healthCheckRunning && <Badge tone="info">健康检查中</Badge>}
+              </div>
+              {group.description && <p className="mt-1 max-w-2xl text-xs leading-relaxed text-ink-2">{group.description}</p>}
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
+                <span>超时 {formatDuration(group.timeoutMs)}</span>
+                <span>重试 {group.retries} 次（退避 {group.retryBackoffMs} ms）</span>
+                <span>
+                  熔断 {group.circuitBreaker.enabled ? `${group.circuitBreaker.failureThreshold} 次 / ${Math.round(group.circuitBreaker.cooldownMs / 1000)}s` : '关闭'}
+                </span>
+                <span>健康检查 {group.healthCheck.enabled ? `每 ${Math.round(group.healthCheck.intervalMs / 1000)}s` : '关闭'}</span>
+                {runtime.nextHealthCheckAt && <span>下次检查 {formatTime(runtime.nextHealthCheckAt)}</span>}
+              </div>
             </div>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-            <Switch checked={group.enabled} onChange={onToggle} disabled={busy} label={`启用模型组 ${group.name}`} />
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="mr-1 flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
+              <span className="text-[11.5px] font-medium text-ink-2">启用</span>
+              <Switch checked={group.enabled} onChange={onToggle} disabled={busy} label={`启用模型组 ${group.name}`} />
+            </div>
             <Button
               variant="ghost"
               size="sm"
@@ -487,101 +601,293 @@ function GroupCard({
             >
               健康检查
             </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<RefreshCw className="h-3.5 w-3.5" />}
-              onClick={onReset}
-              disabled={busy}
-            >
+            <Button variant="ghost" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={onReset} disabled={busy}>
               重置熔断
             </Button>
-            <Button variant="ghost" size="icon-sm" icon={<Pencil className="h-3.5 w-3.5" />} onClick={onEdit} title="编辑模型组" aria-label={`编辑模型组 ${group.name}`} />
-            <Button variant="danger-ghost" size="icon-sm" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={onDelete} title="删除模型组" aria-label={`删除模型组 ${group.name}`} />
+            <Button variant="secondary" size="sm" icon={<Pencil className="h-3.5 w-3.5" />} onClick={onEdit}>
+              编辑配置
+            </Button>
+            <Button
+              variant="danger-ghost"
+              size="icon-sm"
+              icon={<Trash2 className="h-3.5 w-3.5" />}
+              onClick={onDelete}
+              title="删除模型组"
+              aria-label={`删除模型组 ${group.name}`}
+            />
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-          <MiniStat label="请求数" value={formatNumber(stats.requests)} hint={`成功 ${formatNumber(stats.successes)} · 失败 ${formatNumber(stats.failures)}`} />
-          <MiniStat label="成功率" value={successRate === null ? '—' : `${successRate}%`} hint={`共尝试 ${formatNumber(stats.totalAttempts)} 次`} />
-          <MiniStat
-            label="故障转移"
-            value={formatNumber(stats.failoverSuccesses)}
-            hint={failoverRate === null ? '暂无转移' : `${failoverRate}% 转移请求成功`}
-          />
-          <MiniStat label="Token 用量" value={formatNumber(stats.promptTokens + stats.completionTokens)} hint={`输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}`} />
+        <div className="mt-4 flex items-center justify-between gap-2 border-b border-line">
+          <div className="flex items-center gap-1" role="tablist" aria-label="模型组详情">
+            <DetailTabButton active={tab === 'monitor'} onClick={() => onTabChange('monitor')} icon={<Activity className="h-3.5 w-3.5" />} label="概览监控" />
+            <DetailTabButton active={tab === 'config'} onClick={() => onTabChange('config')} icon={<Settings2 className="h-3.5 w-3.5" />} label="成员与策略" />
+          </div>
+          <div className="hidden text-[11px] text-ink-3 xl:block">
+            {tab === 'monitor'
+              ? `熔断中 ${openCircuits} · 健康检查不通过 ${unhealthy} · 每 5 秒刷新`
+              : '修改成员或策略请点击「编辑配置」'}
+          </div>
         </div>
 
-        <div className="mt-4 space-y-2">
+        {tab === 'monitor' ? <MonitorTab group={group} /> : <ConfigTab group={group} />}
+      </div>
+    </Card>
+  )
+}
+
+function DetailTabButton({ active, onClick, icon, label }: { active: boolean; onClick: () => void; icon: ReactNode; label: string }) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={cn(
+        '-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
+        active ? 'border-brand text-brand' : 'border-transparent text-ink-2 hover:text-ink'
+      )}
+    >
+      {icon}
+      {label}
+    </button>
+  )
+}
+
+function MonitorTab({ group }: { group: ModelGroupView }) {
+  const runtime = group.runtime
+  const stats = runtime.stats
+  const successRate = stats.requests > 0 ? Math.round((stats.successes / stats.requests) * 1000) / 10 : null
+  const failoverRate = stats.failoverRequests > 0 ? Math.round((stats.failoverSuccesses / stats.failoverRequests) * 1000) / 10 : null
+  const runtimeByMember = new Map(runtime.members.map((member) => [member.memberId, member]))
+
+  return (
+    <div className="pt-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+        <MiniStat label="请求数" value={formatNumber(stats.requests)} hint={`成功 ${formatNumber(stats.successes)} · 失败 ${formatNumber(stats.failures)}`} />
+        <MiniStat label="成功率" value={successRate === null ? '—' : `${successRate}%`} hint={`共尝试 ${formatNumber(stats.totalAttempts)} 次`} />
+        <MiniStat
+          label="故障转移"
+          value={formatNumber(stats.failoverSuccesses)}
+          hint={failoverRate === null ? '暂无转移' : `${failoverRate}% 转移请求成功`}
+        />
+        <MiniStat
+          label="Token 用量"
+          value={formatNumber(stats.promptTokens + stats.completionTokens)}
+          hint={`输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}`}
+        />
+      </div>
+
+      <div className="mt-5">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-ink">成员状态（{group.members.length}）</h3>
+          <span className="text-[11px] text-ink-3">健康检查与熔断状态保存在内存中，重启或编辑配置后重置</span>
+        </div>
+        <div className="space-y-2">
           {group.members.map((member) => {
             const rt = runtimeByMember.get(member.id)
             if (!rt) return null
-            const cooldown = rt.circuit === 'open' && rt.circuitOpenUntil ? Math.max(0, Math.ceil((rt.circuitOpenUntil - Date.now()) / 1000)) : 0
-            const avgLatency = rt.stats.attempts > 0 ? Math.round(rt.stats.totalLatencyMs / rt.stats.attempts) : null
-            return (
-              <div key={member.id} className={cn('rounded-xl border px-3.5 py-3', member.enabled ? 'border-line bg-surface-2/40' : 'border-dashed border-line bg-surface-2/20 opacity-70')}>
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13px] font-semibold text-ink">{rt.providerName || '未知供应商'}</span>
-                      {!member.enabled && <Badge tone="neutral">成员已停用</Badge>}
-                      <Badge tone={rt.health === 'healthy' ? 'ok' : rt.health === 'unhealthy' ? 'err' : 'neutral'}>
-                        {rt.health === 'healthy' ? '健康' : rt.health === 'unhealthy' ? '健康检查不通过' : '健康未知'}
-                      </Badge>
-                      <Badge tone={rt.circuit === 'closed' ? 'ok' : rt.circuit === 'half_open' ? 'warn' : 'err'}>
-                        {rt.circuit === 'closed' ? '熔断关闭' : rt.circuit === 'half_open' ? '半开探测' : `熔断打开${cooldown > 0 ? `（${cooldown}s）` : ''}`}
-                      </Badge>
-                      {rt.available ? <Badge tone="ok">可用</Badge> : <Badge tone="err">当前跳过</Badge>}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
-                      <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{member.model}</code>
-                      <span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px]">P{member.priority}</span>
-                      <span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px]">W{member.weight}</span>
-                      <span>
-                        尝试 {rt.stats.attempts} · 成功 {rt.stats.successes} · 失败 {rt.stats.failures} · 超时 {rt.stats.timeouts} · 限流 {rt.stats.rateLimits}
-                      </span>
-                      {avgLatency !== null && <span>平均 {formatDuration(avgLatency)}</span>}
-                      {rt.lastLatencyMs !== null && <span>最近 {formatDuration(rt.lastLatencyMs)}</span>}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3">
-                      <span>上次成功 {rt.lastSuccessAt ? formatTime(rt.lastSuccessAt) : '—'}</span>
-                      <span>· 上次失败 {rt.lastFailureAt ? formatTime(rt.lastFailureAt) : '—'}</span>
-                      {rt.lastHealthCheckAt && <span>· 健康检查 {formatTime(rt.lastHealthCheckAt)}</span>}
-                    </div>
-                    {rt.lastError && (
-                      <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-err-soft px-2.5 py-1.5 text-[11.5px] leading-relaxed text-err">
-                        <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span className="break-words">
-                          {rt.lastFailureReason ? `[${rt.lastFailureReason}] ` : ''}
-                          {rt.lastError}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )
+            return <MemberRuntimeRow key={member.id} member={member} runtime={rt} />
           })}
         </div>
+      </div>
 
-        {runtime.events.length > 0 && (
-          <details className="group mt-3 rounded-xl border border-line bg-surface-2/30 px-3.5 py-2.5">
-            <summary className="cursor-pointer select-none text-[12px] font-medium text-ink-2">
-              最近事件与监控（{runtime.events.length} 条）
-            </summary>
-            <ul className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto pr-1">
-              {runtime.events.map((event) => (
-                <li key={event.id} className="flex items-start gap-2 text-[11.5px] leading-relaxed">
-                  <span className="w-14 shrink-0 font-mono text-[10.5px] text-ink-3">{formatTime(event.ts)}</span>
-                  <Badge tone={EVENT_TONE[event.type] || 'neutral'}>{event.type}</Badge>
-                  <span className="min-w-0 flex-1 break-words text-ink-2">{event.message}</span>
-                </li>
-              ))}
-            </ul>
-          </details>
+      <div className="mt-5">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-ink">最近事件与监控（{runtime.events.length}）</h3>
+          <span className="text-[11px] text-ink-3">保留最近 50 条：故障转移、熔断、健康检查等</span>
+        </div>
+        {runtime.events.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-line px-4 py-6 text-center text-xs text-ink-3">
+            暂无事件。发起请求或执行健康检查后，这里会记录故障转移、熔断与健康状态变化。
+          </div>
+        ) : (
+          <ul className="max-h-72 divide-y divide-line overflow-y-auto rounded-xl border border-line bg-surface">
+            {runtime.events.map((event) => (
+              <li key={event.id} className="flex items-start gap-2 px-3.5 py-2 text-[11.5px] leading-relaxed">
+                <span className="w-14 shrink-0 font-mono text-[10.5px] text-ink-3">{formatTime(event.ts)}</span>
+                <Badge tone={EVENT_TONE[event.type] || 'neutral'}>{event.type}</Badge>
+                <span className="min-w-0 flex-1 break-words text-ink-2">{event.message}</span>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
-    </Card>
+    </div>
+  )
+}
+
+function MemberRuntimeRow({
+  member,
+  runtime
+}: {
+  member: ModelGroupMember
+  runtime: ModelGroupView['runtime']['members'][number]
+}) {
+  const cooldown = runtime.circuit === 'open' && runtime.circuitOpenUntil ? Math.max(0, Math.ceil((runtime.circuitOpenUntil - Date.now()) / 1000)) : 0
+  const avgLatency = runtime.stats.attempts > 0 ? Math.round(runtime.stats.totalLatencyMs / runtime.stats.attempts) : null
+
+  return (
+    <div className={cn('rounded-xl border px-3.5 py-3', member.enabled ? 'border-line bg-surface-2/40' : 'border-dashed border-line bg-surface-2/20 opacity-70')}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[13px] font-semibold text-ink">{runtime.providerName || '未知供应商'}</span>
+        {!member.enabled && <Badge tone="neutral">成员已停用</Badge>}
+        <Badge tone={runtime.health === 'healthy' ? 'ok' : runtime.health === 'unhealthy' ? 'err' : 'neutral'}>
+          {runtime.health === 'healthy' ? '健康' : runtime.health === 'unhealthy' ? '健康检查不通过' : '健康未知'}
+        </Badge>
+        <Badge tone={runtime.circuit === 'closed' ? 'ok' : runtime.circuit === 'half_open' ? 'warn' : 'err'}>
+          {runtime.circuit === 'closed' ? '熔断关闭' : runtime.circuit === 'half_open' ? '半开探测' : `熔断打开${cooldown > 0 ? `（${cooldown}s）` : ''}`}
+        </Badge>
+        {runtime.available ? <Badge tone="ok">可用</Badge> : <Badge tone="err">当前跳过</Badge>}
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
+        <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{member.model}</code>
+        <span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px]">P{member.priority}</span>
+        <span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px]">W{member.weight}</span>
+        <span>
+          尝试 {runtime.stats.attempts} · 成功 {runtime.stats.successes} · 失败 {runtime.stats.failures} · 超时 {runtime.stats.timeouts} · 限流 {runtime.stats.rateLimits}
+        </span>
+        {avgLatency !== null && <span>平均 {formatDuration(avgLatency)}</span>}
+        {runtime.lastLatencyMs !== null && <span>最近 {formatDuration(runtime.lastLatencyMs)}</span>}
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3">
+        <span>上次成功 {runtime.lastSuccessAt ? formatTime(runtime.lastSuccessAt) : '—'}</span>
+        <span>· 上次失败 {runtime.lastFailureAt ? formatTime(runtime.lastFailureAt) : '—'}</span>
+        {runtime.lastHealthCheckAt && <span>· 健康检查 {formatTime(runtime.lastHealthCheckAt)}</span>}
+      </div>
+      {runtime.lastError && (
+        <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-err-soft px-2.5 py-1.5 text-[11.5px] leading-relaxed text-err">
+          <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="break-words">
+            {runtime.lastFailureReason ? `[${runtime.lastFailureReason}] ` : ''}
+            {runtime.lastError}
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ConfigTab({ group }: { group: ModelGroupView }) {
+  const runtimeByMember = new Map(group.runtime.members.map((member) => [member.memberId, member]))
+  const cb = group.circuitBreaker
+  const hc = group.healthCheck
+
+  return (
+    <div className="space-y-4 pt-4">
+      <div>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-ink">成员模型（{group.members.length}）</h3>
+          <span className="text-[11px] text-ink-3">按优先级从小到大尝试；同优先级按权重从高到低</span>
+        </div>
+        <div className="overflow-x-auto rounded-xl border border-line">
+          <table className="w-full min-w-[560px] border-collapse text-left text-xs">
+            <thead className="bg-surface-2 text-[11px] text-ink-3">
+              <tr className="border-b border-line">
+                <th className="px-3.5 py-2 font-semibold">成员模型</th>
+                <th className="px-3 py-2 font-semibold">供应商</th>
+                <th className="px-3 py-2 text-right font-semibold">优先级</th>
+                <th className="px-3 py-2 text-right font-semibold">权重</th>
+                <th className="px-3.5 py-2 text-right font-semibold">状态</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {group.members.map((member) => (
+                <tr key={member.id} className={cn('hover:bg-surface-2/60', !member.enabled && 'opacity-70')}>
+                  <td className="px-3.5 py-2.5">
+                    <div className="break-all font-mono text-[11.5px] font-medium text-ink">{member.model}</div>
+                  </td>
+                  <td className="px-3 py-2.5 text-[11.5px] text-ink-2">{runtimeByMember.get(member.id)?.providerName || '—'}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2">P{member.priority}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2">W{member.weight}</td>
+                  <td className="px-3.5 py-2.5 text-right">
+                    <Badge tone={member.enabled ? 'ok' : 'neutral'}>{member.enabled ? '已启用' : '已停用'}</Badge>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="grid items-start gap-4 xl:grid-cols-2">
+        <div className="rounded-xl border border-line bg-surface-2/30 p-3.5">
+          <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-ink">
+            <Clock className="h-3.5 w-3.5 text-brand" />
+            选择、超时与重试
+          </div>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[12px]">
+            <ConfigRow label="选择策略" value={STRATEGY_LABEL[group.strategy]} />
+            <ConfigRow label="轮询" value={group.strategy === 'round_robin' ? (group.roundRobin.enabled ? (group.roundRobin.weighted ? '加权平滑轮询' : '等权轮询') : '关闭（回退为优先级）') : '未使用'} />
+            <ConfigRow label="单次尝试超时" value={formatDuration(group.timeoutMs)} />
+            <ConfigRow label="同成员重试" value={`${group.retries} 次 · 退避基数 ${group.retryBackoffMs} ms`} />
+            <ConfigRow
+              label="可重试原因"
+              value={group.retryOn.length > 0 ? group.retryOn.map((reason) => REASON_LABEL[reason] || reason).join('、') : '不重试'}
+              className="col-span-2"
+            />
+            <ConfigRow
+              label="故障转移触发原因"
+              value={group.failoverOn.length > 0 ? group.failoverOn.map((reason) => REASON_LABEL[reason] || reason).join('、') : '不切换'}
+              className="col-span-2"
+            />
+          </dl>
+          <p className="mt-2.5 text-[11px] leading-relaxed text-ink-3">400 / 413 / 422 属于请求本身错误，始终不重试、不切换、不计熔断。</p>
+        </div>
+
+        <div className="space-y-4">
+          <div className="rounded-xl border border-line bg-surface-2/30 p-3.5">
+            <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-ink">
+              <Zap className="h-3.5 w-3.5 text-warn" />
+              熔断器
+              <Badge tone={cb.enabled ? 'ok' : 'neutral'}>{cb.enabled ? '已启用' : '已关闭'}</Badge>
+            </div>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[12px]">
+              <ConfigRow label="失败阈值" value={`${cb.failureThreshold} 次`} />
+              <ConfigRow label="统计窗口" value={formatDuration(cb.failureWindowMs)} />
+              <ConfigRow label="冷却时间" value={formatDuration(cb.cooldownMs)} />
+              <ConfigRow label="半开探测并发" value={`${cb.halfOpenMaxAttempts}`} />
+            </dl>
+          </div>
+
+          <div className="rounded-xl border border-line bg-surface-2/30 p-3.5">
+            <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-ink">
+              <ShieldCheck className="h-3.5 w-3.5 text-ok" />
+              主动健康检查
+              <Badge tone={hc.enabled ? 'ok' : 'neutral'}>{hc.enabled ? '已启用' : '默认关闭'}</Badge>
+            </div>
+            {hc.enabled ? (
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[12px]">
+                <ConfigRow label="检查间隔" value={formatDuration(hc.intervalMs)} />
+                <ConfigRow label="探测超时" value={formatDuration(hc.timeoutMs)} />
+                <ConfigRow label="连续失败阈值" value={`${hc.failureThreshold} 次`} />
+                <ConfigRow label="探测提示词" value={hc.prompt || 'ping'} />
+              </dl>
+            ) : (
+              <p className="text-[11.5px] leading-relaxed text-ink-3">
+                未开启定时探测，仅根据真实请求结果与熔断器被动判断健康状态；仍可随时点击右上角「健康检查」手动触发一次 max_tokens=1 的探测。
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
+        <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span>
+          调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 填模型组名称即可；<code className="font-mono">GET /v1/models</code> 会列出组名与 <code className="font-mono">group:&lt;组名&gt;</code>。故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function ConfigRow({ label, value, className }: { label: string; value: string; className?: string }) {
+  return (
+    <div className={cn('min-w-0', className)}>
+      <dt className="text-[11px] text-ink-3">{label}</dt>
+      <dd className="mt-0.5 break-words text-[12px] font-medium text-ink">{value}</dd>
+    </div>
   )
 }
 

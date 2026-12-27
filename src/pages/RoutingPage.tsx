@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CircleAlert, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
+import { BarChart3, CircleAlert, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
 import type { GatewayModel, RoutingState, UsageDashboard } from '../../shared/types'
 import { api, errorMessage } from '../api'
 import { cn, formatNumber } from '../utils'
@@ -13,11 +13,14 @@ import {
   Notice,
   PageHeader,
   SectionTitle,
+  Segmented,
   Select,
   Spinner,
   Switch,
   useToast
 } from '../components/ui'
+
+type RoutingTab = 'aliases' | 'policy' | 'pricing' | 'usage'
 
 interface PricingRow {
   id?: string
@@ -38,6 +41,7 @@ export function RoutingPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState('')
+  const [tab, setTab] = useState<RoutingTab>('aliases')
 
   // Alias form
   const [aliasName, setAliasName] = useState('')
@@ -193,7 +197,7 @@ export function RoutingPage() {
     <div>
       <PageHeader
         title="路由与用量"
-        description="模型别名把 Claude 官方模型名等请求重写到真实模型；重试与回退在 408 / 429 / 5xx 时自动重试并切换到回退模型（对 /v1/chat/completions、/v1/messages、/v1/responses 与 Playground 生效）；用量看板基于持久化累计计数按模型与按日统计，并结合单价估算费用。"
+        description="模型别名、重试与回退、模型单价和用量费用看板。四类配置分标签展示，按需切换。"
         actions={
           <Button
             variant="ghost"
@@ -225,7 +229,26 @@ export function RoutingPage() {
         </Card>
       ) : routing ? (
         <div className="space-y-5">
-          {/* Aliases */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Segmented<RoutingTab>
+              value={tab}
+              onChange={setTab}
+              options={[
+                { value: 'aliases', label: '模型别名', icon: <Route className="h-3.5 w-3.5" />, count: routing.aliases.length },
+                { value: 'policy', label: '重试与回退', icon: <Shuffle className="h-3.5 w-3.5" /> },
+                { value: 'pricing', label: '模型单价', icon: <Gauge className="h-3.5 w-3.5" />, count: pricingRows.length },
+                { value: 'usage', label: '用量与费用', icon: <BarChart3 className="h-3.5 w-3.5" /> }
+              ]}
+            />
+            <div className="hidden items-center gap-1.5 text-xs text-ink-3 sm:flex">
+              {tab === 'aliases' && '别名优先于真实模型 ID 解析'}
+              {tab === 'policy' && '408 / 429 / 5xx / 网络错误才会重试与回退'}
+              {tab === 'pricing' && '单价仅用于看板估算，不参与计费'}
+              {tab === 'usage' && '累计所有 /v1 网关请求'}
+            </div>
+          </div>
+
+          {tab === 'aliases' && (
           <Card>
             <SectionTitle
               icon={<Route className="h-4 w-4" />}
@@ -289,9 +312,9 @@ export function RoutingPage() {
               </ul>
             )}
           </Card>
+          )}
 
-          <div className="grid items-start gap-5 xl:grid-cols-2">
-            {/* Retry & fallback */}
+          {tab === 'policy' && (
             <Card>
               <SectionTitle
                 icon={<Shuffle className="h-4 w-4" />}
@@ -356,10 +379,11 @@ export function RoutingPage() {
                   </Button>
                   {aliasDirty && <span className="text-[11px] text-ink-3">有未保存的修改</span>}
                 </div>
-              </div>
+                </div>
             </Card>
+          )}
 
-            {/* Pricing */}
+          {tab === 'pricing' && (
             <Card>
               <SectionTitle
                 icon={<Gauge className="h-4 w-4" />}
@@ -444,12 +468,13 @@ export function RoutingPage() {
                 </div>
               </div>
             </Card>
-          </div>
+          )}
 
-          {/* Usage dashboard */}
+          {tab === 'usage' && (
+          <>
           <Card>
             <SectionTitle
-              icon={<Gauge className="h-4 w-4" />}
+              icon={<BarChart3 className="h-4 w-4" />}
               title="用量看板"
               subtitle="累计所有 /v1 网关请求（对话、Anthropic Messages、Responses、Embeddings、图像、语音、Rerank 等）：请求数、成功率、输入 / 输出 Token 与按单价估算的费用；按本地日期归档，保留最近 90 天。"
               actions={
@@ -533,6 +558,8 @@ export function RoutingPage() {
               累计用量保存在 data/db.json 中，升级前产生的历史请求不会回填；图像 / 语音 / Rerank 等请求没有 Token 用量，只计入请求数。重试与回退会增加上游调用次数，但日志与用量仍只记一次客户端请求。
             </span>
           </div>
+          </>
+          )}
         </div>
       ) : null}
     </div>

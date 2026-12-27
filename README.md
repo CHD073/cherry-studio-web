@@ -36,7 +36,7 @@
 - 测试连接：使用当前表单中的地址与密钥探测上游，并返回发现的模型数量与耗时
 - 本地供应商（如 Ollama）允许不填 API Key
 - **Cherry Plus（Cherry Cloud 网页 OAuth 登录）**：
-  - 在「模型服务」页顶部的 Cherry Plus 卡片点击「登录 Cherry Cloud」，浏览器打开 Cherry Cloud 官方授权页；登录 / 扫码授权完成后自动回到本页面
+  - 在「模型服务」页左侧列表的「账号 → Cherry Plus」点击后，在右侧工作区点击「登录 Cherry Cloud」，浏览器打开 Cherry Cloud 官方授权页；登录 / 扫码授权完成后自动回到本页面
   - 授权流程与 Cherry Studio 桌面端一致：PKCE（S256）+ Ed25519 设备密钥 + 机器码；服务端在本机 `127.0.0.1` 随机端口启动一次性回调接收器。若部署在远程服务器导致浏览器无法访问回调端口，可复制地址栏中的完整回调 URL，在页面内「手动粘贴回调地址完成登录」
   - 登录成功后自动拉取账号权益与模型目录，把已授权的 Cherry Plus 模型接入网关（虚拟供应商 `cherryai-subscription`，显示名「Cherry Plus」）；Playground、`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、定时任务、IM 频道与模型路由都可直接使用
   - 聊天请求通过 Cherry Cloud `/v1/chat/completions` 发出，携带 Bearer accessToken 与 Ed25519 设备签名（签名版本 v2、`Cherry-*` 请求头、`Idempotency-Key`）；accessToken 临近过期时自动用 refreshToken 轮换，`401 AUTH_REQUIRED` 自动刷新重放，`409 REQUEST_REPLAYED` 使用同一 Idempotency-Key 重放，`429 QUOTA_EXHAUSTED` 返回可读错误
@@ -151,7 +151,7 @@
 - 生效范围：`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 与 Playground；别名对所有解析模型的端点生效（含 Embeddings / 图像 / 语音 / Rerank）
 - 模型单价（≤ 200 条）：`{ model, inputPer1M, outputPer1M }` + `pricingCurrency`，仅用于费用估算
 - 用量看板：持久化累计请求数、成功数、输入 / 输出 Token，按模型（`providerId:modelId`）与按本地日期（保留 90 天）聚合，并计算估算费用
-- 界面：独立「路由与用量」页（别名管理、重试 / 回退策略、单价编辑、用量与费用看板）
+- 界面：独立「路由与用量」页，分为「模型别名」「重试与回退」「模型单价」「用量与费用」四个标签，避免把全部表单堆在同一屏
 
 ### 10. 总览、配额与审计
 
@@ -211,7 +211,20 @@
 - 请求日志扩展：`modelGroup: { id, name, strategy, selectedMember, failoverUsed, failoverCount, attempts: [{ memberId, model, attempt, status, httpStatus, durationMs, timedOut, reason, error }] }`；实际成员仍计入原用量看板，模型组页面提供组级监控
 - 统一接口：`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、Playground、定时任务、IM 频道均可使用模型组；`GET /v1/models` 与 `/api/gateway` 会列出组名与 `group:<组名>`；Embeddings / 图像 / 语音 / Rerank 等非对话接口不支持模型组
 - 管理 API：`GET /api/model-groups`（含 runtime 监控）、`POST /api/model-groups`、`PATCH /api/model-groups/:id`（更新会重置该组运行时熔断 / 健康状态与轮询计数）、`DELETE /api/model-groups/:id`、`POST /api/model-groups/:id/health-check`、`POST /api/model-groups/:id/reset`
-- 界面：独立「模型组」页（统计、组卡片、成员健康 / 熔断 / 统计、最近事件、立即健康检查、重置熔断、新建 / 编辑弹窗）；API 网关请求日志展示模型组徽章、故障转移次数与每次成员尝试明细
+- 界面：独立「模型组」页（左侧组列表 + 右侧工作区；右侧分「概览监控」与「成员与策略」两个标签：组级与成员级统计、健康 / 熔断状态、最近事件、配置摘要，支持立即健康检查、重置熔断、启用开关与新建 / 编辑弹窗）；API 网关请求日志展示模型组徽章、故障转移次数与每次成员尝试明细
+
+---
+
+## 界面布局
+
+- 两级侧边栏（参考 Cherry Studio 分组）：最左侧图标栏为一级分组（总览 / 模型 / 知识 / 自动化 / 系统），右侧为当前分组的二级菜单（图标 + 单行页面名）；主题切换与退出管理登录放在图标栏底部，二级菜单底部为一行「本地优先 · 密钥加密保存」提示
+  - 点击一级分组图标直接进入该分组上次访问的页面（首次进入为第一项）；访问记录保存在浏览器 `localStorage`（`csw-nav-last:<分组>`）
+  - 直接访问 `#/groups` 等 Hash 路由、浏览器前进 / 后退时自动同步一级与二级高亮；移动端抽屉复用同一套两栏结构，点击二级菜单后自动关闭
+  - 分组、页面、路由与图标元数据集中在 `src/navigation.ts`
+- 「模型服务」页为左列表 + 右工作区：左侧顶部是「账号 → Cherry Plus」（显示已登录 / 授权中 / 未登录与套餐、模型数），下方是模型提供商列表；右侧供应商详情分「模型管理」（默认：启用的模型列表与搜索 / 筛选 / 获取 / 添加 / 批量操作）与「连接设置」（显示名称、协议、API Key、Base URL、测试连接、保存、删除）两个标签；新建且尚无模型的供应商默认打开连接设置
+- 「模型组」页为左列表 + 右工作区：左侧为组列表与启用 / 请求 / 转移概览；右侧分「概览监控」（统计、成员健康 / 熔断 / 统计、最近事件）与「成员与策略」（成员表、选择 / 超时 / 重试 / 熔断 / 健康检查配置摘要），新建 / 编辑在弹窗中完成
+- 「路由与用量」页分「模型别名」「重试与回退」「模型单价」「用量与费用」四个标签
+- 宽屏（≥ 1280px）左右分栏并让左侧列表吸顶；1024px 等中等宽度改为列表在上、详情在下，避免详情被挤压；页面均无横向溢出
 
 ---
 
@@ -255,7 +268,8 @@ cherry-studio-web/
 │  │  └─ docExtract.ts     # 文档文本提取（DOCX / XLSX / PPTX / HTML / PDF 文本层 + OCR）
 ├─ shared/types.ts         # 前后端共享类型
 ├─ src/                    # React 前端
-│  ├─ pages/               # 总览 / 模型服务 / API 网关 / MCP 服务器 / 知识库 / 记忆 / 定时任务 / 提示词库 / Skills / IM 频道 / Mini Apps / 路由与用量 / 备份与同步
+│  ├─ navigation.ts        # 两级侧边栏分组、页面、路由与图标元数据
+│  ├─ pages/               # 总览 / 模型服务 / API 网关 / 模型组 / MCP 服务器 / 知识库 / 记忆 / 定时任务 / 提示词库 / Skills / IM 频道 / Mini Apps / 路由与用量 / 备份与同步
 │  └─ components/          # 通用 UI 组件
 ├─ scripts/smoke.mjs       # 端到端冒烟测试
 └─ data/                   # 运行时生成：db.json、.secret.key
@@ -295,7 +309,7 @@ pnpm start
 
 ### 5 分钟上手建议
 
-1. 在「模型服务」点击 **添加提供商**，选择预设或「自定义提供商」，填写 API Key（本地 Ollama 可留空）与 Base URL，保存后可 **测试连接**、**从上游获取** 模型；如需使用 Cherry Plus 订阅模型，可在同页顶部的 Cherry Plus 卡片点击 **登录 Cherry Cloud**，在浏览器中完成网页授权后自动同步已授权模型
+1. 在「模型服务」点击 **添加提供商**，选择预设或「自定义提供商」，填写 API Key（本地 Ollama 可留空）与 Base URL，保存后可 **测试连接**、**从上游获取** 模型；如需使用 Cherry Plus 订阅模型，可在同页左侧列表点击 **Cherry Plus**，再在右侧点击 **登录 Cherry Cloud**，在浏览器中完成网页授权后自动同步已授权模型（模型列表在「模型管理」标签，连接信息在「连接设置」标签）
 2. 在「API 网关」点击 **创建密钥**，复制只显示一次的明文密钥；在 **Playground** 里选择模型即可直接对话，或切到 **多模型对比** 并排比较 2-4 个模型，也可以在 **快速接入** 中复制 cURL / JS 示例
 3. 在「MCP 服务器」点击 **一键添加演示服务器**，连接成功后打开 **详情与调用**，试用 `roll_dice` 工具、读取 `demo://about` 资源、获取 `code_review` Prompt
 4. 在同一页顶部的 **MCP 聚合网关** 卡片复制 `/mcp` 端点，按需调整密钥的 MCP 访问范围，把 Claude Code 或通用 `mcpServers` JSON 示例粘贴到本地 Agent 即可通过网关调用演示服务器的 `echo`、`roll_dice` 等工具
@@ -321,7 +335,7 @@ pnpm start
 
 启用后：
 
-- 打开网页会先看到管理登录页；输入 `CHERRY_WEB_ADMIN_TOKEN` 的令牌后进入。令牌只保存在当前浏览器 localStorage，并随管理 API 请求以 `Authorization: Bearer <令牌>` 发送；侧边栏底部可退出管理登录
+- 打开网页会先看到管理登录页；输入 `CHERRY_WEB_ADMIN_TOKEN` 的令牌后进入。令牌只保存在当前浏览器 localStorage，并随管理 API 请求以 `Authorization: Bearer <令牌>` 发送；侧边栏最左侧图标栏底部可退出管理登录
 - 除 `GET /api/health`、`GET /api/auth/status`、`POST /api/auth/login` 外，所有 `/api/*` 都要管理员令牌（`Authorization: Bearer <令牌>` 或 `x-admin-token: <令牌>`）；缺失返回 401 `admin_auth_required`，错误或已轮换的令牌返回 401 `admin_token_invalid`，界面会自动回到登录页
 - `/v1/*`、`/mcp`、`/api/health` 以及静态前端资源不需要管理员令牌；模型网关与 MCP 聚合网关继续只认各自的网关密钥，本地 Agent 的接入方式不变
 - 管理员令牌只从环境变量读取，服务端不保存明文，比较时对两边做 SHA-256 后常量时间比对；修改令牌并重启服务后旧令牌立即失效

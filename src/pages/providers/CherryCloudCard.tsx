@@ -34,12 +34,31 @@ const CAPABILITY_LABEL: Record<string, string> = {
 
 type BusyAction = 'login' | 'cancel' | 'refresh' | 'logout' | 'toggle' | 'complete' | ''
 
+export interface CherryCloudSummary {
+  phase: CherryCloudStatus['phase']
+  connected: boolean
+  enabled: boolean
+  planName?: string
+  modelCount: number
+}
+
 /**
- * Cherry Plus / Cherry Cloud account card: web-side OAuth login (PKCE + Ed25519 device key),
+ * Cherry Plus / Cherry Cloud account panel: web-side OAuth login (PKCE + Ed25519 device key),
  * loopback callback with manual callback-URL completion for remote deployments, entitled model
  * listing and sign-out. Raw tokens and device keys never leave the server.
+ *
+ * Rendered as a standalone card by default, or embedded in the provider workspace (`embedded`),
+ * where the parent list shows the login status reported through `onStatusChange`.
  */
-export function CherryCloudCard({ onOpenGateway }: { onOpenGateway?: () => void }) {
+export function CherryCloudCard({
+  onOpenGateway,
+  embedded = false,
+  onStatusChange
+}: {
+  onOpenGateway?: () => void
+  embedded?: boolean
+  onStatusChange?: (summary: CherryCloudSummary) => void
+}) {
   const { toast } = useToast()
   const [status, setStatus] = useState<CherryCloudStatus | null>(null)
   const [loading, setLoading] = useState(true)
@@ -49,6 +68,20 @@ export function CherryCloudCard({ onOpenGateway }: { onOpenGateway?: () => void 
   const [callbackUrl, setCallbackUrl] = useState('')
   const [actionError, setActionError] = useState('')
   const handledHashRef = useRef(false)
+  const statusCallbackRef = useRef(onStatusChange)
+  statusCallbackRef.current = onStatusChange
+
+  // Report login status to the parent list (embedded mode) whenever it changes.
+  useEffect(() => {
+    if (!status) return
+    statusCallbackRef.current?.({
+      phase: status.phase,
+      connected: Boolean(status.connected),
+      enabled: status.enabled !== false,
+      planName: status.plan?.name,
+      modelCount: status.models.length
+    })
+  }, [status])
 
   const load = useCallback(async (silent = false) => {
     if (!silent) {
@@ -217,57 +250,43 @@ export function CherryCloudCard({ onOpenGateway }: { onOpenGateway?: () => void 
   const connected = Boolean(status?.connected)
   const errorText = actionError || status?.lastError || ''
 
-  return (
-    <Card className="mb-5">
-      <SectionTitle
-        icon={<Cloud className="h-4 w-4" />}
-        title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            Cherry Plus
-            <span className="text-[12px] font-normal text-ink-3">Cherry Cloud 账号登录</span>
-            {phase === 'signed-in' && <Badge tone="ok">已登录</Badge>}
-            {phase === 'pending' && <Badge tone="warn">等待浏览器授权</Badge>}
-            {phase === 'signed-out' && <Badge tone="neutral">未登录</Badge>}
-            {status?.plan && <Badge tone="brand">{status.plan.name}</Badge>}
-          </span>
-        }
-        subtitle="通过 Cherry Cloud 官方网页授权登录，已授权的 Cherry Plus 模型会自动接入 API 网关与 Playground。设备密钥、refreshToken 和 accessToken 只保存在本机服务端（加密存储），不会返回给浏览器。"
-        actions={
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {connected && (
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
-                <span className="text-[12px] font-medium text-ink-2">在网关中启用</span>
-                <Switch checked={status?.enabled !== false} onChange={(next) => void toggleEnabled(next)} disabled={Boolean(busy)} label="在网关中启用 Cherry Plus" />
-              </div>
-            )}
-            {connected && (
-              <>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon={<RefreshCw className={cn('h-3.5 w-3.5', busy === 'refresh' && 'animate-spin')} />}
-                  onClick={() => void refreshModels()}
-                  loading={busy === 'refresh'}
-                  disabled={Boolean(busy) && busy !== 'refresh'}
-                >
-                  同步模型
-                </Button>
-                <Button
-                  variant="danger-ghost"
-                  size="sm"
-                  icon={<LogOut className="h-3.5 w-3.5" />}
-                  onClick={() => void logout()}
-                  loading={busy === 'logout'}
-                  disabled={Boolean(busy) && busy !== 'logout'}
-                >
-                  退出登录
-                </Button>
-              </>
-            )}
-          </div>
-        }
-      />
+  const headerActions = (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      {connected && (
+        <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
+          <span className="text-[12px] font-medium text-ink-2">在网关中启用</span>
+          <Switch checked={status?.enabled !== false} onChange={(next) => void toggleEnabled(next)} disabled={Boolean(busy)} label="在网关中启用 Cherry Plus" />
+        </div>
+      )}
+      {connected && (
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={<RefreshCw className={cn('h-3.5 w-3.5', busy === 'refresh' && 'animate-spin')} />}
+            onClick={() => void refreshModels()}
+            loading={busy === 'refresh'}
+            disabled={Boolean(busy) && busy !== 'refresh'}
+          >
+            同步模型
+          </Button>
+          <Button
+            variant="danger-ghost"
+            size="sm"
+            icon={<LogOut className="h-3.5 w-3.5" />}
+            onClick={() => void logout()}
+            loading={busy === 'logout'}
+            disabled={Boolean(busy) && busy !== 'logout'}
+          >
+            退出登录
+          </Button>
+        </>
+      )}
+    </div>
+  )
 
+  const body = (
+    <>
       {loading && !status ? (
         <div className="mt-4 flex items-center justify-center gap-2.5 rounded-xl border border-line bg-surface-2/40 py-8 text-sm text-ink-2">
           <Spinner className="h-4 w-4 text-brand" />
@@ -477,6 +496,56 @@ export function CherryCloudCard({ onOpenGateway }: { onOpenGateway?: () => void 
           )}
         </div>
       ) : null}
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div className="p-4 sm:p-5">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex min-w-0 items-start gap-3.5">
+            <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-brand-soft text-brand">
+              <Cloud className="h-6 w-6" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                <h2 className="truncate text-lg font-semibold tracking-tight text-ink">Cherry Plus</h2>
+                <Badge tone="brand">Cherry Cloud 账号</Badge>
+                {phase === 'signed-in' && <Badge tone="ok">已登录</Badge>}
+                {phase === 'pending' && <Badge tone="warn">等待浏览器授权</Badge>}
+                {phase === 'signed-out' && <Badge tone="neutral">未登录</Badge>}
+                {status?.plan && <Badge tone="brand">{status.plan.name}</Badge>}
+              </div>
+              <p className="mt-1 max-w-2xl text-xs leading-relaxed text-ink-3">
+                通过 Cherry Cloud 官方网页授权登录，已授权的 Cherry Plus 模型会自动接入 API 网关与 Playground。设备密钥、refreshToken 与 accessToken 只保存在本机服务端（加密存储），不会返回给浏览器。
+              </p>
+            </div>
+          </div>
+          <div className="shrink-0 self-start">{headerActions}</div>
+        </div>
+        {body}
+      </div>
+    )
+  }
+
+  return (
+    <Card className="mb-5">
+      <SectionTitle
+        icon={<Cloud className="h-4 w-4" />}
+        title={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            Cherry Plus
+            <span className="text-[12px] font-normal text-ink-3">Cherry Cloud 账号登录</span>
+            {phase === 'signed-in' && <Badge tone="ok">已登录</Badge>}
+            {phase === 'pending' && <Badge tone="warn">等待浏览器授权</Badge>}
+            {phase === 'signed-out' && <Badge tone="neutral">未登录</Badge>}
+            {status?.plan && <Badge tone="brand">{status.plan.name}</Badge>}
+          </span>
+        }
+        subtitle="通过 Cherry Cloud 官方网页授权登录，已授权的 Cherry Plus 模型会自动接入 API 网关与 Playground。设备密钥、refreshToken 和 accessToken 只保存在本机服务端（加密存储），不会返回给浏览器。"
+        actions={headerActions}
+      />
+      {body}
     </Card>
   )
 }
