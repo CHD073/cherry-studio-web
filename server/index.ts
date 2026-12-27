@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server'
+import { getConnInfo } from '@hono/node-server/conninfo'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
@@ -19,6 +20,7 @@ import {
   sanitizeOutputModalities,
   sanitizeReasoning
 } from './modelMeta'
+import { resolveRequestOrigin } from './requestOrigin'
 import { adminAuthEnabled, DATA_DIR, generateGatewayKey, newId, sha256, verifyAdminToken } from './security'
 import {
   autoConnectEnabledMcpServers,
@@ -736,8 +738,26 @@ function buildGatewayState(origin: string): GatewayState {
   }
 }
 
+/**
+ * Public origin for UI-displayed endpoints. Forwarded headers are only honored when the request
+ * comes directly from a trusted reverse proxy (loopback / private by default, or
+ * CHERRY_WEB_TRUSTED_PROXIES), so HTTPS reverse proxies show `https://<domain>/v1`.
+ */
 function originOf(c: Context): string {
-  return new URL(c.req.url).origin
+  let peerAddress: string | undefined
+  try {
+    peerAddress = getConnInfo(c).remote.address
+  } catch {
+    peerAddress = undefined
+  }
+  return resolveRequestOrigin({
+    requestUrl: c.req.url,
+    peerAddress,
+    forwardedProto: c.req.header('x-forwarded-proto'),
+    forwardedHost: c.req.header('x-forwarded-host'),
+    forwardedPort: c.req.header('x-forwarded-port'),
+    trustedProxies: process.env.CHERRY_WEB_TRUSTED_PROXIES
+  })
 }
 
 function restartExtensionRuntimes(): void {

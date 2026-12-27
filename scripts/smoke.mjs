@@ -1637,6 +1637,49 @@ async function testGateway(mockUrl, providers) {
   await patchModelMeta(geminiProvider.id, 'gemini-mock', { maxOutputTokens: null })
   await patchModelMeta(anthropicProvider.id, 'claude-mock', { maxOutputTokens: null })
 
+  // ---- Public origin for UI-displayed endpoints (forwarded headers from trusted proxies) ----
+  section('管理接口 · 反向代理 origin 识别')
+  const originPlain = await api('GET', '/api/gateway')
+  const originProto = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'gw.example.com' })
+  const originMcp = await api('GET', '/api/mcp/gateway', undefined, { 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'gw.example.com' })
+  check(
+    '默认使用请求地址，受信代理转发时 API 网关与 MCP 地址采用 X-Forwarded-Proto / X-Forwarded-Host',
+    originPlain.status === 200 &&
+      originPlain.json?.endpoint === `${BASE}/v1` &&
+      originProto.status === 200 &&
+      originProto.json?.endpoint === 'https://gw.example.com/v1' &&
+      originMcp.status === 200 &&
+      originMcp.json?.endpoint === 'https://gw.example.com/mcp',
+    JSON.stringify({ plain: originPlain.json?.endpoint, proto: originProto.json?.endpoint, mcp: originMcp.json?.endpoint }).slice(0, 300)
+  )
+  const originPort = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'gw.example.com', 'X-Forwarded-Port': '8443' })
+  const originDefaultPort = await api('GET', '/api/gateway', undefined, {
+    'X-Forwarded-Proto': 'https, http',
+    'X-Forwarded-Host': 'GW.Example.com:443, internal:8787',
+    'X-Forwarded-Port': '8443'
+  })
+  const originHttpPort = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'http', 'X-Forwarded-Host': 'gw.example.com', 'X-Forwarded-Port': '8080' })
+  check(
+    'X-Forwarded-Port 在主机未带端口且非默认端口时追加，逗号列表取首个值',
+    originPort.json?.endpoint === 'https://gw.example.com:8443/v1' &&
+      originDefaultPort.json?.endpoint === 'https://gw.example.com/v1' &&
+      originHttpPort.json?.endpoint === 'http://gw.example.com:8080/v1',
+    JSON.stringify({ port: originPort.json?.endpoint, def: originDefaultPort.json?.endpoint, http: originHttpPort.json?.endpoint }).slice(0, 280)
+  )
+  const originProtoOnly = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'https' })
+  check(
+    '只有 X-Forwarded-Proto 时保留 Host 头并使用转发协议',
+    originProtoOnly.json?.endpoint === `${BASE.replace(/^http:/, 'https:')}/v1`,
+    JSON.stringify({ endpoint: originProtoOnly.json?.endpoint }).slice(0, 160)
+  )
+  const originInvalid = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'ftp', 'X-Forwarded-Host': 'evil.example/path' })
+  const originInvalidHost = await api('GET', '/api/gateway', undefined, { 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'user@evil.example' })
+  check(
+    '非法 X-Forwarded-* 头被忽略并回退到请求地址',
+    originInvalid.json?.endpoint === `${BASE}/v1` && originInvalidHost.json?.endpoint === `${BASE.replace(/^http:/, 'https:')}/v1`,
+    JSON.stringify({ invalid: originInvalid.json?.endpoint, invalidHost: originInvalidHost.json?.endpoint }).slice(0, 240)
+  )
+
   return { key, keyInfo }
 }
 
