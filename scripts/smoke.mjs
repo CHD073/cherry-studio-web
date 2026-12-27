@@ -842,6 +842,60 @@ async function testProviders(mockUrl) {
     JSON.stringify(restoredModel).slice(0, 280)
   )
 
+  const syncProviderRes = await api('POST', '/api/providers', {
+    name: `Sync Auto ${SUFFIX}`,
+    protocol: 'openai',
+    baseUrl: 'https://example.com/v1',
+    apiKey: 'test-key',
+    models: [
+      {
+        id: 'deepseek-v4-pro',
+        name: '手动名称',
+        contextWindow: 1000,
+        maxOutputTokens: 111,
+        capabilities: ['manual-cap'],
+        inputModalities: ['audio'],
+        outputModalities: ['vector'],
+        reasoning: { supportedEfforts: ['low'], defaultEffort: 'low' }
+      },
+      { id: 'custom-no-catalog-model', name: '自定义模型', contextWindow: 2000, maxOutputTokens: 222, capabilities: ['reasoning'], enabled: false }
+    ]
+  })
+  const syncProviderId = syncProviderRes.json?.provider?.id
+  if (syncProviderId) created.providers.push(syncProviderId)
+  const syncAutoRes = syncProviderId ? await api('POST', `/api/providers/${syncProviderId}/models/sync-auto`, {}) : { status: 0, json: null }
+  const syncedAutoModels = syncAutoRes.json?.provider?.models || []
+  const syncedKnown = syncedAutoModels.find((m) => m.id === 'deepseek-v4-pro')
+  const syncedUnknown = syncedAutoModels.find((m) => m.id === 'custom-no-catalog-model')
+  check(
+    'POST /providers/:id/models/sync-auto 一键把全部模型恢复为自动值（目录值 / 未知模型清空元数据并还原名称，启停状态不变）',
+    syncAutoRes.status === 200 &&
+      syncAutoRes.json?.updated === 2 &&
+      syncedKnown?.name === 'DeepSeek V4 Pro' &&
+      syncedKnown?.contextWindow === 1048576 &&
+      syncedKnown?.maxOutputTokens === 393216 &&
+      syncedKnown?.inputModalities?.join(',') === 'text' &&
+      syncedKnown?.outputModalities?.join(',') === 'text' &&
+      syncedKnown?.capabilities?.join(',') === 'function-call,reasoning,structured-output' &&
+      syncedKnown?.reasoning?.supportedEfforts?.join(',') === 'none,low,high,max' &&
+      syncedKnown?.manualFields === undefined &&
+      syncedKnown?.enabled === true &&
+      syncedUnknown?.name === 'custom-no-catalog-model' &&
+      syncedUnknown?.contextWindow === undefined &&
+      syncedUnknown?.maxOutputTokens === undefined &&
+      syncedUnknown?.capabilities === undefined &&
+      syncedUnknown?.inputModalities === undefined &&
+      syncedUnknown?.outputModalities === undefined &&
+      syncedUnknown?.reasoning === undefined &&
+      syncedUnknown?.manualFields === undefined &&
+      syncedUnknown?.enabled === false,
+    JSON.stringify({ status: syncAutoRes.status, updated: syncAutoRes.json?.updated, known: syncedKnown, unknown: syncedUnknown }).slice(0, 460)
+  )
+  if (syncProviderId) {
+    await api('DELETE', `/api/providers/${syncProviderId}`)
+    created.providers = created.providers.filter((id) => id !== syncProviderId)
+  }
+
   const removeModel = await api('DELETE', `/api/providers/${openaiProvider.id}/models?modelId=single-model`)
   check('DELETE /providers/:id/models 删除模型', removeModel.status === 200 && !removeModel.json?.provider?.models?.some((m) => m.id === 'single-model'))
 
@@ -4679,19 +4733,21 @@ async function testCherryCloud(gatewayKey, cloud) {
   const syncedAfterManual = (manualRefresh.json?.models || []).find((m) => m.id === 'deepseek-v4.1-flash-1214')
   const qwenAfterManual = (manualRefresh.json?.models || []).find((m) => m.id === 'qwen3.8-flash')
   check(
-    'Cherry Plus 重新同步后保留手动值，未手动字段继续跟随账号目录',
-    syncedAfterManual?.name === '手动 名称 Flash' &&
-      syncedAfterManual?.maxOutputTokens === 50000 &&
-      syncedAfterManual?.inputModalities?.join(',') === 'text,image' &&
-      syncedAfterManual?.capabilities?.join(',') === 'function-call,reasoning' &&
-      syncedAfterManual?.reasoning?.defaultEffort === 'high' &&
+    'Cherry Plus 同步模型后恢复自动值并清除手动覆盖',
+    syncedAfterManual?.name === 'DeepSeek V4.1 Flash 1214' &&
       syncedAfterManual?.contextWindow === 1000000 &&
+      syncedAfterManual?.maxOutputTokens === 393216 &&
+      syncedAfterManual?.capabilities?.join(',') === 'function-call,reasoning,image-recognition' &&
+      syncedAfterManual?.inputModalities === undefined &&
+      syncedAfterManual?.outputModalities === undefined &&
+      syncedAfterManual?.reasoning === undefined &&
+      syncedAfterManual?.manualFields === undefined &&
       qwenAfterManual?.maxOutputTokens === 128000 &&
       qwenAfterManual?.manualFields === undefined,
     JSON.stringify({
-      flash: syncedAfterManual && { name: syncedAfterManual.name, max: syncedAfterManual.maxOutputTokens, ctx: syncedAfterManual.contextWindow, manual: syncedAfterManual.manualFields },
+      flash: syncedAfterManual && { name: syncedAfterManual.name, max: syncedAfterManual.maxOutputTokens, ctx: syncedAfterManual.contextWindow, caps: syncedAfterManual.capabilities, manual: syncedAfterManual.manualFields },
       qwen: qwenAfterManual && { max: qwenAfterManual.maxOutputTokens }
-    }).slice(0, 380)
+    }).slice(0, 400)
   )
   const cloudRestore = await api('PATCH', '/api/providers/cherryai-subscription/models', { modelId: 'deepseek-v4.1-flash-1214', restoreAuto: true })
   const cloudRestored = cloudRestore.json?.model

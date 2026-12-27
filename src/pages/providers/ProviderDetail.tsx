@@ -73,6 +73,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [modelFilter, setModelFilter] = useState<ModelFilter>('all')
   const [busyModel, setBusyModel] = useState<string | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
+  const [syncingAuto, setSyncingAuto] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [editModel, setEditModel] = useState<ModelConfig | null>(null)
@@ -203,6 +204,20 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       toast(errorMessage(error), 'error')
     } finally {
       setBulkBusy(false)
+    }
+  }
+
+  const handleSyncAuto = async () => {
+    if (syncingAuto || bulkBusy) return
+    setSyncingAuto(true)
+    try {
+      const res = await api.syncProviderModelsAuto(provider.id)
+      onUpdated(res.provider)
+      toast(res.updated > 0 ? `已同步 ${res.updated} 个模型的自动值` : '没有可同步的模型')
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setSyncingAuto(false)
     }
   }
 
@@ -429,8 +444,19 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
               <Button variant="secondary" size="sm" icon={<Download className="h-3.5 w-3.5" />} onClick={() => setFetchOpen(true)} disabled={bulkBusy}>
                 从上游获取
               </Button>
-              <Button variant="secondary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setAddOpen(true)} disabled={bulkBusy}>
+              <Button variant="secondary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setAddOpen(true)} disabled={bulkBusy || syncingAuto}>
                 手动添加
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RotateCcw className="h-3.5 w-3.5" />}
+                onClick={() => void handleSyncAuto()}
+                loading={syncingAuto}
+                disabled={total === 0 || bulkBusy || syncingAuto}
+                title="按预置 / 内置模型目录恢复该提供商所有模型的自动参数（会覆盖手动修改）"
+              >
+                同步全部
               </Button>
               <MenuButton
                 icon={<Settings2 className="h-3.5 w-3.5" />}

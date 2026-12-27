@@ -502,7 +502,7 @@ export function CherryCloudCard({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-[13px] font-semibold text-ink">{model.name}</span>
                             <Badge tone={model.enabled ? 'ok' : 'neutral'}>{model.enabled ? '已启用' : '已停用'}</Badge>
-                            {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在 Cherry Cloud 同步时会保留">手动 {manualCount}</Badge>}
+                            {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在同步模型时会恢复为自动值">手动 {manualCount}</Badge>}
                             <Button
                               variant="ghost"
                               size="icon-sm"

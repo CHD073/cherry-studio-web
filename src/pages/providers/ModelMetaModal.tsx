@@ -291,7 +291,7 @@ export function ModelMetaModal({ providerId, model, isCloud = false, onClose, on
               模型 ID：<code className="font-mono text-ink">{model.id}</code>
             </span>
             {isCloud && manualFields.length > 0 && (
-              <span className="text-warn">已手动覆盖：{manualFields.map((field) => MANUAL_FIELD_LABELS[field] || field).join('、')}（Cherry Plus 同步时保留）</span>
+              <span className="text-warn">已手动覆盖：{manualFields.map((field) => MANUAL_FIELD_LABELS[field] || field).join('、')}（同步模型时将恢复为自动值）</span>
             )}
           </div>
 

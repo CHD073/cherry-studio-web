@@ -28,7 +28,6 @@ import type {
 } from '../../shared/types'
 import { GatewayError } from '../errors'
 import {
-  overlayManualFields,
   positiveInt,
   sanitizeCapabilities,
   sanitizeInputModalities,
@@ -715,8 +714,9 @@ export async function syncCherryCloudModels(): Promise<ModelConfig[]> {
         ...(reasoning ? { reasoning } : {}),
         source: 'fetched'
       }
-      // Manually edited metadata (and display name) survives re-sync; other fields follow the catalog.
-      models.push(overlayManualFields(auto, previous))
+      // Every sync restores the catalog's automatic values (manual edits only last until the next sync).
+      // The enabled flag is the only per-model state kept from the previous record.
+      models.push(auto)
     }
     const planSource = activeEntitlements.find((item) => item.is_free === false) || activeEntitlements[0]
     const plan: CherryCloudPlan | null = planSource

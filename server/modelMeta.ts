@@ -157,22 +157,6 @@ export function storedModelMeta(raw: any): Partial<ModelConfig> {
   return out
 }
 
-/**
- * Overlay fields that were manually edited on the previous record on top of a freshly synced
- * auto record. Used by Cherry Cloud sync so manual edits survive re-sync.
- */
-export function overlayManualFields(next: ModelConfig, previous?: ModelConfig | null): ModelConfig {
-  const manual = sanitizeManualFields(previous?.manualFields)
-  if (!previous || manual.length === 0) return next
-  const result: ModelConfig = { ...next, manualFields: manual }
-  for (const field of manual) {
-    const value = previous[field as keyof ModelConfig]
-    if (value === undefined || value === null) delete (result as Record<string, any>)[field]
-    else (result as Record<string, any>)[field] = value
-  }
-  return result
-}
-
 /** Display metadata subset shared by model configs, gateway models and admin options. */
 export interface ModelMetaSource {
   contextWindow?: number

@@ -156,6 +156,8 @@ export const api = {
     ),
   bulkModels: (id: string, action: 'enable-all' | 'disable-all' | 'remove-disabled') =>
     request<{ provider: ProviderConfig }>('POST', `/api/providers/${encodeURIComponent(id)}/models/bulk`, { action }),
+  syncProviderModelsAuto: (id: string) =>
+    request<{ provider: ProviderConfig; updated: number }>('POST', `/api/providers/${encodeURIComponent(id)}/models/sync-auto`, {}),
 
   // Cherry Plus (Cherry Cloud OAuth login)
   getCherryCloud: () => request<CherryCloudStatus>('GET', '/api/cherry-cloud'),

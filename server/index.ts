@@ -686,6 +686,14 @@ app.delete('/api/providers/:id/models', (c) => {
   return c.json({ provider })
 })
 
+app.post('/api/providers/:id/models/sync-auto', (c) => {
+  const provider = requireProvider(c.req.param('id'))
+  for (const model of provider.models) restoreAutoModelMetadata(model, provider.presetId)
+  provider.updatedAt = new Date().toISOString()
+  persist()
+  return c.json({ provider, updated: provider.models.length })
+})
+
 app.post('/api/providers/:id/models/bulk', async (c) => {
   const provider = requireProvider(c.req.param('id'))
   const body = await readJson(c)
