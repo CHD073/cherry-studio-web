@@ -19,7 +19,7 @@ import { MemoryPage } from './pages/MemoryPage'
 import { TasksPage } from './pages/TasksPage'
 import { PromptsPage } from './pages/PromptsPage'
 import { SkillsPage } from './pages/SkillsPage'
-import { ModelGroupsPage } from './pages/ModelGroupsPage'
+import { ExposedModelsPage } from './pages/ExposedModelsPage'
 import { RoutingPage } from './pages/RoutingPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { ChannelsPage } from './pages/ChannelsPage'
@@ -30,7 +30,9 @@ type Theme = 'light' | 'dark'
 
 function parseRoute(): Route {
   const value = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]
-  return isRoute(value) ? value : 'overview'
+  // Legacy `#/groups` route now lives at `#/exposed` (对外模型).
+  const normalized = value === 'groups' ? 'exposed' : value
+  return isRoute(normalized) ? normalized : 'overview'
 }
 
 function readTheme(): Theme {
@@ -154,11 +156,13 @@ function SidebarContent({
   onLogout?: () => void
 }) {
   const activeGroup = groupForRoute(route)
+  // Single-page groups (总览 / 系统) skip the secondary menu and only show the icon rail.
+  const hasSecondary = activeGroup.items.length > 1
 
   return (
     <div className="flex h-full">
       {/* Icon rail */}
-      <div className="flex w-[68px] shrink-0 flex-col items-center border-r border-line bg-surface-2/60 py-4">
+      <div className={cn('flex shrink-0 flex-col items-center border-r border-line bg-surface-2/60 py-4', hasSecondary ? 'w-[68px]' : 'w-full')}>
         <div className="mb-4 flex h-9 w-9 items-center justify-center" title="Cherry Studio Web">
           <BrandMark className="h-9 w-9" />
         </div>
@@ -207,10 +211,22 @@ function SidebarContent({
               <LogOut className="h-4 w-4" />
             </button>
           )}
+          {onCloseMobile && !hasSecondary && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="关闭导航"
+              title="关闭导航"
+              className="flex h-9 w-9 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 
       {/* Secondary menu */}
+      {hasSecondary && (
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-start justify-between gap-2 px-4 pb-3 pt-5">
           <div className="min-w-0">
@@ -267,6 +283,7 @@ function SidebarContent({
           </div>
         </div>
       </div>
+      )}
     </div>
   )
 }
@@ -301,7 +318,12 @@ export default function App() {
 
   useEffect(() => {
     if (!window.location.hash) window.history.replaceState(null, '', '#/overview')
+    else if (/^#\/groups(\/|\?|$)/.test(window.location.hash)) window.history.replaceState(null, '', '#/exposed')
     const handleHash = () => {
+      // Normalize the legacy `#/groups` hash in place so the address bar reflects `#/exposed`.
+      if (/^#\/groups(\/|\?|$)/.test(window.location.hash)) {
+        window.history.replaceState(null, '', window.location.hash.replace(/^#\/groups/, '#/exposed'))
+      }
       setRoute(parseRoute())
       setMobileOpen(false)
       window.scrollTo({ top: 0 })
@@ -372,10 +394,17 @@ export default function App() {
     return <AdminLogin onSuccess={handleLoggedIn} />
   }
 
+  const sidebarHasSecondary = groupForRoute(route).items.length > 1
+
   return (
     <ToastProvider>
       {/* Desktop sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-line bg-surface lg:block">
+      <aside
+        className={cn(
+          'fixed inset-y-0 left-0 z-30 hidden border-r border-line bg-surface lg:block',
+          sidebarHasSecondary ? 'w-64' : 'w-[68px]'
+        )}
+      >
         <SidebarContent
           route={route}
           onNavigate={navigate}
@@ -413,7 +442,12 @@ export default function App() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden" role="dialog" aria-modal="true" aria-label="导航">
           <div className="absolute inset-0 animate-fade-in bg-black/45 backdrop-blur-[2px] dark:bg-black/65" onClick={() => setMobileOpen(false)} />
-          <aside className="absolute inset-y-0 left-0 w-[min(264px,86vw)] animate-pop-in border-r border-line bg-surface shadow-pop">
+          <aside
+            className={cn(
+              'absolute inset-y-0 left-0 animate-pop-in border-r border-line bg-surface shadow-pop',
+              sidebarHasSecondary ? 'w-[min(264px,86vw)]' : 'w-[68px]'
+            )}
+          >
             <SidebarContent
               route={route}
               onNavigate={navigate}
@@ -426,11 +460,11 @@ export default function App() {
         </div>
       )}
 
-      <div className="lg:pl-64">
+      <div className={cn(sidebarHasSecondary ? 'lg:pl-64' : 'lg:pl-[68px]')}>
         <main className="mx-auto w-full max-w-[1480px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           {route === 'overview' && <OverviewPage />}
           {route === 'providers' && <ProvidersPage onOpenGateway={() => navigate('gateway')} />}
-          {route === 'gateway' && <GatewayPage onOpenProviders={() => navigate('providers')} />}
+          {route === 'gateway' && <GatewayPage onOpenProviders={() => navigate('providers')} onOpenExposedModels={() => navigate('exposed')} />}
           {route === 'mcp' && <McpPage onOpenGateway={() => navigate('gateway')} />}
           {route === 'knowledge' && <KnowledgePage />}
           {route === 'memory' && <MemoryPage />}
@@ -439,7 +473,7 @@ export default function App() {
           {route === 'skills' && <SkillsPage />}
           {route === 'channels' && <ChannelsPage />}
           {route === 'apps' && <MiniAppsPage />}
-          {route === 'groups' && <ModelGroupsPage />}
+          {route === 'exposed' && <ExposedModelsPage onOpenGateway={() => navigate('gateway')} />}
           {route === 'routing' && <RoutingPage />}
           {route === 'backup' && <BackupPage />}
         </main>

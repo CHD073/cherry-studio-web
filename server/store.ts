@@ -6,7 +6,9 @@ import type {
   ChannelRecord,
   CherryCloudCredentials,
   CherryCloudPlan,
+  CherryCloudQuotaPool,
   CherryCloudRuntimeState,
+  ExposedModel,
   GatewayLog,
   KnowledgeBase,
   KnowledgeChunk,
@@ -102,6 +104,8 @@ export interface RuntimeState {
   /** Configured model groups (persisted configs; runtime circuit/health state lives in modelGroups service). */
   modelGroups: ModelGroup[]
   modelGroupMonitor: ModelGroupMonitorState
+  /** Published single models ("对外模型"): only these and enabled model groups are exposed to clients. */
+  exposedModels: ExposedModel[]
   skills: SkillsState
   channels: ChannelRecord[]
   miniApps: { enabled: boolean; apps: MiniAppRecord[] }
@@ -121,6 +125,8 @@ interface StoredCherryCloud {
   lastSyncAt?: string | null
   lastError?: string | null
   plan?: CherryCloudPlan | null
+  quotaPools?: CherryCloudQuotaPool[]
+  quotaUpdatedAt?: string | null
 }
 
 interface StoredBackup {
@@ -177,6 +183,7 @@ interface StoredState {
   governance?: Partial<GovernanceState>
   modelGroups?: ModelGroup[]
   modelGroupMonitor?: Partial<ModelGroupMonitorState>
+  exposedModels?: ExposedModel[]
   skills?: SkillsState
   channels?: ChannelRecord[]
   miniApps?: { enabled: boolean; apps: MiniAppRecord[] }
@@ -224,10 +231,11 @@ const state: RuntimeState = {
   },
   modelGroups: [],
   modelGroupMonitor: { groups: {}, members: {}, events: {} },
+  exposedModels: [],
   skills: { enabled: true, skills: [] },
   channels: [],
   miniApps: { enabled: true, apps: [] },
-  cherryCloud: { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null },
+  cherryCloud: { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null, quotaPools: [], quotaUpdatedAt: null },
   backup: {
     webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
     lastBackupAt: null,
@@ -278,6 +286,7 @@ function toStored(): StoredState {
     governance: state.governance,
     modelGroups: state.modelGroups,
     modelGroupMonitor: state.modelGroupMonitor,
+    exposedModels: state.exposedModels,
     skills: state.skills,
     channels: state.channels,
     miniApps: state.miniApps,
@@ -309,6 +318,8 @@ function toStored(): StoredState {
         lastSyncAt: cloud.lastSyncAt,
         lastError: cloud.lastError,
         plan: cloud.plan,
+        quotaPools: cloud.quotaPools,
+        quotaUpdatedAt: cloud.quotaUpdatedAt,
         ...(persistableCreds ? { credentialsEnc: encryptSecret(JSON.stringify(persistableCreds)) } : {})
       }
     })(),
@@ -521,6 +532,63 @@ function parseStoredModelGroup(raw: any): ModelGroup | null {
   }
 }
 
+function parseStoredExposedModel(raw: any): ExposedModel | null {
+  if (!raw || typeof raw.id !== 'string' || typeof raw.name !== 'string' || typeof raw.target !== 'string') return null
+  const name = raw.name.trim()
+  const target = raw.target.trim()
+  if (!name || !target || name.length > 80) return null
+  const now = new Date().toISOString()
+  return {
+    id: raw.id,
+    name,
+    target,
+    ...(typeof raw.displayName === 'string' && raw.displayName.trim() ? { displayName: raw.displayName.trim().slice(0, 80) } : {}),
+    ...(typeof raw.description === 'string' && raw.description.trim() ? { description: raw.description.trim().slice(0, 300) } : {}),
+    enabled: raw.enabled !== false,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now
+  }
+}
+
+function parseStoredQuotaPools(raw: any): CherryCloudQuotaPool[] {
+  if (!Array.isArray(raw)) return []
+  const pools: CherryCloudQuotaPool[] = []
+  for (const pool of raw) {
+    if (!pool || typeof pool !== 'object' || Array.isArray(pool)) continue
+    const windows = Array.isArray(pool.windows)
+      ? pool.windows
+          .filter((win: any) => win && typeof win === 'object')
+          .map((win: any) => {
+            const limitUnits = Math.max(0, Number(win.limitUnits) || 0)
+            const usedUnits = Math.max(0, Number(win.usedUnits) || 0)
+            const windowType: CherryCloudQuotaPool['windows'][number]['windowType'] =
+              win.windowType === 'subscription_month' || win.windowType === 'calendar_day' ? win.windowType : 'rolling'
+            return {
+              windowType,
+              durationSeconds: Math.max(1, Math.floor(Number(win.durationSeconds) || 1)),
+              limitUnits,
+              usedUnits,
+              remainingUnits: Math.max(0, Number.isFinite(Number(win.remainingUnits)) ? Number(win.remainingUnits) : limitUnits - usedUnits),
+              ...(typeof win.nextRecoveryAt === 'string' && win.nextRecoveryAt ? { nextRecoveryAt: win.nextRecoveryAt } : {}),
+              ...(typeof win.periodStart === 'string' && win.periodStart ? { periodStart: win.periodStart } : {}),
+              ...(typeof win.periodEnd === 'string' && win.periodEnd ? { periodEnd: win.periodEnd } : {})
+            }
+          })
+      : []
+    const displayName = typeof pool.displayName === 'string' ? pool.displayName.trim() : ''
+    if (!displayName || windows.length === 0) continue
+    pools.push({
+      allocationId: typeof pool.allocationId === 'string' ? pool.allocationId : '',
+      displayName: displayName.slice(0, 120),
+      measurementKind: pool.measurementKind === 'requests' ? 'requests' : 'money',
+      ...(typeof pool.currency === 'string' && pool.currency ? { currency: pool.currency.slice(0, 12) } : {}),
+      modelIds: Array.isArray(pool.modelIds) ? pool.modelIds.map(String) : [],
+      windows
+    })
+  }
+  return pools
+}
+
 export function loadState(): RuntimeState {
   state.providers = []
   state.gateway = { enabled: true, keys: [] }
@@ -541,10 +609,11 @@ export function loadState(): RuntimeState {
   }
   state.modelGroups = []
   state.modelGroupMonitor = { groups: {}, members: {}, events: {} }
+  state.exposedModels = []
   state.skills = { enabled: true, skills: [] }
   state.channels = []
   state.miniApps = { enabled: true, apps: [] }
-  state.cherryCloud = { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null }
+  state.cherryCloud = { credentials: null, enabled: true, models: [], lastSyncAt: null, lastError: null, plan: null, quotaPools: [], quotaUpdatedAt: null }
   state.backup = {
     webdav: { url: '', username: '', password: '', filename: 'cherry-studio-web-backup.json' },
     lastBackupAt: null,
@@ -717,6 +786,9 @@ export function loadState(): RuntimeState {
       members: storedMonitor?.members && typeof storedMonitor.members === 'object' ? (storedMonitor.members as ModelGroupMonitorState['members']) : {},
       events: storedMonitor?.events && typeof storedMonitor.events === 'object' ? (storedMonitor.events as ModelGroupMonitorState['events']) : {}
     }
+    state.exposedModels = Array.isArray(parsed.exposedModels)
+      ? parsed.exposedModels.map((item) => parseStoredExposedModel(item)).filter(Boolean) as ExposedModel[]
+      : []
     const storedSkills = parsed.skills
     state.skills = {
       enabled: storedSkills?.enabled !== false,
@@ -799,7 +871,9 @@ export function loadState(): RuntimeState {
       plan:
         storedPlan && typeof storedPlan.name === 'string'
           ? { name: storedPlan.name, isFree: storedPlan.isFree === true, status: storedPlan.status === 'expired' ? 'expired' : storedPlan.status === 'inactive' ? 'inactive' : 'active' }
-          : null
+          : null,
+      quotaPools: parseStoredQuotaPools(storedCloud?.quotaPools),
+      quotaUpdatedAt: typeof storedCloud?.quotaUpdatedAt === 'string' ? storedCloud.quotaUpdatedAt : null
     }
     state.backup = {
       webdav: {

@@ -1,7 +1,8 @@
-import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelConfig, ProviderConfig } from '../../shared/types'
+import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelAlias, ModelConfig, ProviderConfig } from '../../shared/types'
 import { newId, sha256 } from '../security'
 import { addLog, getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
-import { getCherryCloudProvider } from './cherryCloud'
+import { findExposedModelByName, listExposedGatewayModels } from './exposedModels'
+import { resolveRealModel } from './realModels'
 import {
   callOpenAIJson,
   callOpenAISpeech,
@@ -58,67 +59,52 @@ export function errorBody(error: unknown): { status: number; json: any } {
   return { status: 500, json: openaiError(error instanceof Error ? error.message : 'Internal error', 500, 'internal_error').json }
 }
 
-function effectiveProviders(): ProviderConfig[] {
-  const providers = getState().providers
-  const cloud = getCherryCloudProvider()
-  return cloud ? [...providers, cloud] : providers
-}
-
+/**
+ * Models exposed to clients: enabled exposed single models plus enabled model groups. Raw real
+ * models are hidden unless published in the "对外模型" page.
+ */
 export function listGatewayModels(): GatewayModel[] {
-  const providers = effectiveProviders()
-  const counters = new Map<string, number>()
-  for (const provider of providers) {
-    if (!provider.enabled) continue
-    for (const model of provider.models) {
-      if (model.enabled) counters.set(model.id, (counters.get(model.id) || 0) + 1)
-    }
-  }
-  const models: GatewayModel[] = []
-  for (const provider of providers) {
-    if (!provider.enabled) continue
-    for (const model of provider.models) {
-      if (!model.enabled) continue
-      models.push({
-        id: model.id,
-        qualified: `${provider.id}:${model.id}`,
-        providerId: provider.id,
-        providerName: provider.name,
-        providerColor: provider.color,
-        name: model.name,
-        capabilities: model.capabilities,
-        contextWindow: model.contextWindow,
-        shared: (counters.get(model.id) || 0) > 1
-      })
-    }
-  }
-  for (const group of effectiveGroups()) {
+  const models = listExposedGatewayModels()
+  for (const group of getState().modelGroups) {
+    if (!group.enabled) continue
+    if (!group.members.some((member) => member.enabled)) continue
     models.push({
       id: group.name,
       qualified: `group:${group.name}`,
       providerId: 'model-group',
       providerName: '模型组',
       name: group.name,
-      shared: false
+      shared: false,
+      kind: 'group'
     })
   }
   return models
 }
 
-function effectiveGroups(): Array<{ name: string }> {
-  // Imported lazily to avoid a module cycle with routing -> modelGroups -> gateway.
-  return getState().modelGroups.filter((group) => group.enabled && group.members.some((member) => member.enabled))
+/** Find an alias record by the exact requested model name. */
+export function findAliasForRequest(requested: unknown): ModelAlias | null {
+  const wanted = typeof requested === 'string' ? requested.trim() : ''
+  if (!wanted) return null
+  return getState().governance.aliases.find((item) => item.alias === wanted) || null
 }
 
+/**
+ * Resolve a client-requested model name: alias → exposed single model. Only enabled exposed
+ * models are callable; unexposed real models (including raw `providerId:modelId`) return 404.
+ * Model groups are resolved separately by runRoutedChat / modelGroups helpers.
+ */
 export function resolveGatewayModel(requested: unknown, options: { skipAliases?: boolean } = {}): { provider: ProviderConfig; model: ModelConfig } {
   const state = getState()
   if (typeof requested !== 'string' || !requested.trim()) {
     throw new GatewayError('缺少 model 参数', 400, 'invalid_request')
   }
   const wanted = requested.trim()
-  // Model aliases take precedence over plain model ids / providerId:modelId references.
   if (!options.skipAliases) {
     const alias = state.governance.aliases.find((item) => item.alias === wanted)
     if (alias) {
+      if (alias.target.startsWith('group:')) {
+        throw new GatewayError(`模型别名「${wanted}」指向模型组，模型组仅支持对话接口（/v1/chat/completions、/v1/messages、/v1/responses）`, 400, 'invalid_request')
+      }
       try {
         return resolveGatewayModel(alias.target, { skipAliases: true })
       } catch (error) {
@@ -130,33 +116,22 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
       }
     }
   }
-  const providers = effectiveProviders()
 
-  const colon = wanted.indexOf(':')
-  if (colon > 0) {
-    const maybeProvider = providers.find((p) => p.id === wanted.slice(0, colon))
-    if (maybeProvider) {
-      if (!maybeProvider.enabled) throw new GatewayError(`提供商「${maybeProvider.name}」已停用`, 404, 'model_not_found')
-      const modelId = wanted.slice(colon + 1)
-      const model = maybeProvider.models.find((m) => m.id === modelId)
-      if (!model) throw new GatewayError(`提供商「${maybeProvider.name}」未添加模型 ${modelId}`, 404, 'model_not_found')
-      if (!model.enabled) throw new GatewayError(`模型 ${wanted} 已停用`, 404, 'model_not_found')
-      return { provider: maybeProvider, model }
+  const entry = findExposedModelByName(wanted)
+  if (entry) {
+    if (!entry.enabled) throw new GatewayError(`对外模型「${wanted}」已停用`, 404, 'model_not_found')
+    try {
+      return resolveRealModel(entry.target)
+    } catch (error) {
+      throw new GatewayError(`对外模型「${wanted}」指向的模型当前不可用：${error instanceof Error ? error.message : String(error)}`, 404, 'model_not_found')
     }
   }
 
-  for (const provider of providers) {
-    if (!provider.enabled) continue
-    const model = provider.models.find((m) => m.id === wanted && m.enabled)
-    if (model) return { provider, model }
+  const groupName = wanted.startsWith('group:') ? wanted.slice('group:'.length) : wanted
+  if (groupName && state.modelGroups.some((group) => group.name === groupName)) {
+    throw new GatewayError(`模型组「${groupName}」当前不可用（已停用或没有可用成员）；模型组仅支持对话接口`, 404, 'model_not_found')
   }
-
-  const knownButDisabled =
-    providers.some((p) => p.models.some((m) => m.id === wanted)) || providers.some((p) => !p.enabled && p.models.some((m) => m.id === wanted))
-  if (knownButDisabled) {
-    throw new GatewayError(`模型 ${wanted} 已停用，或所属提供商已被停用`, 404, 'model_not_found')
-  }
-  throw new GatewayError(`未找到模型 ${wanted}。请确认模型已添加并启用，或使用 GET /v1/models 查看可用模型。`, 404, 'model_not_found')
+  throw new GatewayError(`未找到模型 ${wanted}。请先在「对外模型」中添加并启用该模型，或使用 GET /v1/models 查看可用模型。`, 404, 'model_not_found')
 }
 
 export type AuthResult = { ok: true; key: GatewayKeyRecord } | { ok: false; status: number; message: string }
@@ -361,17 +336,21 @@ export function buildModelsResponse() {
   const seen = new Set<string>()
   const data: any[] = []
   for (const model of models) {
-    if (!model.shared || !seen.has(model.id)) {
+    if (!seen.has(model.id)) {
       seen.add(model.id)
       data.push({ id: model.id, object: 'model', created: now, owned_by: model.providerId })
     }
-    data.push({
-      id: model.qualified,
-      object: 'model',
-      created: now,
-      owned_by: model.providerId,
-      provider_name: model.providerName
-    })
+    // Exposed single models use their public name as both id and qualified id; only groups add a second `group:<name>` entry.
+    if (model.qualified !== model.id && !seen.has(model.qualified)) {
+      seen.add(model.qualified)
+      data.push({
+        id: model.qualified,
+        object: 'model',
+        created: now,
+        owned_by: model.providerId,
+        provider_name: model.providerName
+      })
+    }
   }
   return { object: 'list', data }
 }

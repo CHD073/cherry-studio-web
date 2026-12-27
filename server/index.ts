@@ -105,6 +105,13 @@ import {
   updateModelGroup
 } from './services/modelGroups'
 import {
+  buildExposedModelsState,
+  createExposedModel,
+  createExposedModels,
+  deleteExposedModel,
+  updateExposedModel
+} from './services/exposedModels'
+import {
   buildRoutingState,
   buildUsageDashboard,
   createAlias,
@@ -576,6 +583,7 @@ function buildOverviewState(): OverviewState {
       skills: skills.skills.length,
       aliases: state.governance.aliases.length,
       modelGroups: state.modelGroups.length,
+      exposedModels: state.exposedModels.length,
       channels: state.channels.length,
       channelsEnabled: state.channels.filter((channel) => channel.enabled).length,
       miniApps: state.miniApps.apps.length,
@@ -1154,6 +1162,24 @@ app.delete('/api/model-groups/:id', (c) => c.json(deleteModelGroup(c.req.param('
 app.post('/api/model-groups/:id/health-check', async (c) => c.json(await triggerModelGroupHealthCheck(c.req.param('id'))))
 
 app.post('/api/model-groups/:id/reset', (c) => c.json(resetModelGroupRuntime(c.req.param('id'))))
+
+// Published single models ("对外模型"): only exposed models and enabled model groups reach /v1.
+app.get('/api/exposed-models', (c) => c.json(buildExposedModelsState()))
+
+app.post('/api/exposed-models', async (c) => {
+  const body = await readJson(c)
+  if (body && typeof body === 'object' && Array.isArray((body as any).items)) {
+    return c.json(createExposedModels((body as any).items), 201)
+  }
+  return c.json(createExposedModel((body || {}) as any), 201)
+})
+
+app.patch('/api/exposed-models/:id', async (c) => {
+  const body = await readJson(c)
+  return c.json(updateExposedModel(c.req.param('id'), (body || {}) as any))
+})
+
+app.delete('/api/exposed-models/:id', (c) => c.json(deleteExposedModel(c.req.param('id'))))
 
 app.get('/api/usage', (c) => c.json(buildUsageDashboard()))
 

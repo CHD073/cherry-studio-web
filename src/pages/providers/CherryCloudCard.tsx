@@ -3,13 +3,14 @@ import {
   CircleAlert,
   Cloud,
   ExternalLink,
+  Gauge,
   KeyRound,
   LogOut,
   RefreshCw,
   ShieldCheck,
   Sparkles
 } from 'lucide-react'
-import type { CherryCloudStatus } from '../../../shared/types'
+import type { CherryCloudQuotaPool, CherryCloudQuotaWindow, CherryCloudStatus } from '../../../shared/types'
 import { api, errorMessage } from '../../api'
 import { cn, formatContextWindow, formatTime } from '../../utils'
 import {
@@ -64,6 +65,7 @@ export function CherryCloudCard({
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState<BusyAction>('')
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [callbackUrl, setCallbackUrl] = useState('')
   const [actionError, setActionError] = useState('')
@@ -100,6 +102,26 @@ export function CherryCloudCard({
   useEffect(() => {
     void load()
   }, [load])
+
+  // Opening the Cherry Plus workspace refreshes models + quota once when the quota snapshot is
+  // missing or older than 2 minutes (does not block the UI or other actions).
+  const autoRefreshTriedRef = useRef(false)
+  useEffect(() => {
+    if (autoRefreshTriedRef.current || !status || status.phase !== 'signed-in' || !status.connected) return
+    const updatedAt = status.quotaUpdatedAt ? Date.parse(status.quotaUpdatedAt) : 0
+    if (updatedAt && Date.now() - updatedAt < 2 * 60_000) return
+    autoRefreshTriedRef.current = true
+    setQuotaRefreshing(true)
+    api
+      .refreshCherryCloud()
+      .then((next) => {
+        if (next.phase === 'signed-in') setStatus(next)
+      })
+      .catch(() => {
+        // Keep the last known quota snapshot; the user can retry with 「同步模型与额度」.
+      })
+      .finally(() => setQuotaRefreshing(false))
+  }, [status])
 
   // Show a toast after the OAuth loopback redirects back to /#/providers?cherry=success|error.
   useEffect(() => {
@@ -268,7 +290,7 @@ export function CherryCloudCard({
             loading={busy === 'refresh'}
             disabled={Boolean(busy) && busy !== 'refresh'}
           >
-            同步模型
+            同步模型与额度
           </Button>
           <Button
             variant="danger-ghost"
@@ -449,6 +471,13 @@ export function CherryCloudCard({
                 />
               </div>
 
+              <QuotaSection
+                pools={status.quotaPools || []}
+                updatedAt={status.quotaUpdatedAt}
+                refreshing={quotaRefreshing || busy === 'refresh'}
+                onRefresh={() => void refreshModels()}
+              />
+
               {status.models.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-line px-4 py-6 text-center text-[13px] text-ink-2">
                   已登录，但还没有同步到可用的 Cherry Plus 模型。
@@ -547,6 +576,120 @@ export function CherryCloudCard({
       />
       {body}
     </Card>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Subscription quota ("用量"): remaining percentage bars per quota pool window
+// ---------------------------------------------------------------------------
+
+function quotaRemainingPercent(win: CherryCloudQuotaWindow): number {
+  if (win.limitUnits <= 0) return 0
+  const remaining = Math.max(0, win.limitUnits - win.usedUnits)
+  return Math.max(0, Math.min(100, Math.floor((remaining / win.limitUnits) * 100)))
+}
+
+function quotaWindowLabel(win: CherryCloudQuotaWindow): string {
+  if (win.windowType === 'subscription_month') return '订阅月额度'
+  if (win.windowType === 'calendar_day') return '今日额度'
+  const days = win.durationSeconds / 86400
+  if (days >= 1 && Number.isInteger(days)) return `${days} 天额度`
+  const hours = Math.max(1, Math.round(win.durationSeconds / 3600))
+  return `${hours} 小时额度`
+}
+
+function formatQuotaTime(iso?: string): string {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function quotaWindowNote(win: CherryCloudQuotaWindow): string {
+  if (win.windowType === 'subscription_month') {
+    const end = formatQuotaTime(win.periodEnd || win.nextRecoveryAt)
+    return end ? `本期至 ${end}；下期付款确认后获得新额度。` : '本期额度在下期付款确认后获得新额度。'
+  }
+  if (win.windowType === 'calendar_day') return '每日重置。'
+  const next = formatQuotaTime(win.nextRecoveryAt)
+  return next ? `下次恢复：${next}` : '按周期自动恢复。'
+}
+
+function QuotaSection({
+  pools,
+  updatedAt,
+  refreshing,
+  onRefresh
+}: {
+  pools: CherryCloudQuotaPool[]
+  updatedAt: string | null
+  refreshing: boolean
+  onRefresh: () => void
+}) {
+  const windows = pools.flatMap((pool) => pool.windows.map((win) => ({ pool, win })))
+  return (
+    <div>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-[13px] font-semibold text-ink">用量</h3>
+          <span className="text-[11px] text-ink-3">{updatedAt ? `更新于 ${formatTime(updatedAt)}` : '尚未获取额度'}</span>
+        </div>
+        <Button
+          variant="ghost"
+          size="xs"
+          icon={<RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />}
+          onClick={onRefresh}
+          disabled={refreshing}
+        >
+          刷新额度
+        </Button>
+      </div>
+
+      {windows.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-line px-4 py-3.5 text-xs leading-relaxed text-ink-3">
+          {refreshing
+            ? '正在获取 Cherry Plus 用量额度…'
+            : '当前账号没有可展示的额度池（免费独立模型的每日次数池不在账号额度接口中）。点击「刷新额度」可重新获取。'}
+        </div>
+      ) : (
+        <div className="grid items-start gap-3 lg:grid-cols-2">
+          {windows.map(({ pool, win }, index) => {
+            const percent = quotaRemainingPercent(win)
+            const barColor = percent <= 10 ? 'bg-err' : percent <= 25 ? 'bg-warn' : 'bg-ok'
+            const label = quotaWindowLabel(win)
+            return (
+              <div key={`${pool.allocationId}-${win.windowType}-${win.durationSeconds}-${index}`} className="rounded-xl border border-line bg-surface px-4 py-3.5">
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-ink">
+                    <Gauge className="h-3.5 w-3.5 shrink-0 text-ink-3" />
+                    <span className="truncate" title={pool.displayName}>
+                      {label}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[12.5px] font-semibold tabular-nums text-ink-2">剩余 {percent}%</span>
+                </div>
+                <div
+                  className="mt-2.5 h-2 overflow-hidden rounded-full bg-surface-3"
+                  role="progressbar"
+                  aria-label={`${label} 剩余 ${percent}%`}
+                  aria-valuenow={percent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  title={`${pool.displayName}${pool.currency ? ` · ${pool.currency}` : ''}${pool.measurementKind === 'requests' ? ' · 按次数' : ''}`}
+                >
+                  <div className={cn('h-full rounded-full transition-[width] duration-500', barColor)} style={{ width: `${percent}%` }} />
+                </div>
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-3">
+                  {quotaWindowNote(win)}
+                  {pool.measurementKind === 'requests' && win.limitUnits > 0 ? ` 已用 ${win.usedUnits} / ${win.limitUnits} 次。` : ''}
+                </p>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
   )
 }
 

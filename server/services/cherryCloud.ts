@@ -18,6 +18,8 @@ import type {
   CherryCloudCredentials,
   CherryCloudEdition,
   CherryCloudPlan,
+  CherryCloudQuotaPool,
+  CherryCloudQuotaWindow,
   CherryCloudSession,
   CherryCloudStatus,
   ModelConfig,
@@ -433,8 +435,96 @@ function clearCherryCloudSession(): void {
   if (credentials?.session) credentials.session = null
   cloud.models = []
   cloud.plan = null
+  cloud.quotaPools = []
+  cloud.quotaUpdatedAt = null
   cloud.lastSyncAt = null
   persist()
+}
+
+// ---------------------------------------------------------------------------
+// Subscription quota (GET /api/v1/account → quota_pools)
+// ---------------------------------------------------------------------------
+
+function parseQuotaWindow(raw: any): CherryCloudQuotaWindow | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const limitUnits = Math.max(0, Math.floor(Number(raw.limit_units ?? raw.limitUnits) || 0))
+  const usedUnits = Math.max(0, Math.floor(Number(raw.used_units ?? raw.usedUnits) || 0))
+  const remainingRaw = Number(raw.remaining_units ?? raw.remainingUnits)
+  const remainingUnits = Number.isFinite(remainingRaw) ? Math.max(0, Math.floor(remainingRaw)) : Math.max(0, limitUnits - usedUnits)
+  const typeRaw = String(raw.window_type ?? raw.windowType ?? '')
+  const windowType: CherryCloudQuotaWindow['windowType'] =
+    typeRaw === 'subscription_month' || typeRaw === 'calendar_day' ? typeRaw : 'rolling'
+  const fallbackDuration = windowType === 'subscription_month' ? 30 * 86400 : windowType === 'calendar_day' ? 86400 : 3600
+  const durationSeconds = Math.max(1, Math.floor(Number(raw.duration_seconds ?? raw.durationSeconds) || fallbackDuration))
+  const pickDate = (a: unknown, b: unknown): string | undefined => {
+    const value = typeof a === 'string' && a ? a : typeof b === 'string' && b ? b : ''
+    return value || undefined
+  }
+  const nextRecoveryAt = pickDate(raw.next_recovery_at, raw.nextRecoveryAt)
+  const periodStart = pickDate(raw.period_start, raw.periodStart)
+  const periodEnd = pickDate(raw.period_end, raw.periodEnd)
+  return {
+    windowType,
+    durationSeconds,
+    limitUnits,
+    usedUnits,
+    remainingUnits,
+    ...(nextRecoveryAt ? { nextRecoveryAt } : {}),
+    ...(periodStart ? { periodStart } : {}),
+    ...(periodEnd ? { periodEnd } : {})
+  }
+}
+
+function parseQuotaPool(raw: any, index: number): CherryCloudQuotaPool | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const windowsRaw = Array.isArray(raw.windows) ? raw.windows : []
+  let windows = windowsRaw.map(parseQuotaWindow).filter(Boolean) as CherryCloudQuotaWindow[]
+  if (windows.length === 0) {
+    // Some deployments return a flat pool without a `windows` array.
+    const flat = parseQuotaWindow(raw)
+    if (flat) windows = [flat]
+  }
+  if (windows.length === 0) return null
+  const displayName = String(raw.display_name ?? raw.displayName ?? raw.name ?? '').trim()
+  if (!displayName) return null
+  const kind = String(raw.measurement_kind ?? raw.measurementKind ?? '')
+  const currency = typeof raw.currency === 'string' && raw.currency ? raw.currency.slice(0, 12) : undefined
+  const modelIdsRaw = Array.isArray(raw.model_ids) ? raw.model_ids : Array.isArray(raw.modelIds) ? raw.modelIds : []
+  return {
+    allocationId: String(raw.allocation_id ?? raw.allocationId ?? raw.id ?? `pool-${index}`),
+    displayName: displayName.slice(0, 120),
+    measurementKind: kind === 'requests' ? 'requests' : 'money',
+    ...(currency ? { currency } : {}),
+    modelIds: modelIdsRaw.map(String),
+    windows
+  }
+}
+
+/**
+ * Extract quota pools from a `/api/v1/account` payload. Tolerates both top-level `quota_pools`
+ * and `entitlements[].quota_pools`, snake_case or camelCase, and flat pool objects.
+ */
+export function parseCherryCloudQuotaPools(account: any): CherryCloudQuotaPool[] {
+  const pools: CherryCloudQuotaPool[] = []
+  const seen = new Set<string>()
+  const push = (raw: any, index: number) => {
+    const pool = parseQuotaPool(raw, index)
+    if (!pool) return
+    const key = `${pool.allocationId}|${pool.displayName}`
+    if (seen.has(key)) return
+    seen.add(key)
+    pools.push(pool)
+  }
+  const topLevel: any[] = Array.isArray(account?.quota_pools) ? account.quota_pools : Array.isArray(account?.quotaPools) ? account.quotaPools : []
+  topLevel.forEach(push)
+  const entitlements: any[] = Array.isArray(account?.entitlements) ? account.entitlements : []
+  const isActive = (item: any) => item && (item.status === 'active' || item.state === 'active')
+  const ordered = [...entitlements.filter(isActive), ...entitlements.filter((item) => !isActive(item))]
+  for (const entitlement of ordered) {
+    const list: any[] = Array.isArray(entitlement?.quota_pools) ? entitlement.quota_pools : Array.isArray(entitlement?.quotaPools) ? entitlement.quotaPools : []
+    list.forEach(push)
+  }
+  return pools.slice(0, 20)
 }
 
 function sessionClearedByResponse(res: Response, session: CherryCloudSession): boolean {
@@ -616,9 +706,12 @@ export async function syncCherryCloudModels(): Promise<ModelConfig[]> {
         }
       : null
     const nextCloud = getState().cherryCloud
+    const now = new Date().toISOString()
     nextCloud.models = models
     nextCloud.plan = plan
-    nextCloud.lastSyncAt = new Date().toISOString()
+    nextCloud.quotaPools = parseCherryCloudQuotaPools(account)
+    nextCloud.quotaUpdatedAt = now
+    nextCloud.lastSyncAt = now
     nextCloud.lastError = models.length > 0 ? null : 'Cherry Cloud 当前没有可用的已授权模型'
     persist()
     return models
@@ -951,7 +1044,9 @@ export function getCherryCloudStatus(): CherryCloudStatus {
       : {}),
     models: cloud.models,
     lastSyncAt: cloud.lastSyncAt,
-    lastError: cloud.lastError
+    lastError: cloud.lastError,
+    quotaPools: cloud.quotaPools || [],
+    quotaUpdatedAt: cloud.quotaUpdatedAt || null
   }
 }
 

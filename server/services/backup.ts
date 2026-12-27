@@ -26,6 +26,7 @@ import type {
 import { getState, persist, type GatewayKeyRecord, type RuntimeState } from '../store'
 import { GatewayError } from '../errors'
 import { sanitizeModelGroups } from './modelGroups'
+import { sanitizeExposedModels } from './exposedModels'
 
 export interface BackupSnapshot {
   format: 'cherry-studio-web-backup'
@@ -44,6 +45,7 @@ export interface BackupSnapshot {
     skills: { enabled: boolean; skills: SkillRecord[] }
     governance: { aliases: ModelAlias[]; settings: RoutingSettings }
     modelGroups: ModelGroup[]
+    exposedModels: RuntimeState['exposedModels']
     channels: ChannelRecord[]
     miniApps: { enabled: boolean; apps: MiniAppRecord[] }
   }
@@ -78,6 +80,7 @@ function buildSnapshot(): BackupSnapshot {
       skills: state.skills,
       governance: { aliases: state.governance.aliases, settings: state.governance.settings },
       modelGroups: state.modelGroups,
+      exposedModels: state.exposedModels,
       channels: state.channels,
       miniApps: state.miniApps
     }
@@ -99,6 +102,7 @@ export interface RestoreStats {
   skills: number
   aliases: number
   modelGroups: number
+  exposedModels: number
   channels: number
   miniApps: number
 }
@@ -281,6 +285,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
 
   state.modelGroups = sanitizeModelGroups(data.modelGroups)
   state.modelGroupMonitor = { groups: {}, members: {}, events: {} }
+  state.exposedModels = sanitizeExposedModels(data.exposedModels)
   state.channels = arr<ChannelRecord>(data.channels)
     .filter((channel) => channel && typeof channel.id === 'string' && typeof channel.name === 'string')
     .map((channel) => ({
@@ -318,6 +323,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
     skills: state.skills.skills.length,
     aliases: state.governance.aliases.length,
     modelGroups: state.modelGroups.length,
+    exposedModels: state.exposedModels.length,
     channels: state.channels.length,
     miniApps: state.miniApps.apps.length
   }

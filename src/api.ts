@@ -3,6 +3,7 @@ import type {
   BackupState,
   ChannelsState,
   CherryCloudStatus,
+  ExposedModelsState,
   FetchModelsResult,
   GatewayLog,
   GatewayState,
@@ -268,6 +269,16 @@ export const api = {
     request<ModelGroupsState>('POST', `/api/model-groups/${encodeURIComponent(id)}/health-check`, {}),
   resetModelGroup: (id: string) =>
     request<ModelGroupsState>('POST', `/api/model-groups/${encodeURIComponent(id)}/reset`, {}),
+  // Exposed single models ("对外模型")
+  getExposedModels: () => request<ExposedModelsState>('GET', '/api/exposed-models'),
+  createExposedModels: (items: Array<Record<string, unknown>>) =>
+    request<ExposedModelsState>('POST', '/api/exposed-models', { items }),
+  createExposedModel: (payload: Record<string, unknown>) =>
+    request<ExposedModelsState>('POST', '/api/exposed-models', payload),
+  updateExposedModel: (id: string, payload: Record<string, unknown>) =>
+    request<ExposedModelsState>('PATCH', `/api/exposed-models/${encodeURIComponent(id)}`, payload),
+  deleteExposedModel: (id: string) =>
+    request<ExposedModelsState>('DELETE', `/api/exposed-models/${encodeURIComponent(id)}`),
   getAudit: () => request<{ logs: AuditLogEntry[] }>('GET', '/api/audit'),
   clearAuditLogs: () => request<{ ok: true }>('DELETE', '/api/audit/logs'),
 

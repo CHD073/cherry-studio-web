@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BarChart3, CircleAlert, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
 import type { GatewayModel, RoutingState, UsageDashboard } from '../../shared/types'
 import { api, errorMessage } from '../api'
@@ -85,7 +85,12 @@ export function RoutingPage() {
         const [routingRes, usageRes, gatewayRes] = await Promise.all([api.getRouting(), api.getUsage(), api.getGateway().catch(() => null)])
         applyRouting(routingRes)
         setUsage(usageRes)
-        if (gatewayRes) setModels(gatewayRes.models)
+        if (gatewayRes) {
+          setModels(gatewayRes.models)
+          // Legacy fallback entries pointing at raw real models are dropped locally; only exposed single models can be fallbacks.
+          const exposedSingle = new Set(gatewayRes.models.filter((model) => model.providerId !== 'model-group').map((model) => model.qualified))
+          setFallbackModels((prev) => prev.filter((ref) => exposedSingle.has(ref)))
+        }
         setAliasTarget((prev) => prev || gatewayRes?.models[0]?.qualified || '')
       } catch (error) {
         if (!silent) setLoadError(errorMessage(error))
@@ -187,6 +192,10 @@ export function RoutingPage() {
   }
 
   const successRate = usage && usage.totals.requests > 0 ? Math.round((usage.totals.successRequests / usage.totals.requests) * 1000) / 10 : null
+  const singleModels = useMemo(() => models.filter((model) => model.providerId !== 'model-group'), [models])
+  const groupModels = useMemo(() => models.filter((model) => model.providerId === 'model-group'), [models])
+  const aliasTargets = useMemo(() => [...singleModels, ...groupModels], [singleModels, groupModels])
+
   const aliasDirty =
     Boolean(routing) &&
     (Number(retries) !== routing?.settings.retries ||
@@ -241,7 +250,7 @@ export function RoutingPage() {
               ]}
             />
             <div className="hidden items-center gap-1.5 text-xs text-ink-3 sm:flex">
-              {tab === 'aliases' && '别名优先于真实模型 ID 解析'}
+              {tab === 'aliases' && '别名可指向对外单模型或模型组'}
               {tab === 'policy' && '408 / 429 / 5xx / 网络错误才会重试与回退'}
               {tab === 'pricing' && '单价仅用于看板估算，不参与计费'}
               {tab === 'usage' && '累计所有 /v1 网关请求'}
@@ -253,7 +262,7 @@ export function RoutingPage() {
             <SectionTitle
               icon={<Route className="h-4 w-4" />}
               title={`模型别名（${routing.aliases.length}）`}
-              subtitle="别名优先于真实模型 ID 解析；目标必须是当前可用的真实模型（模型 ID 或 providerId:modelId），不能指向另一个别名。客户端可继续使用 Claude 官方模型名，由别名映射到网关中的任意模型。"
+              subtitle="别名优先于对外模型名解析；目标必须是已发布的对外单模型或已启用的模型组，不能指向另一个别名。别名不能与对外模型、模型组重名。客户端可继续使用 Claude 官方模型名，由别名映射到对外模型或模型组。"
             />
             <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-line bg-surface-2/40 p-3.5 lg:flex-row lg:items-end">
               <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1">
@@ -267,14 +276,27 @@ export function RoutingPage() {
                   maxLength={80}
                 />
               </Field>
-              <Field label="目标模型" htmlFor="alias-target" className="lg:w-72">
-                <Select id="alias-target" value={aliasTarget} onChange={(event) => setAliasTarget(event.target.value)} disabled={models.length === 0}>
-                  {!aliasTarget && <option value="">请选择模型</option>}
-                  {models.map((model) => (
-                    <option key={model.qualified} value={model.qualified}>
-                      {model.name}（{model.providerName}）
-                    </option>
-                  ))}
+              <Field label="目标（对外单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
+                <Select id="alias-target" value={aliasTarget} onChange={(event) => setAliasTarget(event.target.value)} disabled={aliasTargets.length === 0}>
+                  {!aliasTarget && <option value="">请选择对外模型或模型组</option>}
+                  {singleModels.length > 0 && (
+                    <optgroup label="对外单模型">
+                      {singleModels.map((model) => (
+                        <option key={model.qualified} value={model.qualified}>
+                          {model.name}（{model.providerName}）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {groupModels.length > 0 && (
+                    <optgroup label="模型组">
+                      {groupModels.map((model) => (
+                        <option key={model.qualified} value={model.qualified}>
+                          {model.id}（模型组）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </Select>
               </Field>
               <Button
@@ -283,13 +305,15 @@ export function RoutingPage() {
                 icon={<Plus className="h-4 w-4" />}
                 onClick={() => void addAlias()}
                 loading={addingAlias}
-                disabled={!aliasName.trim() || !aliasTarget || models.length === 0}
+                disabled={!aliasName.trim() || !aliasTarget || aliasTargets.length === 0}
               >
                 添加别名
               </Button>
             </div>
             {routing.aliases.length === 0 ? (
-              <p className="mt-3 text-xs text-ink-3">还没有模型别名。{models.length === 0 ? '请先在「模型服务」中启用至少一个模型。' : ''}</p>
+              <p className="mt-3 text-xs text-ink-3">
+                还没有模型别名。{aliasTargets.length === 0 ? '请先到「对外模型」添加对外单模型或模型组。' : ''}
+              </p>
             ) : (
               <ul className="mt-3 divide-y divide-line overflow-hidden rounded-xl border border-line">
                 {routing.aliases.map((item) => (
@@ -319,7 +343,7 @@ export function RoutingPage() {
               <SectionTitle
                 icon={<Shuffle className="h-4 w-4" />}
                 title="重试与回退"
-                subtitle="只有可重试错误（408 / 429 / 5xx / 网络错误）才会重试同一模型；重试耗尽后按顺序尝试回退模型。400 / 401 / 404 等不重试、不回退；主模型解析失败也不会回退。"
+                subtitle="只有可重试错误（408 / 429 / 5xx / 网络错误）才会重试同一模型；重试耗尽后按顺序尝试回退模型（仅可选择对外单模型，模型组自带成员故障转移）。400 / 401 / 404 等不重试、不回退；主模型解析失败也不会回退。"
               />
               <div className="mt-4 space-y-3.5">
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -340,12 +364,12 @@ export function RoutingPage() {
                     <Switch checked={fallbackEnabled} onChange={setFallbackEnabled} label="启用回退模型" />
                   </div>
                 </div>
-                <Field label="回退顺序（点击选择）" hint="按选择顺序依次尝试；再次点击取消">
-                  {models.length === 0 ? (
-                    <p className="text-xs text-ink-3">当前没有已启用的模型。</p>
+                <Field label="回退顺序（点击选择）" hint="按选择顺序依次尝试；再次点击取消。仅列出已发布的对外单模型；模型组请使用自身的成员故障转移。">
+                  {singleModels.length === 0 ? (
+                    <p className="text-xs text-ink-3">当前没有已发布的对外单模型，请先到「对外模型」添加。</p>
                   ) : (
                     <div className="flex flex-wrap gap-1.5">
-                      {models.map((model) => {
+                      {singleModels.map((model) => {
                         const index = fallbackModels.indexOf(model.qualified)
                         const selected = index >= 0
                         return (

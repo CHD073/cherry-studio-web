@@ -9,6 +9,7 @@ import {
   LayoutGrid,
   MessageCircle,
   MessageSquareText,
+  PackageOpen,
   Plug,
   Route,
   Router
@@ -26,7 +27,7 @@ export type Route =
   | 'skills'
   | 'channels'
   | 'apps'
-  | 'groups'
+  | 'exposed'
   | 'routing'
   | 'backup'
 
@@ -69,8 +70,8 @@ export const NAV_GROUPS: NavGroup[] = [
     icon: Boxes,
     items: [
       { route: 'providers', label: '模型服务', description: '供应商、账号与模型列表', icon: Boxes },
+      { route: 'exposed', label: '对外模型', description: '发布可被客户端调用的模型与模型组', icon: PackageOpen },
       { route: 'gateway', label: 'API 网关', description: '统一接口与调用日志', icon: Router },
-      { route: 'groups', label: '模型组', description: '高可用、故障转移与健康检查', icon: Layers },
       { route: 'routing', label: '路由与用量', description: '别名、回退、费用看板', icon: Route }
     ]
   },

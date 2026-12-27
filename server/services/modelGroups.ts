@@ -35,7 +35,8 @@ import type {
 import { newId } from '../security'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
-import { resolveGatewayModel } from './gateway'
+import { findAliasForRequest, resolveGatewayModel } from './gateway'
+import { resolveRealModel } from './realModels'
 import type { RoutedChatResult } from './routing'
 
 export const MODEL_GROUP_PROVIDER_ID = 'model-group'
@@ -177,18 +178,11 @@ function assertGroupNameAvailable(name: string, selfId?: string): void {
   if (state.modelGroups.some((group) => group.id !== selfId && group.name === name)) {
     throw new GatewayError(`模型组「${name}」已存在`, 409, 'already_exists')
   }
+  if (state.exposedModels.some((item) => item.name === name)) {
+    throw new GatewayError(`名称「${name}」已被对外模型使用，请换一个模型组名称`, 409, 'already_exists')
+  }
   if (state.governance.aliases.some((alias) => alias.alias === name)) {
     throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个模型组名称`, 409, 'already_exists')
-  }
-  for (const provider of state.providers) {
-    for (const model of provider.models) {
-      if (model.id === name || `${provider.id}:${model.id}` === name) {
-        throw new GatewayError(`名称「${name}」与现有模型重名，请换一个模型组名称`, 409, 'already_exists')
-      }
-    }
-  }
-  if (state.cherryCloud.models.some((model) => model.id === name || `${'cherryai-subscription'}:${model.id}` === name)) {
-    throw new GatewayError(`名称「${name}」与现有 Cherry Plus 模型重名，请换一个模型组名称`, 409, 'already_exists')
   }
 }
 
@@ -273,7 +267,7 @@ function cleanMembers(value: unknown, existingMembers: ModelGroupMember[] = []):
     }
     let resolved: { provider: ProviderConfig; model: ModelConfig }
     try {
-      resolved = resolveGatewayModel(requested, { skipAliases: true })
+      resolved = resolveRealModel(requested)
     } catch (error) {
       throw new GatewayError(`成员模型「${requested}」不可用：${error instanceof Error ? error.message : String(error)}`, 400, 'model_not_found')
     }
@@ -435,7 +429,7 @@ function refreshCircuitState(group: ModelGroup, member: ModelGroupMember, runtim
 
 function resolveMemberModel(member: ModelGroupMember): { provider: ProviderConfig; model: ModelConfig; ref: string } | null {
   try {
-    const resolved = resolveGatewayModel(member.model, { skipAliases: true })
+    const resolved = resolveRealModel(member.model)
     return { provider: resolved.provider, model: resolved.model, ref: `${resolved.provider.id}:${resolved.model.id}` }
   } catch {
     return null
@@ -651,22 +645,27 @@ export function listModelGroupGatewayModels(): GatewayModel[] {
       providerId: MODEL_GROUP_PROVIDER_ID,
       providerName: '模型组',
       name: group.name,
-      shared: false
+      shared: false,
+      kind: 'group'
     })
   }
   return models
 }
 
-/** Resolve a requested model id for chat-family validation/initial assertions (group-aware). */
+/** Resolve a requested model id for chat-family validation/initial assertions (alias & group aware). */
 export function resolveRequestedChatModelId(requested: unknown): string {
-  const group = findModelGroupForRequest(requested)
+  const alias = findAliasForRequest(requested)
+  const effective = alias ? alias.target : requested
+  const group = findModelGroupForRequest(effective)
   if (group) return group.name
   return resolveGatewayModel(requested).model.id
 }
 
-/** Validate that a chat target (real model, alias or model group) exists and is enabled. */
+/** Validate that a chat target (exposed model, alias or model group) exists and is enabled. */
 export function resolveChatTarget(requested: unknown): { kind: 'group'; group: ModelGroup } | { kind: 'model'; provider: ProviderConfig; model: ModelConfig } {
-  const group = findModelGroupForRequest(requested)
+  const alias = findAliasForRequest(requested)
+  const effective = alias ? alias.target : requested
+  const group = findModelGroupForRequest(effective)
   if (group) return { kind: 'group', group }
   const resolved = resolveGatewayModel(requested)
   return { kind: 'model', provider: resolved.provider, model: resolved.model }

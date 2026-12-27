@@ -121,6 +121,60 @@ export interface GatewayLog {
   preview?: string
 }
 
+/**
+ * Public name rule for exposed single models. Real model ids may contain parentheses, brackets,
+ * `+` or `@` (e.g. `deepseek-v4.1-flash(free)`); colons and whitespace stay forbidden because of
+ * the `group:` prefix and request parsing.
+ */
+export const EXPOSED_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/()[\]@+]{0,79}$/
+
+export interface ExposedModel {
+  id: string
+  /** Public model ID clients pass in `model` (unique across exposed models, model groups and aliases). */
+  name: string
+  /** Real model reference: `providerId:modelId`. */
+  target: string
+  displayName?: string
+  description?: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** Exposed single model enriched with its target's live availability and metadata. */
+export interface ExposedModelView extends ExposedModel {
+  providerId: string
+  providerName: string
+  providerColor?: string
+  modelId: string
+  modelName: string
+  capabilities?: string[]
+  contextWindow?: number
+  available: boolean
+  unavailableReason?: string
+}
+
+/** Enabled real model that can be published as an exposed single model (or used as a group member). */
+export interface RealModelOption {
+  /** Qualified real model reference: `providerId:modelId`. */
+  target: string
+  providerId: string
+  providerName: string
+  providerColor?: string
+  modelId: string
+  modelName: string
+  capabilities?: string[]
+  contextWindow?: number
+  /** Existing exposed single-model entry pointing at this target, if any. */
+  exposedId?: string
+  exposedName?: string
+}
+
+export interface ExposedModelsState {
+  models: ExposedModelView[]
+  realModels: RealModelOption[]
+}
+
 export interface GatewayModel {
   /** Model id as exposed by the gateway (plain model id). */
   id: string
@@ -133,6 +187,8 @@ export interface GatewayModel {
   capabilities?: string[]
   contextWindow?: number
   shared?: boolean
+  /** Exposed single model or virtual model group. */
+  kind?: 'model' | 'group'
 }
 
 export interface GatewayState {
@@ -677,6 +733,7 @@ export interface OverviewCounts {
   skills: number
   aliases: number
   modelGroups: number
+  exposedModels: number
   channels: number
   channelsEnabled: number
   miniApps: number
@@ -770,6 +827,28 @@ export interface CherryCloudPlan {
   status: 'active' | 'inactive' | 'expired'
 }
 
+export type CherryCloudQuotaWindowType = 'rolling' | 'calendar_day' | 'subscription_month'
+
+export interface CherryCloudQuotaWindow {
+  windowType: CherryCloudQuotaWindowType
+  durationSeconds: number
+  limitUnits: number
+  usedUnits: number
+  remainingUnits: number
+  nextRecoveryAt?: string
+  periodStart?: string
+  periodEnd?: string
+}
+
+export interface CherryCloudQuotaPool {
+  allocationId: string
+  displayName: string
+  measurementKind: 'money' | 'requests'
+  currency?: string
+  modelIds: string[]
+  windows: CherryCloudQuotaWindow[]
+}
+
 export interface CherryCloudRuntimeState {
   credentials: CherryCloudCredentials | null
   enabled: boolean
@@ -777,6 +856,9 @@ export interface CherryCloudRuntimeState {
   lastSyncAt: string | null
   lastError: string | null
   plan: CherryCloudPlan | null
+  /** Last quota snapshot parsed from GET /api/v1/account (runtime state, not part of backups). */
+  quotaPools: CherryCloudQuotaPool[]
+  quotaUpdatedAt: string | null
 }
 
 export interface CherryCloudStatus {
@@ -800,6 +882,9 @@ export interface CherryCloudStatus {
   models: ModelConfig[]
   lastSyncAt: string | null
   lastError: string | null
+  /** Cherry Plus subscription quota pools from the last account sync (empty when unavailable). */
+  quotaPools: CherryCloudQuotaPool[]
+  quotaUpdatedAt: string | null
 }
 
 export interface BackupState {

@@ -165,7 +165,7 @@ export function OverviewPage() {
               label="模型服务与 API 网关"
               value={formatNumber(counts.enabledModels)}
               unit="个可用模型"
-              hint={`${counts.providers} 个供应商 · 网关${counts.gatewayEnabled ? '已开启' : '已关闭'}`}
+              hint={`${counts.providers} 个供应商 · 对外模型 ${counts.exposedModels} 个 · 模型组 ${counts.modelGroups} 个 · 网关${counts.gatewayEnabled ? '已开启' : '已关闭'}`}
               tone={counts.gatewayEnabled ? 'ok' : 'warn'}
             />
             <StatCard

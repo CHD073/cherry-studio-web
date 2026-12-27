@@ -318,11 +318,14 @@ export function buildAnthropicModelsResponse(): any {
   const data: any[] = []
   const seen = new Set<string>()
   for (const model of listGatewayModels()) {
-    if (!model.shared && !seen.has(model.id)) {
+    if (!seen.has(model.id)) {
       seen.add(model.id)
       data.push({ type: 'model', id: model.id, display_name: model.name, created_at: now })
     }
-    data.push({ type: 'model', id: model.qualified, display_name: `${model.providerName} / ${model.name}`, created_at: now })
+    if (model.qualified !== model.id && !seen.has(model.qualified)) {
+      seen.add(model.qualified)
+      data.push({ type: 'model', id: model.qualified, display_name: `${model.providerName} / ${model.name}`, created_at: now })
+    }
   }
   return {
     data,
