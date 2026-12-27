@@ -273,10 +273,17 @@ function makeMessageId(upstreamId: unknown): string {
   return `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`
 }
 
-function readUsage(usage: any): { inputTokens: number; outputTokens: number } {
+function readUsage(usage: any): { inputTokens: number; outputTokens: number; cachedTokens: number } {
   const inputTokens = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0) || 0
   const outputTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0) || 0
-  return { inputTokens, outputTokens }
+  const cachedRaw =
+    usage?.prompt_tokens_details?.cached_tokens ??
+    usage?.input_tokens_details?.cached_tokens ??
+    usage?.prompt_cache_hit_tokens ??
+    usage?.cached_tokens ??
+    0
+  const cachedTokens = Math.min(inputTokens, Math.max(0, Math.floor(Number(cachedRaw) || 0)))
+  return { inputTokens, outputTokens, cachedTokens }
 }
 
 /** Convert an OpenAI chat.completion JSON into an Anthropic Messages response. */
@@ -372,6 +379,7 @@ export function openAISSEToAnthropicStream(
   let finishReason = ''
   let promptTokens = 0
   let completionTokens = 0
+  let cachedTokens = 0
   let toolOrder = 0
   let framesEnqueued = 0
   const toolCalls = new Map<number, BufferedToolCall>()
@@ -449,7 +457,7 @@ export function openAISSEToAnthropicStream(
       emit(controller, 'content_block_stop', { type: 'content_block_stop', index })
     }
     const stopReason = mapFinishToAnthropic(finishReason, toolCalls.size > 0)
-    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
+    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens }
     emit(controller, 'message_delta', {
       type: 'message_delta',
       delta: { stop_reason: stopReason, stop_sequence: null },
@@ -480,6 +488,7 @@ export function openAISSEToAnthropicStream(
       const usage = readUsage(json.usage)
       promptTokens = usage.inputTokens
       completionTokens = usage.outputTokens
+      cachedTokens = usage.cachedTokens
     }
     const choice = json?.choices?.[0]
     if (!choice) return
@@ -738,6 +747,7 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
         promptTokens: tracker.usage.promptTokens,
         completionTokens: tracker.usage.completionTokens,
         totalTokens: tracker.usage.totalTokens,
+        cachedTokens: tracker.usage.cachedTokens || 0,
         preview: tracker.preview ? tracker.preview.slice(0, 500) : undefined,
         error: tracker.error || undefined
       })
@@ -765,6 +775,7 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
       promptTokens: usage?.promptTokens || 0,
       completionTokens: usage?.completionTokens || 0,
       totalTokens: usage?.totalTokens || 0,
+      cachedTokens: usage?.cachedTokens || 0,
       preview: result.tracker?.preview || undefined
     })
     return { status: 200, json: message }

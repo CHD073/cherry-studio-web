@@ -139,11 +139,17 @@ export function responsesToOpenAIRequest(body: any, modelId: string): any {
 function responsesUsage(usage: any): any {
   const input = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0) || 0
   const output = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0) || 0
+  const cachedRaw =
+    usage?.prompt_tokens_details?.cached_tokens ??
+    usage?.input_tokens_details?.cached_tokens ??
+    usage?.prompt_cache_hit_tokens ??
+    0
+  const cached = Math.min(input, Math.max(0, Math.floor(Number(cachedRaw) || 0)))
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: Number(usage?.total_tokens ?? input + output) || input + output,
-    input_tokens_details: { cached_tokens: 0 },
+    input_tokens_details: { cached_tokens: cached },
     output_tokens_details: { reasoning_tokens: 0 }
   }
 }
@@ -230,6 +236,7 @@ export function openAISSEToResponsesStream(upstream: ReadableStream<Uint8Array>,
   let finishReason = ''
   let promptTokens = 0
   let completionTokens = 0
+  let cachedTokens = 0
   let toolOrder = 0
   let framesEnqueued = 0
   const toolCalls = new Map<number, BufferedToolCall>()
@@ -335,8 +342,8 @@ export function openAISSEToResponsesStream(upstream: ReadableStream<Uint8Array>,
       finalOutput.push(doneItem)
       emit(controller, 'response.output_item.done', { type: 'response.output_item.done', output_index: outputIndex, item: doneItem })
     }
-    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
-    const usage = responsesUsage({ prompt_tokens: promptTokens, completion_tokens: completionTokens })
+    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens }
+    const usage = responsesUsage({ prompt_tokens: promptTokens, completion_tokens: completionTokens, prompt_tokens_details: { cached_tokens: cachedTokens } })
     emit(controller, 'response.completed', {
       type: 'response.completed',
       response: responseBase(responseId, requestedModel, createdAt, 'completed', finalOutput, usage)
@@ -362,6 +369,7 @@ export function openAISSEToResponsesStream(upstream: ReadableStream<Uint8Array>,
       const usage = responsesUsage(json.usage)
       promptTokens = usage.input_tokens
       completionTokens = usage.output_tokens
+      cachedTokens = usage.input_tokens_details?.cached_tokens || 0
     }
     const choice = json?.choices?.[0]
     if (!choice) return
@@ -584,6 +592,7 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
         promptTokens: tracker.usage.promptTokens,
         completionTokens: tracker.usage.completionTokens,
         totalTokens: tracker.usage.totalTokens,
+        cachedTokens: tracker.usage.cachedTokens || 0,
         preview: tracker.preview ? tracker.preview.slice(0, 500) : undefined,
         error: tracker.error || undefined
       })
@@ -611,6 +620,7 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
       promptTokens: usage?.promptTokens || 0,
       completionTokens: usage?.completionTokens || 0,
       totalTokens: usage?.totalTokens || 0,
+      cachedTokens: usage?.cachedTokens || 0,
       preview: result.tracker?.preview || undefined
     })
     return { status: 200, json: response }

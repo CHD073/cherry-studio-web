@@ -94,7 +94,7 @@ function runtimeKey(groupId: string, memberId: string): string {
 }
 
 function emptyGroupStats(): ModelGroupGroupStats {
-  return { requests: 0, successes: 0, failures: 0, failoverRequests: 0, failoverSuccesses: 0, totalAttempts: 0, promptTokens: 0, completionTokens: 0 }
+  return { requests: 0, successes: 0, failures: 0, failoverRequests: 0, failoverSuccesses: 0, totalAttempts: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0 }
 }
 
 function emptyMemberStats(): ModelGroupMemberStats {
@@ -132,7 +132,10 @@ function getMemberRuntime(groupId: string, memberId: string): MemberRuntime {
 
 function groupStats(groupId: string): ModelGroupGroupStats {
   const monitor = getState().modelGroupMonitor
-  return monitor.groups[groupId] || (monitor.groups[groupId] = emptyGroupStats())
+  const existing = monitor.groups[groupId]
+  if (!existing) return (monitor.groups[groupId] = emptyGroupStats())
+  if (typeof existing.cachedTokens !== 'number') existing.cachedTokens = 0
+  return existing
 }
 
 function memberStats(groupId: string, memberId: string): ModelGroupMemberStats {

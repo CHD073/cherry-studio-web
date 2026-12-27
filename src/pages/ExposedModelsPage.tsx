@@ -33,7 +33,7 @@ import type {
 } from '../../shared/types'
 import { EXPOSED_NAME_PATTERN } from '../../shared/types'
 import { api, errorMessage } from '../api'
-import { cn, formatContextWindow, formatDuration, formatNumber, formatTime } from '../utils'
+import { cn, formatCacheHitRate, formatContextWindow, formatDuration, formatNumber, formatTime, formatTokens } from '../utils'
 import {
   Badge,
   Button,
@@ -1437,8 +1437,8 @@ function MonitorTab({ group }: { group: ModelGroupView }) {
         />
         <MiniStat
           label="Token 用量"
-          value={formatNumber(stats.promptTokens + stats.completionTokens)}
-          hint={`输入 ${formatNumber(stats.promptTokens)} · 输出 ${formatNumber(stats.completionTokens)}`}
+          value={formatTokens(stats.promptTokens + stats.completionTokens)}
+          hint={`输入 ${formatTokens(stats.promptTokens)} · 输出 ${formatTokens(stats.completionTokens)} · 缓存 ${formatCacheHitRate(stats.cachedTokens, stats.promptTokens)}`}
         />
       </div>
 

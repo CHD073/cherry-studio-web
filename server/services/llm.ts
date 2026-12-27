@@ -9,6 +9,8 @@ export interface Usage {
   promptTokens: number
   completionTokens: number
   totalTokens: number
+  /** Prompt tokens served from the provider's prompt cache (subset of promptTokens). */
+  cachedTokens: number
 }
 
 export interface Tracker {
@@ -34,18 +36,32 @@ export interface AdapterOptions {
 }
 
 export function makeTracker(): Tracker {
-  return { usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, preview: '' }
+  return { usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 }, preview: '' }
 }
 
 function setTrackerUsage(tracker: Tracker, usage: Usage): void {
   tracker.usage = usage
 }
 
+/** Cached prompt tokens reported by OpenAI, DeepSeek, Gemini-compatible and Anthropic usage shapes. */
+function readCachedTokens(usage: any, promptTokens: number): number {
+  const raw =
+    usage?.prompt_tokens_details?.cached_tokens ??
+    usage?.input_tokens_details?.cached_tokens ??
+    usage?.prompt_cache_hit_tokens ??
+    usage?.cached_tokens ??
+    usage?.cache_read_input_tokens ??
+    usage?.cachedContentTokenCount ??
+    0
+  return Math.min(promptTokens, Math.max(0, Math.floor(Number(raw) || 0)))
+}
+
 function readOpenAIUsage(usage: any): Usage {
   const promptTokens = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0) || 0
   const completionTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0) || 0
   const totalTokens = Number(usage?.total_tokens ?? promptTokens + completionTokens) || promptTokens + completionTokens
-  return { promptTokens, completionTokens, totalTokens }
+  const cachedTokens = readCachedTokens(usage, promptTokens)
+  return { promptTokens, completionTokens, totalTokens, cachedTokens }
 }
 
 function trimBase(url: string): string {
@@ -336,11 +352,13 @@ function mapAnthropicStop(reason: string | undefined | null, hasToolCalls = fals
 }
 
 function mapAnthropicUsage(usage: any): Usage {
-  if (!usage) return { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+  if (!usage) return { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 }
+  // Anthropic reports non-cached input in input_tokens and cached reads / writes separately.
+  const cachedTokens = Math.max(0, Number(usage.cache_read_input_tokens) || 0)
   const promptTokens =
-    (Number(usage.input_tokens) || 0) + (Number(usage.cache_read_input_tokens) || 0) + (Number(usage.cache_creation_input_tokens) || 0)
+    (Number(usage.input_tokens) || 0) + cachedTokens + (Number(usage.cache_creation_input_tokens) || 0)
   const completionTokens = Number(usage.output_tokens) || 0
-  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
+  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens: Math.min(promptTokens, cachedTokens) }
 }
 
 function toAnthropicBlocks(content: any, role: 'user' | 'assistant'): any[] {
@@ -481,7 +499,7 @@ function fromAnthropicMessage(json: any, requestedModel: string): any {
     created: Math.floor(Date.now() / 1000),
     model: requestedModel,
     choices: [{ index: 0, message, finish_reason: mapAnthropicStop(json?.stop_reason, toolCalls.length > 0) }],
-    usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens }
+    usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens, prompt_tokens_details: { cached_tokens: usage.cachedTokens } }
   }
 }
 
@@ -498,6 +516,7 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
   let hasToolCalls = false
   let promptTokens = 0
   let completionTokens = 0
+  let cachedTokens = 0
   const blockTypes = new Map<number, string>()
   const toolIndexByBlock = new Map<number, number>()
   let toolCount = 0
@@ -528,7 +547,7 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
       send(controller, chunk({ role: 'assistant', content: '' }))
     }
     send(controller, chunk({}, mapAnthropicStop(finishReason, hasToolCalls)))
-    const usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
+    const usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens }
     setTrackerUsage(tracker, usage)
     send(controller, {
       id,
@@ -536,7 +555,7 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
       created,
       model: requestedModel,
       choices: [],
-      usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens }
+      usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens, prompt_tokens_details: { cached_tokens: usage.cachedTokens } }
     })
     controller.enqueue(enc.encode('data: [DONE]\n\n'))
   }
@@ -559,7 +578,9 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
     const type = data?.type || eventName
     if (type === 'message_start') {
       id = data.message?.id || id
-      promptTokens = mapAnthropicUsage(data.message?.usage).promptTokens
+      const startUsage = mapAnthropicUsage(data.message?.usage)
+      promptTokens = startUsage.promptTokens
+      cachedTokens = startUsage.cachedTokens
       completionTokens = Number(data.message?.usage?.output_tokens) || 0
       ensureStarted(controller)
     } else if (type === 'content_block_start') {
@@ -597,7 +618,11 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
       if (data.delta?.stop_reason) finishReason = data.delta.stop_reason
       if (data.usage) {
         if (typeof data.usage.output_tokens === 'number') completionTokens = data.usage.output_tokens
-        if (typeof data.usage.input_tokens === 'number') promptTokens = Math.max(promptTokens, mapAnthropicUsage(data.usage).promptTokens)
+        if (typeof data.usage.input_tokens === 'number' || typeof data.usage.cache_read_input_tokens === 'number') {
+          const deltaUsage = mapAnthropicUsage(data.usage)
+          promptTokens = Math.max(promptTokens, deltaUsage.promptTokens)
+          cachedTokens = Math.max(cachedTokens, deltaUsage.cachedTokens)
+        }
       }
     } else if (type === 'error') {
       const message = data?.error?.message || data?.message || '上游流式响应返回错误'
@@ -835,13 +860,14 @@ function mapGeminiFinish(reason: string | undefined, hasToolCalls = false): stri
 }
 
 function readGeminiUsage(meta: any): Usage {
-  if (!meta) return { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+  if (!meta) return { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 }
   const promptTokens = Number(meta.promptTokenCount) || 0
   const candidates = Number(meta.candidatesTokenCount) || 0
   const thoughts = Number(meta.thoughtsTokenCount) || 0
   const completionTokens = candidates + thoughts
   const totalTokens = Number(meta.totalTokenCount) || promptTokens + completionTokens
-  return { promptTokens, completionTokens, totalTokens }
+  const cachedTokens = Math.min(promptTokens, Math.max(0, Number(meta.cachedContentTokenCount) || 0))
+  return { promptTokens, completionTokens, totalTokens, cachedTokens }
 }
 
 function fromGeminiResponse(json: any, requestedModel: string): any {
@@ -875,7 +901,7 @@ function fromGeminiResponse(json: any, requestedModel: string): any {
     created: Math.floor(Date.now() / 1000),
     model: requestedModel,
     choices: [{ index: 0, message, finish_reason: mapGeminiFinish(candidate?.finishReason, toolCalls.length > 0) }],
-    usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens }
+    usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens, prompt_tokens_details: { cached_tokens: usage.cachedTokens } }
   }
 }
 
@@ -891,7 +917,7 @@ function geminiStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requestedMod
   let finishReason = 'stop'
   let hasToolCalls = false
   let toolCount = 0
-  let usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+  let usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 }
   let framesSent = 0
 
   const send = (controller: ReadableStreamDefaultController<Uint8Array>, payload: any) => {
@@ -922,7 +948,7 @@ function geminiStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requestedMod
       created,
       model: requestedModel,
       choices: [],
-      usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens }
+      usage: { prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens, total_tokens: usage.totalTokens, prompt_tokens_details: { cached_tokens: usage.cachedTokens } }
     })
     controller.enqueue(enc.encode('data: [DONE]\n\n'))
   }

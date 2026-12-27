@@ -12,7 +12,7 @@ import {
 } from 'lucide-react'
 import type { GatewayModel, ScheduledTask, TasksState, TaskTrigger, TaskWebhookFormat } from '../../shared/types'
 import { api, errorMessage } from '../api'
-import { cn, formatDuration, formatNumber, formatTime, truncate } from '../utils'
+import { cn, formatCacheHitRate, formatDuration, formatNumber, formatTime, formatTokens, truncate } from '../utils'
 import {
   Badge,
   Button,
@@ -313,7 +313,9 @@ export function TasksPage() {
                       )}
                       <span className="ml-auto text-[11px] text-ink-3">
                         {formatDuration(log.durationMs)}
-                        {(log.promptTokens || 0) + (log.completionTokens || 0) > 0 ? ` · ${formatNumber((log.promptTokens || 0) + (log.completionTokens || 0))} tokens` : ''}
+                        {(log.promptTokens || 0) + (log.completionTokens || 0) > 0
+                          ? ` · ${formatTokens((log.promptTokens || 0) + (log.completionTokens || 0))} tokens${(log.promptTokens || 0) > 0 ? ` · 缓存命中 ${formatCacheHitRate(log.cachedTokens, log.promptTokens)}` : ''}`
+                          : ''}
                       </span>
                     </div>
                     {log.error ? (

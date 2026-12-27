@@ -17,6 +17,38 @@ export function formatContextWindow(tokens?: number): string {
   return String(tokens)
 }
 
+/**
+ * Compact token count with K / M / B units: 950 → "950", 1234 → "1.2K", 12345 → "12.3K",
+ * 123456 → "123K", 1234567 → "1.2M", 1234567890 → "1.2B". Rounds up across unit boundaries
+ * (999,999 → "1.0M").
+ */
+export function formatTokens(value?: number | null): string {
+  const n = Math.max(0, Number(value) || 0)
+  if (n < 1000) return String(Math.round(n))
+  const units = ['', 'K', 'M', 'B']
+  let unit = 0
+  let scaled = n
+  while (scaled >= 1000 && unit < units.length - 1) {
+    scaled /= 1000
+    unit += 1
+  }
+  let text = scaled.toFixed(scaled >= 100 ? 0 : 1)
+  if (Number(text) >= 1000 && unit < units.length - 1) {
+    scaled /= 1000
+    unit += 1
+    text = scaled.toFixed(scaled >= 100 ? 0 : 1)
+  }
+  return `${text}${units[unit]}`
+}
+
+/** Prompt cache hit rate as a percentage string ("31.6%"), or "—" when there are no prompt tokens. */
+export function formatCacheHitRate(cachedTokens?: number | null, promptTokens?: number | null): string {
+  const prompt = Number(promptTokens) || 0
+  if (prompt <= 0) return '—'
+  const cached = Math.min(prompt, Math.max(0, Number(cachedTokens) || 0))
+  return `${((cached / prompt) * 100).toFixed(1)}%`
+}
+
 export function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return '0'
   return value.toLocaleString('zh-CN')

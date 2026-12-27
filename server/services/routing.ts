@@ -202,15 +202,29 @@ export function buildUsageDashboard(): UsageDashboard {
         successRequests: bucket.successRequests,
         promptTokens: bucket.promptTokens,
         completionTokens: bucket.completionTokens,
+        cachedTokens: bucket.cachedTokens || 0,
         cost: Math.round(cost * 1_000_000) / 1_000_000
       }
     })
     .sort((a, b) => b.requests - a.requests || a.model.localeCompare(b.model))
   const byDay = Object.entries(gov.usage.byDay)
-    .map(([day, bucket]: [string, UsageBucket]) => ({ day, ...bucket }))
+    .map(([day, bucket]: [string, UsageBucket]) => ({
+      day,
+      requests: bucket.requests,
+      successRequests: bucket.successRequests,
+      promptTokens: bucket.promptTokens,
+      completionTokens: bucket.completionTokens,
+      cachedTokens: bucket.cachedTokens || 0
+    }))
     .sort((a, b) => (a.day < b.day ? -1 : 1))
     .slice(-30)
-  const totals: UsageBucket = { ...gov.usage.totals }
+  const totals: UsageBucket = {
+    requests: gov.usage.totals.requests || 0,
+    successRequests: gov.usage.totals.successRequests || 0,
+    promptTokens: gov.usage.totals.promptTokens || 0,
+    completionTokens: gov.usage.totals.completionTokens || 0,
+    cachedTokens: gov.usage.totals.cachedTokens || 0
+  }
   return {
     totals,
     cost: Math.round(byModel.reduce((sum, item) => sum + item.cost, 0) * 1_000_000) / 1_000_000,

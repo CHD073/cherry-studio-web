@@ -198,7 +198,7 @@ const MAX_TASK_LOGS = 100
 const MAX_AUDIT_LOGS = 500
 
 function emptyUsage(): UsageBucket {
-  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0 }
+  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0 }
 }
 
 export function localDayKey(date = new Date()): string {
@@ -779,9 +779,15 @@ export function loadState(): RuntimeState {
           : []
       },
       usage: {
-        totals: { ...emptyUsage(), ...(storedGov?.usage?.totals || {}) },
-        byModel: storedGov?.usage?.byModel && typeof storedGov.usage.byModel === 'object' ? storedGov.usage.byModel : {},
-        byDay: storedGov?.usage?.byDay && typeof storedGov.usage.byDay === 'object' ? storedGov.usage.byDay : {}
+        totals: { ...emptyUsage(), ...(storedGov?.usage?.totals || {}), cachedTokens: Number(storedGov?.usage?.totals?.cachedTokens) || 0 },
+        byModel:
+          storedGov?.usage?.byModel && typeof storedGov.usage.byModel === 'object'
+            ? Object.fromEntries(Object.entries(storedGov.usage.byModel).map(([key, bucket]: [string, any]) => [key, { ...emptyUsage(), ...(bucket || {}), cachedTokens: Number(bucket?.cachedTokens) || 0 }]))
+            : {},
+        byDay:
+          storedGov?.usage?.byDay && typeof storedGov.usage.byDay === 'object'
+            ? Object.fromEntries(Object.entries(storedGov.usage.byDay).map(([key, bucket]: [string, any]) => [key, { ...emptyUsage(), ...(bucket || {}), cachedTokens: Number(bucket?.cachedTokens) || 0 }]))
+            : {}
       },
       keyUsage: storedGov?.keyUsage && typeof storedGov.keyUsage === 'object' ? storedGov.keyUsage : {},
       audit: Array.isArray(storedGov?.audit) ? storedGov!.audit.slice(0, MAX_AUDIT_LOGS) : []
@@ -922,12 +928,14 @@ export function addLog(log: GatewayLog): void {
   const usage = state.governance.usage
   const promptTokens = Math.max(0, log.promptTokens || 0)
   const completionTokens = Math.max(0, log.completionTokens || 0)
+  const cachedTokens = Math.min(promptTokens, Math.max(0, Math.floor(log.cachedTokens || 0)))
   const succeeded = log.status === 'success' ? 1 : 0
   const bump = (bucket: UsageBucket) => {
     bucket.requests += 1
     bucket.successRequests += succeeded
     bucket.promptTokens += promptTokens
     bucket.completionTokens += completionTokens
+    bucket.cachedTokens = (Number(bucket.cachedTokens) || 0) + cachedTokens
   }
   bump(usage.totals)
   const modelKey = `${log.providerId || 'unknown'}:${log.modelResolved || log.modelRequested || 'unknown'}`
@@ -963,10 +971,12 @@ export function addLog(log: GatewayLog): void {
         failoverSuccesses: 0,
         totalAttempts: 0,
         promptTokens: 0,
-        completionTokens: 0
+        completionTokens: 0,
+        cachedTokens: 0
       })
     groupStats.promptTokens += promptTokens
     groupStats.completionTokens += completionTokens
+    groupStats.cachedTokens = (Number(groupStats.cachedTokens) || 0) + cachedTokens
   }
 }
 

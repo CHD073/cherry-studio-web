@@ -342,7 +342,7 @@ function mockUpstream() {
             id: 'chatcmpl-mock',
             object: 'chat.completion.chunk',
             choices: [],
-            usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9 }
+            usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9, prompt_tokens_details: { cached_tokens: 3 } }
           })}\n\n`
         )
         res.write('data: [DONE]\n\n')
@@ -354,7 +354,7 @@ function mockUpstream() {
         created: 1700000000,
         model: body.model,
         choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 }
+        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12, prompt_tokens_details: { cached_tokens: 2 } }
       })
     }
 
@@ -482,7 +482,7 @@ function mockUpstream() {
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-        send('message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 11, output_tokens: 0 } } })
+        send('message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 8, cache_read_input_tokens: 3, output_tokens: 0 } } })
         send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
         send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Claude ' } })
         send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '流式' } })
@@ -498,7 +498,7 @@ function mockUpstream() {
         model: body.model,
         content: [{ type: 'text', text: 'Claude 回复：' + (body.messages?.[0]?.content?.[0]?.text || '') }],
         stop_reason: 'end_turn',
-        usage: { input_tokens: 9, output_tokens: 6 }
+        usage: { input_tokens: 6, cache_read_input_tokens: 3, output_tokens: 6 }
       })
     }
 
@@ -518,12 +518,12 @@ function mockUpstream() {
       if (geminiMatch[2] === 'streamGenerateContent') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini ' }] } }] })}\n\n`)
-        res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: '流式' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } })}\n\n`)
+        res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: '流式' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6, cachedContentTokenCount: 2 } })}\n\n`)
         return res.end()
       }
       return json(200, {
         candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini 回复' }] }, finishReason: 'STOP' }],
-        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 }
+        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10, cachedContentTokenCount: 2 }
       })
     }
 
@@ -1063,6 +1063,21 @@ async function testGateway(mockUrl, providers) {
   )
   const streamLog = logs.find((l) => l.stream && l.status === 'success' && l.modelResolved === 'mock-reasoner')
   check('流式请求日志包含 token 与预览', streamLog && streamLog.totalTokens === 9 && String(streamLog.preview || '').includes('Mock'), JSON.stringify(streamLog))
+  check(
+    '请求日志记录缓存命中 Token（OpenAI / Anthropic / Gemini 与流式）',
+    logs.some((l) => l.modelResolved === 'mock-chat' && !l.stream && l.status === 'success' && l.cachedTokens === 2) &&
+      streamLog?.cachedTokens === 3 &&
+      logs.some((l) => l.modelResolved === 'claude-mock' && !l.stream && l.promptTokens === 9 && l.cachedTokens === 3) &&
+      logs.some((l) => l.modelResolved === 'claude-mock' && l.stream && l.promptTokens === 11 && l.cachedTokens === 3) &&
+      logs.some((l) => l.modelResolved === 'gemini-mock' && !l.stream && l.promptTokens === 7 && l.cachedTokens === 2) &&
+      logs.some((l) => l.modelResolved === 'gemini-mock' && l.stream && l.promptTokens === 4 && l.cachedTokens === 2),
+    JSON.stringify(logs.filter((l) => l.cachedTokens).map((l) => [l.modelResolved, l.stream, l.promptTokens, l.cachedTokens]).slice(0, 8)).slice(0, 360)
+  )
+  check(
+    'GET /api/gateway 统计包含缓存命中 Token 总数',
+    gw.json?.stats?.totalCachedTokens >= 15 && gw.json?.stats?.totalCachedTokens <= logs.reduce((sum, l) => sum + (l.promptTokens || 0), 0),
+    JSON.stringify({ cached: gw.json?.stats?.totalCachedTokens, prompt: logs.reduce((sum, l) => sum + (l.promptTokens || 0), 0) }).slice(0, 160)
+  )
   const keyAfter = (gw.json?.keys || []).find((k) => k.id === keyInfo.id)
   check('密钥使用统计（requestCount）累加', keyAfter?.requestCount >= 7 && Boolean(keyAfter?.lastUsedAt), JSON.stringify(keyAfter))
 
@@ -3185,6 +3200,15 @@ async function testGovernance(key, keyInfo, openaiProvider) {
       typeof usage0.json?.cost === 'number',
     JSON.stringify({ totals: usage0.json?.totals, chat: chatBucket }).slice(0, 340)
   )
+  check(
+    'GET /api/usage 统计缓存命中 Token（totals / 按模型 / 按日）',
+    usage0.json?.totals?.cachedTokens > 0 &&
+      usage0.json?.totals?.cachedTokens <= usage0.json?.totals?.promptTokens &&
+      chatBucket?.cachedTokens > 0 &&
+      chatBucket?.cachedTokens <= chatBucket?.promptTokens &&
+      (usage0.json?.byDay || []).some((item) => item.day === todayKey && item.cachedTokens > 0),
+    JSON.stringify({ totals: usage0.json?.totals, chat: chatBucket && { prompt: chatBucket.promptTokens, cached: chatBucket.cachedTokens } }).slice(0, 260)
+  )
   const pricePatch = await api('PATCH', '/api/routing', { pricingCurrency: 'USD', pricing: [{ model: 'mock-chat', inputPer1M: 1000, outputPer1M: 2000 }] })
   const usage1 = await api('GET', '/api/usage')
   const pricedBucket = (usage1.json?.byModel || []).find((item) => item.model === `${openaiProvider.id}:mock-chat`)
@@ -3793,7 +3817,7 @@ function mockCherryCloud() {
             created: 1700000000,
             model: body.model,
             choices: [],
-            usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15 }
+            usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15, prompt_tokens_details: { cached_tokens: 3 } }
           })}\n\n`
         )
         res.write('data: [DONE]\n\n')
@@ -3805,7 +3829,7 @@ function mockCherryCloud() {
         created: 1700000000,
         model: body.model,
         choices: [{ index: 0, message: { role: 'assistant', content: `Cherry Plus 回复：${userText}` }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 }
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, prompt_tokens_details: { cached_tokens: 3 } }
       })
     }
 

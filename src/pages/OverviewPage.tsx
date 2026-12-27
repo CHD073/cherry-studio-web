@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import type { AuditLogEntry, GatewayKeyInfo, OverviewState } from '../../shared/types'
 import { api, errorMessage } from '../api'
-import { cn, formatNumber, formatTime } from '../utils'
+import { cn, formatCacheHitRate, formatNumber, formatTime, formatTokens } from '../utils'
 import {
   Badge,
   Button,
@@ -221,9 +221,9 @@ export function OverviewPage() {
             <StatCard
               icon={<Route className="h-4 w-4" />}
               label="累计 Token 与估算费用"
-              value={formatNumber(overview.usage.totals.promptTokens + overview.usage.totals.completionTokens)}
+              value={formatTokens(overview.usage.totals.promptTokens + overview.usage.totals.completionTokens)}
               unit="tokens"
-              hint={`估算费用 ${overview.usage.cost.toFixed(4)} ${overview.usage.currency}`}
+              hint={`输入 ${formatTokens(overview.usage.totals.promptTokens)} · 输出 ${formatTokens(overview.usage.totals.completionTokens)} · 缓存命中 ${formatCacheHitRate(overview.usage.totals.cachedTokens, overview.usage.totals.promptTokens)}`}
             />
           </div>
 
@@ -264,7 +264,7 @@ export function OverviewPage() {
                         </div>
                         <div className="mt-1 text-[11.5px] text-ink-3">
                           今日已用 {formatNumber(usage?.dayRequests || 0)} 次{key.limits?.dailyRequests ? ` / ${formatNumber(key.limits.dailyRequests)} 次` : ''} · 本月已用{' '}
-                          {formatNumber(usage?.monthTokens || 0)} tokens{key.limits?.monthlyTokens ? ` / ${formatNumber(key.limits.monthlyTokens)} tokens` : ''}
+                          {formatTokens(usage?.monthTokens || 0)} tokens{key.limits?.monthlyTokens ? ` / ${formatTokens(key.limits.monthlyTokens)} tokens` : ''}
                         </div>
                         <div className="mt-2.5 flex flex-wrap items-end gap-2">
                           <Field label="每日请求上限" htmlFor={`quota-daily-${key.id}`} className="w-32">

@@ -541,7 +541,8 @@ function buildGatewayState(origin: string): GatewayState {
     stats: {
       totalRequests: logs.length,
       successRequests: successLogs.length,
-      totalTokens: logs.reduce((sum, log) => sum + (log.totalTokens || 0), 0)
+      totalTokens: logs.reduce((sum, log) => sum + (log.totalTokens || 0), 0),
+      totalCachedTokens: logs.reduce((sum, log) => sum + (log.cachedTokens || 0), 0)
     }
   }
 }

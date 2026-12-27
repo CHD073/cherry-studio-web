@@ -406,6 +406,7 @@ async function executeTask(
   let error: string | undefined
   let promptTokens = 0
   let completionTokens = 0
+  let cachedTokens = 0
   let delivery: TaskDeliveryResult | undefined
   try {
     try {
@@ -431,6 +432,7 @@ async function executeTask(
         output = typeof text === 'string' ? text : routed.result.tracker?.preview || ''
         promptTokens = routed.result.tracker?.usage.promptTokens || 0
         completionTokens = routed.result.tracker?.usage.completionTokens || 0
+        cachedTokens = routed.result.tracker?.usage.cachedTokens || 0
         status = 'success'
       } else {
         error = '上游未返回内容'
@@ -453,7 +455,7 @@ async function executeTask(
         model: task.model,
         output: output ?? null,
         error: error ?? null,
-        usage: { promptTokens, completionTokens }
+        usage: { promptTokens, completionTokens, cachedTokens }
       }
       const format = task.webhookFormat || 'json'
       const payload =
@@ -477,6 +479,7 @@ async function executeTask(
       ...(error ? { error: error.slice(0, 1000) } : {}),
       promptTokens,
       completionTokens,
+      cachedTokens,
       ...(delivery ? { delivery } : {})
     }
     // The task may have been deleted while its model call was in flight.

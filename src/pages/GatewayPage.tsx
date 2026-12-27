@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, GatewayState } from '../../shared/types'
 import { api, errorMessage, getAdminToken } from '../api'
-import { cn, copyText, formatDuration, formatNumber, formatTime, relativeTime, truncate } from '../utils'
+import { cn, copyText, formatCacheHitRate, formatDuration, formatNumber, formatTime, formatTokens, relativeTime, truncate } from '../utils'
 import {
   Badge,
   Button,
@@ -544,6 +544,7 @@ function GatewayOverview({
 }) {
   const { stats } = gateway
   const successRate = stats.totalRequests > 0 ? Math.round((stats.successRequests / stats.totalRequests) * 100) : null
+  const promptTokens = gateway.logs.reduce((sum, log) => sum + (log.promptTokens || 0), 0)
 
   return (
     <Card padded={false} className="relative overflow-hidden">
@@ -632,8 +633,12 @@ function GatewayOverview({
           <StatTile
             icon={<Gauge className="h-4 w-4" />}
             label="Token 消耗"
-            value={formatNumber(stats.totalTokens)}
-            hint="由上游返回的 usage 统计"
+            value={formatTokens(stats.totalTokens)}
+            hint={
+              promptTokens > 0
+                ? `缓存命中 ${formatCacheHitRate(stats.totalCachedTokens || 0, promptTokens)} · 输入 ${formatTokens(promptTokens)}`
+                : '由上游返回的 usage 统计'
+            }
           />
           <StatTile
             icon={<Sparkles className="h-4 w-4" />}
@@ -974,6 +979,7 @@ interface UsageLike {
   prompt?: number
   completion?: number
   total?: number
+  cached?: number
 }
 
 const STARTERS = ['用三句话解释什么是 MCP', '写一个 JavaScript 防抖函数', '帮我制定一个周末学习计划']
@@ -1000,10 +1006,18 @@ function extractUsage(value: any): UsageLike | null {
   const completion = value.completion_tokens ?? value.completionTokens ?? value.output_tokens
   const total = value.total_tokens ?? value.totalTokens
   if (prompt === undefined && completion === undefined && total === undefined) return null
+  const promptTokens = Number(prompt) || 0
+  const cachedRaw =
+    value.prompt_tokens_details?.cached_tokens ??
+    value.input_tokens_details?.cached_tokens ??
+    value.prompt_cache_hit_tokens ??
+    value.cache_read_input_tokens ??
+    0
   return {
-    prompt: Number(prompt) || 0,
+    prompt: promptTokens,
     completion: Number(completion) || 0,
-    total: Number(total) || (Number(prompt) || 0) + (Number(completion) || 0)
+    total: Number(total) || promptTokens + (Number(completion) || 0),
+    cached: Math.min(promptTokens, Math.max(0, Number(cachedRaw) || 0))
   }
 }
 
@@ -1126,7 +1140,8 @@ function PlaygroundPanel({
         const parts = [stopped ? '已手动停止' : formatDuration(elapsed), `${model.providerName} · ${model.id}`]
         const usage = usageByModel[model.qualified]
         if (usage && usage.total) {
-          parts.push(`${formatNumber(usage.prompt || 0)} 输入 / ${formatNumber(usage.completion || 0)} 输出 · ${formatNumber(usage.total)} tokens`)
+          const cache = (usage.prompt || 0) > 0 ? ` · 缓存命中 ${formatCacheHitRate(usage.cached, usage.prompt)}` : ''
+          parts.push(`${formatTokens(usage.prompt || 0)} 输入 / ${formatTokens(usage.completion || 0)} 输出 · ${formatTokens(usage.total)} tokens${cache}`)
         }
         return parts.join(' · ')
       }
@@ -1243,7 +1258,8 @@ function PlaygroundPanel({
     const metaFor = (elapsed: number) => {
       const parts = [formatDuration(elapsed), `${selectedModel.providerName} · ${selectedModel.id}`]
       if (usage && usage.total) {
-        parts.push(`${formatNumber(usage.prompt || 0)} 输入 / ${formatNumber(usage.completion || 0)} 输出 · ${formatNumber(usage.total)} tokens`)
+        const cache = (usage.prompt || 0) > 0 ? ` · 缓存命中 ${formatCacheHitRate(usage.cached, usage.prompt)}` : ''
+        parts.push(`${formatTokens(usage.prompt || 0)} 输入 / ${formatTokens(usage.completion || 0)} 输出 · ${formatTokens(usage.total)} tokens${cache}`)
       }
       return parts.join(' · ')
     }
@@ -1968,9 +1984,9 @@ function LogsPanel({ logs, onRequestClear }: { logs: GatewayLog[]; onRequestClea
                   <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-[11.5px] text-ink-2">{formatDuration(log.durationMs)}</td>
                   <td
                     className="whitespace-nowrap px-3 py-3 text-right font-mono text-[11.5px] text-ink-2"
-                    title={`输入 ${log.promptTokens} / 输出 ${log.completionTokens} / 合计 ${log.totalTokens}`}
+                    title={`输入 ${formatTokens(log.promptTokens)} / 输出 ${formatTokens(log.completionTokens)} / 合计 ${formatTokens(log.totalTokens)}${(log.promptTokens || 0) > 0 ? ` / 缓存命中 ${formatCacheHitRate(log.cachedTokens, log.promptTokens)}` : ''}（${formatNumber(log.promptTokens)} 输入 · ${formatNumber(log.completionTokens)} 输出 · ${formatNumber(log.cachedTokens || 0)} 缓存命中 tokens）`}
                   >
-                    {log.totalTokens ? formatNumber(log.totalTokens) : '—'}
+                    {log.totalTokens ? formatTokens(log.totalTokens) : '—'}
                   </td>
                   <td className="max-w-[280px] px-4 py-3">
                     {log.error ? (

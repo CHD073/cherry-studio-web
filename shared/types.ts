@@ -116,6 +116,8 @@ export interface GatewayLog {
   promptTokens: number
   completionTokens: number
   totalTokens: number
+  /** Prompt tokens served from the provider's prompt cache (subset of promptTokens). */
+  cachedTokens?: number
   stream: boolean
   error?: string
   preview?: string
@@ -201,6 +203,7 @@ export interface GatewayState {
     totalRequests: number
     successRequests: number
     totalTokens: number
+    totalCachedTokens: number
   }
 }
 
@@ -587,6 +590,7 @@ export interface ModelGroupGroupStats {
   totalAttempts: number
   promptTokens: number
   completionTokens: number
+  cachedTokens: number
 }
 
 export interface ModelGroupMemberStats {
@@ -656,6 +660,8 @@ export interface UsageBucket {
   successRequests: number
   promptTokens: number
   completionTokens: number
+  /** Prompt tokens served from the provider's prompt cache (subset of promptTokens). */
+  cachedTokens: number
 }
 
 export interface UsageByModel extends UsageBucket {
@@ -921,6 +927,7 @@ export interface TaskRun {
   error?: string
   promptTokens?: number
   completionTokens?: number
+  cachedTokens?: number
   delivery?: TaskDeliveryResult
 }
 
