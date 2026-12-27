@@ -884,9 +884,26 @@ async function testExposedModels(providers) {
   const delMissing = await api('DELETE', `/api/exposed-models/${tempEntry.id}`)
   check('删除不存在的对外模型返回 404', delMissing.status === 404 && delMissing.json?.error === 'not_found', JSON.stringify(delMissing.json).slice(0, 160))
 
-  // Namespace rules: an exposed name blocks group names, while an unexposed real model id no longer blocks them.
+  // Namespace rules: model groups may share their name with an exposed single model (plain name
+  // then routes to the single model and `group:<name>` to the group); unexposed real model ids
+  // still do not occupy public names; aliases stay exclusive.
   const groupClash = await api('POST', '/api/model-groups', { name: 'mock-chat', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
-  check('模型组不能与对外模型重名（409）', groupClash.status === 409 && groupClash.json?.error === 'already_exists', JSON.stringify(groupClash.json).slice(0, 200))
+  const clashGroupId = groupClash.json?.groups?.find((g) => g.name === 'mock-chat')?.id
+  const gwClash = await api('GET', '/api/gateway')
+  const clashModels = gwClash.json?.models || []
+  check(
+    '模型组可以与对外模型同名：网关同时列出单模型与 group:<组名>',
+    groupClash.status === 201 &&
+      Boolean(clashGroupId) &&
+      clashModels.filter((m) => m.qualified === 'mock-chat').length === 1 &&
+      clashModels.some((m) => m.qualified === 'mock-chat' && m.kind === 'model' && m.providerId === openaiProvider.id) &&
+      clashModels.some((m) => m.qualified === 'group:mock-chat' && m.kind === 'group' && m.id === 'mock-chat'),
+    JSON.stringify({ status: groupClash.status, models: clashModels.filter((m) => m.id === 'mock-chat' || m.qualified === 'group:mock-chat') }).slice(0, 360)
+  )
+  if (clashGroupId) {
+    const delClash = await api('DELETE', `/api/model-groups/${clashGroupId}`)
+    check('删除同名模型组后单模型仍保留在网关列表', delClash.status === 200 && !(delClash.json?.groups || []).some((g) => g.id === clashGroupId))
+  }
   const groupOverUnexposed = await api('POST', '/api/model-groups', { name: 'mock-unexposed', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
   const groupOverUnexposedId = groupOverUnexposed.json?.groups?.find((g) => g.name === 'mock-unexposed')?.id
   if (groupOverUnexposedId) {
@@ -896,15 +913,33 @@ async function testExposedModels(providers) {
   }
   check('模型组可以使用未发布真实模型的 ID 作为名称（真实模型不占用公开名称）', groupOverUnexposed.status === 201 && Boolean(groupOverUnexposedId), JSON.stringify(groupOverUnexposed.json).slice(0, 220))
   const exposedOverUnexposed = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-unexposed' })
-  const tmpGroup = exposedOverUnexposed.status === 201 ? (exposedOverUnexposed.json?.models || []).find((m) => m.name === 'mock-unexposed') : null
-  if (tmpGroup?.id) {
-    created.exposed.push(tmpGroup.id)
-    await api('DELETE', `/api/exposed-models/${tmpGroup.id}`)
-    created.exposed = created.exposed.filter((id) => id !== tmpGroup.id)
+  const tmpExposed = exposedOverUnexposed.status === 201 ? (exposedOverUnexposed.json?.models || []).find((m) => m.name === 'mock-unexposed') : null
+  if (tmpExposed?.id) {
+    created.exposed.push(tmpExposed.id)
+    await api('DELETE', `/api/exposed-models/${tmpExposed.id}`)
+    created.exposed = created.exposed.filter((id) => id !== tmpExposed.id)
   }
-  check('真实模型可以用自己的 ID 发布为对外模型', exposedOverUnexposed.status === 201 && tmpGroup?.available === true, JSON.stringify(exposedOverUnexposed.json?.message || '').slice(0, 200))
+  check('真实模型可以用自己的 ID 发布为对外模型', exposedOverUnexposed.status === 201 && tmpExposed?.available === true, JSON.stringify(exposedOverUnexposed.json?.message || '').slice(0, 200))
 
-  // Publish an embedding model later? Handled in testKnowledge right after the model is added.
+  // Publishing a single model whose name equals an existing group is allowed too.
+  const preGroup = await api('POST', '/api/model-groups', { name: 'mock-grp-same', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
+  const preGroupId = preGroup.json?.groups?.find((g) => g.name === 'mock-grp-same')?.id
+  const overGroup = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-grp-same' })
+  const overGroupEntry = overGroup.status === 201 ? (overGroup.json?.models || []).find((m) => m.name === 'mock-grp-same') : null
+  const gwOverGroup = overGroupEntry ? await api('GET', '/api/gateway') : null
+  check(
+    '对外模型可以与已有模型组同名，二者以 plain / group: 区分',
+    preGroup.status === 201 &&
+      Boolean(preGroupId) &&
+      overGroup.status === 201 &&
+      Boolean(overGroupEntry?.id) &&
+      (gwOverGroup?.json?.models || []).some((m) => m.qualified === 'mock-grp-same' && m.kind === 'model') &&
+      (gwOverGroup?.json?.models || []).some((m) => m.qualified === 'group:mock-grp-same' && m.kind === 'group'),
+    JSON.stringify({ preGroup: preGroup.status, overGroup: overGroup.status, models: (gwOverGroup?.json?.models || []).filter((m) => m.id === 'mock-grp-same').map((m) => m.qualified) }).slice(0, 320)
+  )
+  if (overGroupEntry?.id) await api('DELETE', `/api/exposed-models/${overGroupEntry.id}`)
+  if (preGroupId) await api('DELETE', `/api/model-groups/${preGroupId}`)
+
   return { targetOf }
 }
 
@@ -4065,6 +4100,56 @@ async function testModelGroups(key, mockUrl, groupMode) {
       v1Ids.includes(`group:${failoverName}`),
     JSON.stringify({ v1Ids: v1Ids.filter((id) => id.includes(failoverName)) }).slice(0, 240)
   )
+
+  // ---- Group name shared with an exposed single model: plain name → single model, group:<name> → group ----
+  const collideName = 'mock-chat'
+  const cCollide = await createGroup({ name: collideName, strategy: 'priority', circuitBreaker: { enabled: false }, healthCheck: { enabled: false }, members: [{ model: refA('grp-ok'), priority: 1, weight: 1 }] })
+  const collideGroupId = cCollide.group?.id
+  const v1Collide = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
+  const plainCollide = await chat(collideName, 'plain name should hit single model')
+  const plainLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  const prefixedCollide = await chat(`group:${collideName}`, 'group prefix should hit group')
+  const prefixedLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '模型组与对外单模型同名：plain 名称调用单模型，group:<组名> 调用模型组',
+    cCollide.res.status === 201 &&
+      Boolean(collideGroupId) &&
+      v1Collide.filter((id) => id === collideName).length === 1 &&
+      v1Collide.includes(`group:${collideName}`) &&
+      plainCollide.status === 200 &&
+      plainLog?.modelRequested === collideName &&
+      plainLog?.modelResolved === 'mock-chat' &&
+      !plainLog?.modelGroup &&
+      prefixedCollide.status === 200 &&
+      prefixedLog?.modelRequested === `group:${collideName}` &&
+      prefixedLog?.modelGroup?.name === collideName &&
+      prefixedLog?.modelResolved === 'grp-ok',
+    JSON.stringify({ v1: v1Collide.filter((id) => id.includes(collideName)), plain: { status: plainCollide.status, resolved: plainLog?.modelResolved, group: Boolean(plainLog?.modelGroup) }, prefixed: { status: prefixedCollide.status, resolved: prefixedLog?.modelResolved, group: prefixedLog?.modelGroup?.name } }).slice(0, 420)
+  )
+  const collideAlias = `alias-collide-${SUFFIX}`
+  const addCollideAlias = await api('POST', '/api/aliases', { alias: collideAlias, target: `group:${collideName}` })
+  const collideAliasRec = (addCollideAlias.json?.aliases || []).find((a) => a.alias === collideAlias)
+  if (collideAliasRec?.id) created.aliasIds.push(collideAliasRec.id)
+  const aliasCall = addCollideAlias.status === 201 ? await chat(collideAlias, 'alias to colliding group') : null
+  const aliasLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
+  check(
+    '别名可用 group:<组名> 指向同名模型组',
+    addCollideAlias.status === 201 &&
+      collideAliasRec?.target === `group:${collideName}` &&
+      aliasCall?.status === 200 &&
+      aliasLog?.alias === collideAlias &&
+      aliasLog?.modelGroup?.name === collideName &&
+      aliasLog?.modelResolved === 'grp-ok',
+    JSON.stringify({ status: addCollideAlias.status, target: collideAliasRec?.target, call: aliasCall?.status, log: aliasLog && { alias: aliasLog.alias, group: aliasLog.modelGroup?.name, resolved: aliasLog.modelResolved } }).slice(0, 340)
+  )
+  if (collideAliasRec?.id) {
+    await api('DELETE', `/api/aliases/${collideAliasRec.id}`)
+    created.aliasIds = created.aliasIds.filter((id) => id !== collideAliasRec.id)
+  }
+  if (collideGroupId) {
+    await api('DELETE', `/api/model-groups/${collideGroupId}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== collideGroupId)
+  }
 
   const r1 = await chat(failoverName, 'group failover test 1')
   const log1 = (await api('GET', '/api/gateway')).json?.logs?.[0]

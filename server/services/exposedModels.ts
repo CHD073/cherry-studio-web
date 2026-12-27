@@ -25,9 +25,8 @@ function assertNameAvailable(name: string, selfId?: string): void {
   if (state.exposedModels.some((item) => item.id !== selfId && item.name === name)) {
     throw new GatewayError(`对外模型「${name}」已存在，请换一个名称`, 409, 'already_exists')
   }
-  if (state.modelGroups.some((group) => group.name === name)) {
-    throw new GatewayError(`名称「${name}」已被模型组使用，请换一个对外模型名称`, 409, 'already_exists')
-  }
+  // Group names may equal an exposed single model name: the plain name then belongs to the single
+  // model, while the group stays reachable via `group:<name>`.
   if (state.governance.aliases.some((alias) => alias.alias === name)) {
     throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个对外模型名称`, 409, 'already_exists')
   }
@@ -201,9 +200,6 @@ export function createExposedModels(inputs: ExposedModelInput[]): ExposedModelsS
     // Validate against persisted entries and previously staged items without persisting partial work.
     if (state.exposedModels.some((item) => item.name === name) || pending.some((item) => item.name === name)) {
       throw new GatewayError(`对外模型名称「${name}」已存在，请为「${defaultName}」换一个名称`, 409, 'already_exists')
-    }
-    if (state.modelGroups.some((group) => group.name === name)) {
-      throw new GatewayError(`名称「${name}」已被模型组使用，请换一个对外模型名称`, 409, 'already_exists')
     }
     if (state.governance.aliases.some((alias) => alias.alias === name)) {
       throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个对外模型名称`, 409, 'already_exists')

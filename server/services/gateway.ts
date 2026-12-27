@@ -336,7 +336,10 @@ export function buildModelsResponse() {
   const seen = new Set<string>()
   const data: any[] = []
   for (const model of models) {
-    if (!seen.has(model.id)) {
+    // A group that shares its name with an exposed single model is listed only as `group:<name>`;
+    // the plain name stays owned by the single model.
+    const plainOwnedBySingle = model.providerId === 'model-group' && Boolean(findExposedModelByName(model.id))
+    if (!plainOwnedBySingle && !seen.has(model.id)) {
       seen.add(model.id)
       data.push({ id: model.id, object: 'model', created: now, owned_by: model.providerId })
     }
