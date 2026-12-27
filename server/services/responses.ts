@@ -342,7 +342,7 @@ export function openAISSEToResponsesStream(upstream: ReadableStream<Uint8Array>,
       finalOutput.push(doneItem)
       emit(controller, 'response.output_item.done', { type: 'response.output_item.done', output_index: outputIndex, item: doneItem })
     }
-    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens }
+    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens, cacheWriteTokens: 0, reasoningTokens: 0 }
     const usage = responsesUsage({ prompt_tokens: promptTokens, completion_tokens: completionTokens, prompt_tokens_details: { cached_tokens: cachedTokens } })
     emit(controller, 'response.completed', {
       type: 'response.completed',
@@ -593,6 +593,10 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
         completionTokens: tracker.usage.completionTokens,
         totalTokens: tracker.usage.totalTokens,
         cachedTokens: tracker.usage.cachedTokens || 0,
+        cacheWriteTokens: tracker.usage.cacheWriteTokens || 0,
+        reasoningTokens: tracker.usage.reasoningTokens || 0,
+        ...(tracker.ttftMs !== undefined ? { ttftMs: tracker.ttftMs } : {}),
+        ...(tracker.thinkMs !== undefined ? { thinkMs: tracker.thinkMs } : {}),
         preview: tracker.preview ? tracker.preview.slice(0, 500) : undefined,
         error: tracker.error || undefined
       })
@@ -621,6 +625,8 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
       completionTokens: usage?.completionTokens || 0,
       totalTokens: usage?.totalTokens || 0,
       cachedTokens: usage?.cachedTokens || 0,
+      cacheWriteTokens: usage?.cacheWriteTokens || 0,
+      reasoningTokens: usage?.reasoningTokens || 0,
       preview: result.tracker?.preview || undefined
     })
     return { status: 200, json: response }

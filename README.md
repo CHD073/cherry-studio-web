@@ -11,7 +11,7 @@
 7. **定时任务**：常驻 cron 调度自动调用模型生成内容，可写入运行日志、通过出站 Webhook（通用 JSON 或钉钉 / 企业微信 / 飞书群机器人格式）推送结果，并由每任务独立的入站 Webhook 随时触发
 8. **提示词库**：沉淀带 `{{变量}}` 占位符的提示词模板，启用后以原生 MCP Prompt（`promptlib__*`）暴露给本地 Agent
 9. **Skills 仓库**：在线管理 SKILL.md 风格的技能包，通过 `skill_list` / `skill_get` MCP 工具与 `GET /v1/skills` 分发给本地 Agent
-10. **模型路由与治理**：模型别名（指向对外单模型或模型组）、可重试错误下的同模型重试与回退模型链（回退仅可选对外单模型）、模型单价与累计用量 / 费用看板（Token 以 K / M / B 显示，含缓存命中率）
+10. **模型路由与治理**：模型别名（指向对外单模型或模型组）、可重试错误下的同模型重试与回退模型链（回退仅可选对外单模型）、模型单价与用量统计面板（总览 / 构成 / 性能：日趋势、Token 构成、用量分布、首 Token 延迟、生成速度、思考耗时与缓存命中率，Token 以 K / M / B 显示）
 11. **总览与治理**：服务总览仪表盘、按网关密钥的每日请求 / 每月 Token 配额、管理端写操作审计日志
 12. **IM 双向频道**：Telegram Bot 长轮询自动收发消息，或通过通用 Webhook 频道同步调用模型并保留会话上下文
 13. **Mini Apps**：在线编写单文件 HTML 小工具，以 CSP sandbox（不透明源）托管在公开地址 `/apps/<slug>`
@@ -152,9 +152,16 @@
 - 重试与回退：`retries`（0-5）对可重试错误（408 / 429 / 5xx / 网络错误）重试同一模型，重试间隔短暂退避；`fallbackEnabled` 开启后按 `fallbackModels`（≤ 10 个，仅可选择对外单模型）顺序尝试；输入类错误（400 / 401 / 404）不重试也不回退，主模型解析失败直接返回
 - 生效范围：`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 与 Playground；别名对所有解析模型的端点生效（含 Embeddings / 图像 / 语音 / Rerank，目标为对外单模型时）
 - 模型单价（≤ 200 条）：`{ model, inputPer1M, outputPer1M }` + `pricingCurrency`，仅用于费用估算（仍按真实模型 `providerId:modelId` 聚合用量）
-- 用量看板：持久化累计请求数、成功数、输入 / 输出 Token、缓存命中 Token（`cachedTokens`，输入 Token 的子集），按模型（`providerId:modelId`）与按本地日期（保留 90 天）聚合，并计算估算费用与缓存命中率（缓存命中 Token ÷ 输入 Token）
-  - 缓存命中 Token 来源：OpenAI / Cherry Cloud 的 `prompt_tokens_details.cached_tokens` 或 `input_tokens_details.cached_tokens`、DeepSeek 的 `prompt_cache_hit_tokens`、Anthropic 的 `cache_read_input_tokens`（输入 Token 同时包含 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`）、Gemini 的 `cachedContentTokenCount`；流式请求从最终 usage 块解析，请求日志同步记录 `cachedTokens`，`GET /api/gateway` 统计新增 `totalCachedTokens`，模型组统计同步累计 `cachedTokens`
-  - 显示格式：Token 数量统一使用 K / M / B 紧凑单位（如 `950`、`1.2K`、`12.3K`、`123K`、`1.2M`、`1.2B`，四舍五入进位如 `999,999 → 1.0M`），原始精确值保留在悬浮提示中；历史请求没有缓存命中数据按 0 计算
+- 用量统计（持久化累计）：请求数、成功数、输入 / 输出 Token、缓存读取（`cachedTokens`）、缓存写入（`cacheWriteTokens`）、推理 Token（`reasoningTokens`）；按模型（`providerId:modelId`）、按服务商、按本地日期与按模型按日（`byModelDay`，保留 90 天）聚合，并按当前模型单价估算费用；缓存命中率 = 缓存读取 ÷ 输入 Token，未缓存输入 = 输入 − 缓存读取
+  - Token 来源：输入 = 未缓存输入 + 缓存读取 + 缓存写入；缓存读取来自 OpenAI / Cherry Cloud 的 `prompt_tokens_details.cached_tokens`、`input_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens`、Anthropic `cache_read_input_tokens`、Gemini `cachedContentTokenCount`；缓存写入来自 Anthropic `cache_creation_input_tokens`；推理 Token 来自 `completion_tokens_details.reasoning_tokens` / `output_tokens_details.reasoning_tokens` / Gemini `thoughtsTokenCount`；流式与非流式都会解析
+  - 性能样本（`perfSamples`，保留最近 2000 条成功请求）：完整响应耗时（全部成功请求）、首 Token 延迟（仅流式：从发起上游请求到首个输出增量，含 reasoning / thinking / tool_call）、模型生成速度（输出 Token ÷ 生成耗时：流式取完整耗时 − 首 Token 延迟，非流式取完整耗时；耗时 ≥ 50ms 且输出 Token > 0 为有效样本）、思考耗时（仅流式：首个思考增量到首个正式回答增量）；支持中位数（默认）/ 平均值 / P95 与按模型拆分
+  - 显示格式：Token 数量统一使用 K / M / B 紧凑单位（如 `950`、`1.2K`、`12.3K`、`123K`、`1.2M`、`1.2B`，四舍五入进位如 `999,999 → 1.0M`），原始精确值保留在悬浮提示中
+  - 历史兼容：旧数据库加载时从保留的网关日志回填 `byModelDay` 与 `perfSamples`（历史请求没有首 Token 延迟 / 思考耗时，缓存读取 / 缓存写入 / 推理按 0 计算）；累计 `totals` / `byModel` 保留全部历史
+- 界面：「路由与用量 → 用量与费用」为用量统计面板，含「总览 / 构成 / 性能」三个子页：
+  - 筛选栏：7 天 / 30 天 / 90 天 / 累计、上一周期 / 下一周期箭头（仅天数模式）、服务商与模型下拉（联动）
+  - 总览：大数字指标（Tokens / 调用次数 / 费用切换）、日趋势柱状图（Tokens 为输入 / 输出堆叠，带 Y 轴刻度与日期）、调用（成功 / 失败）、费用说明、模型调用明细（点击打开抽屉展示按模型明细表）
+  - 构成：Token 构成卡片（输入 / 输出大数字与占比条、未缓存输入 / 缓存读取 / 缓存写入 / 其中推理、缓存命中率）与用量分布（模型 / 服务商 × Tokens / 调用次数 / 费用，前 8 项 + 其他聚合）
+  - 性能：响应性能卡片（首 Token 延迟 / 模型生成速度 / 完整响应耗时 / 思考耗时 + 有效样本数，中位数 / 平均值 / P95）与按模型性能拆分（可切换指标）
 - 界面：独立「路由与用量」页，分为「模型别名」「重试与回退」「模型单价」「用量与费用」四个标签；别名目标选择器列出对外单模型与模型组，回退选择器只列出对外单模型
 
 ### 10. 总览、配额与审计
@@ -162,7 +169,7 @@
 - 总览：`GET /api/overview` 汇总模型 / 网关 / MCP / 知识库 / 记忆 / 任务 / 提示词 / Skills / 别名计数、累计用量与最近审计；界面「总览」页为默认首页
 - 密钥配额：每个网关密钥可设 `limits: { dailyRequests?, monthlyTokens? }`（0 或留空为不限），按本地日 / 本地月自动重置；`/v1/*` 鉴权时先检查配额，超限返回 429 `quota_exceeded`；配额只统计 `/v1` 请求，不影响 `/mcp`
 - 管理审计：所有修改类 `/api/*` 请求（POST / PATCH / PUT / DELETE，除登录、搜索、测试与文档提取等只读用途）在响应后写入审计日志（方法、路径、状态、操作者、时间），不保存请求体，最多保留 500 条；未授权的写请求也会记录；`GET /api/audit`、`DELETE /api/audit/logs`
-- 界面：「总览」页展示服务计数、密钥配额编辑（含今日 / 本月已用量）与最近审计列表
+- 界面：「总览」页展示服务计数、用量概览卡片（累计 Token 与输入 / 输出构成条、缓存命中率 / 推理 Token / 缓存写入、近 14 天 Token 趋势、Top 3 模型分布、首 Token 延迟 / 生成速度 / 完整耗时中位数与有效样本数、「查看用量看板」跳转到 `路由与用量 → 用量与费用`）、密钥配额编辑（含今日 / 本月已用量）与最近审计列表
 
 ### 11. Skills 仓库
 
@@ -453,8 +460,9 @@ curl http://127.0.0.1:8787/v1/messages `
 - 别名：`POST /api/aliases` `{ alias, target }`、`PATCH /api/aliases/:id`、`DELETE /api/aliases/:id`；`GET /api/routing` 返回 `{ aliases, settings }`
 - 策略：`PATCH /api/routing` `{ retries?, fallbackEnabled?, fallbackModels?, pricingCurrency?, pricing? }`；回退模型保存时归一化为 `providerId:modelId`
 - 例如把 Claude Code 默认模型名映射到网关模型：添加别名 `claude-sonnet-4-5-20250929 → providerId:mock-chat` 后，客户端无需设置 `ANTHROPIC_MODEL` 即可直接调用
-- 用量看板：`GET /api/usage` → `{ totals, cost, currency, byModel: [{ model, providerId, modelId, requests, successRequests, promptTokens, completionTokens, cachedTokens, cost }], byDay: [{ day, requests, successRequests, promptTokens, completionTokens, cachedTokens }] }`（`totals` 同样包含 `cachedTokens`）
-- 界面：「路由与用量」页（别名、重试 / 回退、单价与用量看板）
+- 用量统计：`GET /api/usage` 无参数返回累计视图 `{ totals, cost, currency, byModel, byDay, byProvider, performance, facets }`；查询参数 `days=7|30|90`（支持 1-90）、`offset`（0=本期，1=上一周期…）、`providerId`、`modelKey`、`stat=median|mean|p95` 返回指定窗口与筛选后的同一结构，并附带 `range: { days, offset, from, to }`（本地日期 `YYYY-MM-DD`）；窗口模式下 `byDay` 按天补零，`byDay[].cost` 为按单价估算的当日费用
+- 用量结构：`UsageBucket = { requests, successRequests, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens }`；`byModel[]` 另含 `model, providerId, modelId, cost`；`byProvider[]` 另含 `providerId, providerName, cost`；`performance = { stat, overall, byModel[] }`，每项指标为 `{ value, samples }`（`ttftMs` / `durationMs` / `thinkMs` 为毫秒，`speed` 为 Token/秒）；`facets` 为未筛选的服务商 / 模型下拉选项
+- 界面：「路由与用量」页（别名、重试 / 回退、单价与用量统计面板）；「总览」页内嵌用量概览卡片，可跳转 `#/routing?tab=usage`
 
 ### 3. 配额、审计与总览
 
@@ -826,7 +834,7 @@ pnpm typecheck   # TypeScript 类型检查
 pnpm smoke       # 端到端冒烟测试
 ```
 
-`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 468 项检查（管理鉴权、供应商、模型拉取、连接测试、对外模型发布清单（单模型发布 / 批量发布 / 名称与目标校验 / 原子写入 / 重命名与启停 / 删除 / 未发布模型 404 且原始引用不可调用 / 模型组与对外模型同名时启用组优先并覆盖单模型、停用后单模型恢复 / 模型列表只列普通名称且不含 `group:` / 旧 `group:<组名>` 静默兼容、不存在的组 404 / 别名以普通名称指向同名模型组、旧 `group:` 别名目标规范化 / 备份导入迁移旧 `group:` 配置 / 备份包含对外模型）、网关密钥、流式与非流式对话、缓存命中 Token 解析（OpenAI `prompt_tokens_details.cached_tokens`、Anthropic `cache_read_input_tokens`、Gemini `cachedContentTokenCount`，含流式与日志 / 网关统计 / 用量看板 totals·按模型·按日）、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 额度池解析（订阅月与每日窗口）/ 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销并清空额度快照）、模型组与自动故障转移（CRUD 校验 / 跨供应商优先级切换 / 重试 / 超时 / 429 / 400 不切换 / 权重随机 / 等权与加权轮询及开关 / 熔断打开跳过与半开恢复 / 手动重置 / 主动与手动健康检查 / 全成员不可用 503 / 监控统计与日志尝试明细 / 备份中包含模型组）等），结束后自动清理，不触碰真实的 `data/`。
+`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 475 项检查（管理鉴权、供应商、模型拉取、连接测试、对外模型发布清单（单模型发布 / 批量发布 / 名称与目标校验 / 原子写入 / 重命名与启停 / 删除 / 未发布模型 404 且原始引用不可调用 / 模型组与对外模型同名时启用组优先并覆盖单模型、停用后单模型恢复 / 模型列表只列普通名称且不含 `group:` / 旧 `group:<组名>` 静默兼容、不存在的组 404 / 别名以普通名称指向同名模型组、旧 `group:` 别名目标规范化 / 备份导入迁移旧 `group:` 配置 / 备份包含对外模型）、网关密钥、流式与非流式对话、缓存命中 / 缓存写入 / 推理 Token 与流式延迟（ttftMs / thinkMs）解析、用量统计（`/api/usage` 累计与 `days` 窗口 / 上一周期 offset / 服务商与模型筛选 / 累计模式筛选不重复计数 / median·mean 口径 / 性能聚合与按模型拆分 / 构成与分布字段 / 总览用量概览）、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 额度池解析（订阅月与每日窗口）/ 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销并清空额度快照）、模型组与自动故障转移（CRUD 校验 / 跨供应商优先级切换 / 重试 / 超时 / 429 / 400 不切换 / 权重随机 / 等权与加权轮询及开关 / 熔断打开跳过与半开恢复 / 手动重置 / 主动与手动健康检查 / 全成员不可用 503 / 监控统计与日志尝试明细 / 备份中包含模型组）等），结束后自动清理，不触碰真实的 `data/`。
 
 如需测试正在运行的实例：
 

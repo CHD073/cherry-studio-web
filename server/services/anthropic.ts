@@ -457,7 +457,7 @@ export function openAISSEToAnthropicStream(
       emit(controller, 'content_block_stop', { type: 'content_block_stop', index })
     }
     const stopReason = mapFinishToAnthropic(finishReason, toolCalls.size > 0)
-    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens }
+    tracker.usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cachedTokens, cacheWriteTokens: 0, reasoningTokens: 0 }
     emit(controller, 'message_delta', {
       type: 'message_delta',
       delta: { stop_reason: stopReason, stop_sequence: null },
@@ -748,6 +748,10 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
         completionTokens: tracker.usage.completionTokens,
         totalTokens: tracker.usage.totalTokens,
         cachedTokens: tracker.usage.cachedTokens || 0,
+        cacheWriteTokens: tracker.usage.cacheWriteTokens || 0,
+        reasoningTokens: tracker.usage.reasoningTokens || 0,
+        ...(tracker.ttftMs !== undefined ? { ttftMs: tracker.ttftMs } : {}),
+        ...(tracker.thinkMs !== undefined ? { thinkMs: tracker.thinkMs } : {}),
         preview: tracker.preview ? tracker.preview.slice(0, 500) : undefined,
         error: tracker.error || undefined
       })
@@ -776,6 +780,8 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
       completionTokens: usage?.completionTokens || 0,
       totalTokens: usage?.totalTokens || 0,
       cachedTokens: usage?.cachedTokens || 0,
+      cacheWriteTokens: usage?.cacheWriteTokens || 0,
+      reasoningTokens: usage?.reasoningTokens || 0,
       preview: result.tracker?.preview || undefined
     })
     return { status: 200, json: message }

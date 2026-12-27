@@ -19,6 +19,7 @@ import {
 import type { AuditLogEntry, GatewayKeyInfo, OverviewState } from '../../shared/types'
 import { api, errorMessage } from '../api'
 import { cn, formatCacheHitRate, formatNumber, formatTime, formatTokens } from '../utils'
+import { UsageOverviewCard } from './usage/UsageDashboard'
 import {
   Badge,
   Button,
@@ -45,7 +46,7 @@ const ACTOR_LABEL: Record<string, string> = {
  * Service overview page: counts across every module, cumulative usage highlights, per-key quota
  * management and the recent admin audit trail.
  */
-export function OverviewPage() {
+export function OverviewPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) {
   const { toast } = useToast()
   const [overview, setOverview] = useState<OverviewState | null>(null)
   const [keys, setKeys] = useState<GatewayKeyInfo[]>([])
@@ -226,6 +227,8 @@ export function OverviewPage() {
               hint={`输入 ${formatTokens(overview.usage.totals.promptTokens)} · 输出 ${formatTokens(overview.usage.totals.completionTokens)} · 缓存命中 ${formatCacheHitRate(overview.usage.totals.cachedTokens, overview.usage.totals.promptTokens)}`}
             />
           </div>
+
+          <UsageOverviewCard usage={overview.usage} onOpenUsage={onOpenUsage} />
 
           <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,0.52fr)_minmax(0,0.48fr)]">
             {/* Key quotas */}

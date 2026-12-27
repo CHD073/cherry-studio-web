@@ -32,6 +32,7 @@ import type {
   SkillsState,
   TaskRun,
   UsageBucket,
+  UsagePerfSample,
   WebSearchProvider,
   WebToolsConfig
 } from '../shared/types'
@@ -63,6 +64,10 @@ export interface GovernanceState {
     totals: UsageBucket
     byModel: Record<string, UsageBucket & { providerId?: string; modelId?: string }>
     byDay: Record<string, UsageBucket>
+    /** Per model key and local day buckets, retained for 90 days (used by the filtered usage dashboard). */
+    byModelDay: Record<string, Record<string, UsageBucket>>
+    /** Recent successful request timing samples (capped) for performance statistics. */
+    perfSamples: UsagePerfSample[]
   }
   keyUsage: Record<string, { day: string; dayRequests: number; month: string; monthTokens: number }>
   audit: AuditLogEntry[]
@@ -198,7 +203,116 @@ const MAX_TASK_LOGS = 100
 const MAX_AUDIT_LOGS = 500
 
 function emptyUsage(): UsageBucket {
-  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0 }
+  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }
+}
+
+const MAX_PERF_SAMPLES = 2000
+const USAGE_RETENTION_DAYS = 90
+
+/** Normalize a stored/legacy usage bucket, filling token breakdown fields added later. */
+function normalizeUsageBucket(raw: any): UsageBucket {
+  const bucket = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const promptTokens = Math.max(0, Number(bucket.promptTokens) || 0)
+  const completionTokens = Math.max(0, Number(bucket.completionTokens) || 0)
+  return {
+    requests: Math.max(0, Number(bucket.requests) || 0),
+    successRequests: Math.max(0, Number(bucket.successRequests) || 0),
+    promptTokens,
+    completionTokens,
+    cachedTokens: Math.min(promptTokens, Math.max(0, Number(bucket.cachedTokens) || 0)),
+    cacheWriteTokens: Math.min(promptTokens, Math.max(0, Number(bucket.cacheWriteTokens) || 0)),
+    reasoningTokens: completionTokens > 0 ? Math.min(completionTokens, Math.max(0, Number(bucket.reasoningTokens) || 0)) : Math.max(0, Number(bucket.reasoningTokens) || 0)
+  }
+}
+
+function usageModelKey(log: GatewayLog): string {
+  return `${log.providerId || 'unknown'}:${log.modelResolved || log.modelRequested || 'unknown'}`
+}
+
+function addLogToBucket(bucket: UsageBucket, log: GatewayLog): void {
+  const promptTokens = Math.max(0, log.promptTokens || 0)
+  const completionTokens = Math.max(0, log.completionTokens || 0)
+  bucket.requests += 1
+  bucket.successRequests += log.status === 'success' ? 1 : 0
+  bucket.promptTokens += promptTokens
+  bucket.completionTokens += completionTokens
+  bucket.cachedTokens += Math.min(promptTokens, Math.max(0, Math.floor(log.cachedTokens || 0)))
+  bucket.cacheWriteTokens += Math.min(promptTokens, Math.max(0, Math.floor(log.cacheWriteTokens || 0)))
+  bucket.reasoningTokens += completionTokens > 0 ? Math.min(completionTokens, Math.max(0, Math.floor(log.reasoningTokens || 0))) : Math.max(0, Math.floor(log.reasoningTokens || 0))
+}
+
+/** Build per-model per-day buckets from stored gateway logs (migration for older databases). */
+function backfillByModelDay(logs: GatewayLog[]): Record<string, Record<string, UsageBucket>> {
+  const byModelDay: Record<string, Record<string, UsageBucket>> = {}
+  const cutoff = new Date()
+  cutoff.setDate(cutoff.getDate() - (USAGE_RETENTION_DAYS - 1))
+  const cutoffKey = localDayKey(cutoff)
+  for (const log of logs) {
+    if (!log || typeof log.ts !== 'string') continue
+    const date = new Date(log.ts)
+    if (Number.isNaN(date.getTime())) continue
+    const day = localDayKey(date)
+    if (day < cutoffKey) continue
+    const key = usageModelKey(log)
+    const days = byModelDay[key] || (byModelDay[key] = {})
+    const bucket = days[day] || (days[day] = emptyUsage())
+    addLogToBucket(bucket, log)
+  }
+  return byModelDay
+}
+
+function perfSampleFromLog(log: GatewayLog, day: string): UsagePerfSample | null {
+  if (!log || log.status !== 'success' || !(Number(log.durationMs) > 0)) return null
+  return {
+    day,
+    ts: typeof log.ts === 'string' ? log.ts : new Date().toISOString(),
+    ...(log.providerId ? { providerId: log.providerId } : {}),
+    ...(log.modelResolved || log.modelRequested ? { modelId: log.modelResolved || log.modelRequested } : {}),
+    modelKey: usageModelKey(log),
+    stream: Boolean(log.stream),
+    durationMs: Math.max(0, Math.round(Number(log.durationMs) || 0)),
+    ...(typeof log.ttftMs === 'number' && Number.isFinite(log.ttftMs) ? { ttftMs: Math.max(0, Math.round(log.ttftMs)) } : {}),
+    ...(typeof log.thinkMs === 'number' && Number.isFinite(log.thinkMs) ? { thinkMs: Math.max(0, Math.round(log.thinkMs)) } : {}),
+    completionTokens: Math.max(0, Math.floor(Number(log.completionTokens) || 0))
+  }
+}
+
+/** Build performance samples from stored logs (migration for older databases; TTFT / thinking stay unknown). */
+function backfillPerfSamples(logs: GatewayLog[]): UsagePerfSample[] {
+  const samples: UsagePerfSample[] = []
+  for (const log of [...logs].reverse()) {
+    if (!log || typeof log.ts !== 'string') continue
+    const date = new Date(log.ts)
+    if (Number.isNaN(date.getTime())) continue
+    const sample = perfSampleFromLog(log, localDayKey(date))
+    if (sample) samples.push(sample)
+  }
+  return samples.slice(-MAX_PERF_SAMPLES)
+}
+
+function parsePerfSamples(raw: any): UsagePerfSample[] {
+  if (!Array.isArray(raw)) return []
+  const samples: UsagePerfSample[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as Record<string, unknown>
+    const durationMs = Number(entry.durationMs)
+    if (typeof entry.day !== 'string' || !Number.isFinite(durationMs) || durationMs <= 0) continue
+    const sample: UsagePerfSample = {
+      day: entry.day,
+      ts: typeof entry.ts === 'string' ? entry.ts : new Date().toISOString(),
+      ...(typeof entry.providerId === 'string' && entry.providerId ? { providerId: entry.providerId } : {}),
+      ...(typeof entry.modelId === 'string' && entry.modelId ? { modelId: entry.modelId } : {}),
+      modelKey: typeof entry.modelKey === 'string' && entry.modelKey ? entry.modelKey : 'unknown:unknown',
+      stream: entry.stream === true,
+      durationMs: Math.max(0, Math.round(durationMs)),
+      ...(Number.isFinite(Number(entry.ttftMs)) && entry.ttftMs !== null && entry.ttftMs !== undefined ? { ttftMs: Math.max(0, Math.round(Number(entry.ttftMs))) } : {}),
+      ...(Number.isFinite(Number(entry.thinkMs)) && entry.thinkMs !== null && entry.thinkMs !== undefined ? { thinkMs: Math.max(0, Math.round(Number(entry.thinkMs))) } : {}),
+      completionTokens: Math.max(0, Math.floor(Number(entry.completionTokens) || 0))
+    }
+    samples.push(sample)
+  }
+  return samples.slice(-MAX_PERF_SAMPLES)
 }
 
 export function localDayKey(date = new Date()): string {
@@ -225,7 +339,7 @@ const state: RuntimeState = {
   governance: {
     aliases: [],
     settings: { retries: 0, fallbackEnabled: false, fallbackModels: [], pricingCurrency: 'USD', pricing: [] },
-    usage: { totals: emptyUsage(), byModel: {}, byDay: {} },
+    usage: { totals: emptyUsage(), byModel: {}, byDay: {}, byModelDay: {}, perfSamples: [] },
     keyUsage: {},
     audit: []
   },
@@ -609,7 +723,7 @@ export function loadState(): RuntimeState {
   state.governance = {
     aliases: [],
     settings: { retries: 0, fallbackEnabled: false, fallbackModels: [], pricingCurrency: 'USD', pricing: [] },
-    usage: { totals: emptyUsage(), byModel: {}, byDay: {} },
+    usage: { totals: emptyUsage(), byModel: {}, byDay: {}, byModelDay: {}, perfSamples: [] },
     keyUsage: {},
     audit: []
   }
@@ -778,17 +892,33 @@ export function loadState(): RuntimeState {
               .map((item) => ({ id: item.id, model: item.model, inputPer1M: Number(item.inputPer1M) || 0, outputPer1M: Number(item.outputPer1M) || 0 }))
           : []
       },
-      usage: {
-        totals: { ...emptyUsage(), ...(storedGov?.usage?.totals || {}), cachedTokens: Number(storedGov?.usage?.totals?.cachedTokens) || 0 },
-        byModel:
-          storedGov?.usage?.byModel && typeof storedGov.usage.byModel === 'object'
-            ? Object.fromEntries(Object.entries(storedGov.usage.byModel).map(([key, bucket]: [string, any]) => [key, { ...emptyUsage(), ...(bucket || {}), cachedTokens: Number(bucket?.cachedTokens) || 0 }]))
-            : {},
-        byDay:
-          storedGov?.usage?.byDay && typeof storedGov.usage.byDay === 'object'
-            ? Object.fromEntries(Object.entries(storedGov.usage.byDay).map(([key, bucket]: [string, any]) => [key, { ...emptyUsage(), ...(bucket || {}), cachedTokens: Number(bucket?.cachedTokens) || 0 }]))
-            : {}
-      },
+      usage: (() => {
+        const storedUsage = storedGov?.usage as any
+        const storedByModel = storedUsage?.byModel && typeof storedUsage.byModel === 'object' ? storedUsage.byModel : {}
+        const storedByDay = storedUsage?.byDay && typeof storedUsage.byDay === 'object' ? storedUsage.byDay : {}
+        let byModelDay: Record<string, Record<string, UsageBucket>>
+        if (storedUsage?.byModelDay && typeof storedUsage.byModelDay === 'object' && !Array.isArray(storedUsage.byModelDay)) {
+          byModelDay = {}
+          for (const [modelKey, days] of Object.entries(storedUsage.byModelDay)) {
+            if (!days || typeof days !== 'object') continue
+            byModelDay[modelKey] = Object.fromEntries(
+              Object.entries(days as Record<string, any>).map(([day, bucket]) => [day, normalizeUsageBucket(bucket)])
+            )
+          }
+        } else {
+          // Older databases: rebuild per-model per-day buckets from the retained gateway logs.
+          byModelDay = backfillByModelDay(state.logs)
+        }
+        return {
+          totals: normalizeUsageBucket(storedUsage?.totals),
+          byModel: Object.fromEntries(
+            Object.entries(storedByModel).map(([key, bucket]: [string, any]) => [key, { ...(bucket || {}), ...normalizeUsageBucket(bucket) }])
+          ),
+          byDay: Object.fromEntries(Object.entries(storedByDay).map(([key, bucket]: [string, any]) => [key, normalizeUsageBucket(bucket)])),
+          byModelDay,
+          perfSamples: Array.isArray(storedUsage?.perfSamples) ? parsePerfSamples(storedUsage.perfSamples) : backfillPerfSamples(state.logs)
+        }
+      })(),
       keyUsage: storedGov?.keyUsage && typeof storedGov.keyUsage === 'object' ? storedGov.keyUsage : {},
       audit: Array.isArray(storedGov?.audit) ? storedGov!.audit.slice(0, MAX_AUDIT_LOGS) : []
     }
@@ -929,16 +1059,8 @@ export function addLog(log: GatewayLog): void {
   const promptTokens = Math.max(0, log.promptTokens || 0)
   const completionTokens = Math.max(0, log.completionTokens || 0)
   const cachedTokens = Math.min(promptTokens, Math.max(0, Math.floor(log.cachedTokens || 0)))
-  const succeeded = log.status === 'success' ? 1 : 0
-  const bump = (bucket: UsageBucket) => {
-    bucket.requests += 1
-    bucket.successRequests += succeeded
-    bucket.promptTokens += promptTokens
-    bucket.completionTokens += completionTokens
-    bucket.cachedTokens = (Number(bucket.cachedTokens) || 0) + cachedTokens
-  }
-  bump(usage.totals)
-  const modelKey = `${log.providerId || 'unknown'}:${log.modelResolved || log.modelRequested || 'unknown'}`
+  addLogToBucket(usage.totals, log)
+  const modelKey = usageModelKey(log)
   const modelBucket =
     usage.byModel[modelKey] ||
     (usage.byModel[modelKey] = {
@@ -946,14 +1068,32 @@ export function addLog(log: GatewayLog): void {
       providerId: log.providerId,
       modelId: log.modelResolved || log.modelRequested
     })
-  bump(modelBucket)
-  const day = localDayKey()
+  addLogToBucket(modelBucket, log)
+  const now = new Date()
+  const day = localDayKey(now)
   const dayBucket = usage.byDay[day] || (usage.byDay[day] = emptyUsage())
-  bump(dayBucket)
+  addLogToBucket(dayBucket, log)
+  const cutoff = new Date(now)
+  cutoff.setDate(cutoff.getDate() - (USAGE_RETENTION_DAYS - 1))
+  const cutoffKey = localDayKey(cutoff)
   const dayKeys = Object.keys(usage.byDay)
-  if (dayKeys.length > 90) {
+  if (dayKeys.length > USAGE_RETENTION_DAYS) {
     dayKeys.sort()
-    for (const stale of dayKeys.slice(0, dayKeys.length - 90)) delete usage.byDay[stale]
+    for (const stale of dayKeys.slice(0, dayKeys.length - USAGE_RETENTION_DAYS)) delete usage.byDay[stale]
+  }
+  // Per-model per-day buckets (filtered dashboard); retained for the same 90-day window.
+  const modelDays = usage.byModelDay[modelKey] || (usage.byModelDay[modelKey] = {})
+  const modelDayBucket = modelDays[day] || (modelDays[day] = emptyUsage())
+  addLogToBucket(modelDayBucket, log)
+  for (const key of Object.keys(modelDays)) {
+    if (key < cutoffKey) delete modelDays[key]
+  }
+  if (Object.keys(modelDays).length === 0) delete usage.byModelDay[modelKey]
+  // Timing sample for the performance dashboard (successful requests only).
+  const sample = perfSampleFromLog(log, day)
+  if (sample) {
+    usage.perfSamples.push(sample)
+    if (usage.perfSamples.length > MAX_PERF_SAMPLES) usage.perfSamples.splice(0, usage.perfSamples.length - MAX_PERF_SAMPLES)
   }
   if (log.keyId) {
     const quota = getKeyUsage(log.keyId)

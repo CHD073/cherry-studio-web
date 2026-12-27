@@ -118,6 +118,14 @@ export interface GatewayLog {
   totalTokens: number
   /** Prompt tokens served from the provider's prompt cache (subset of promptTokens). */
   cachedTokens?: number
+  /** Prompt tokens written to the provider's prompt cache (Anthropic cache_creation_input_tokens). */
+  cacheWriteTokens?: number
+  /** Reasoning / thinking tokens (subset of completionTokens). */
+  reasoningTokens?: number
+  /** Streaming only: time from upstream request start to the first output delta (ms). */
+  ttftMs?: number
+  /** Streaming only: thinking phase duration before the first answer delta (ms). */
+  thinkMs?: number
   stream: boolean
   error?: string
   preview?: string
@@ -662,6 +670,10 @@ export interface UsageBucket {
   completionTokens: number
   /** Prompt tokens served from the provider's prompt cache (subset of promptTokens). */
   cachedTokens: number
+  /** Prompt tokens written to the provider's prompt cache (subset of promptTokens). */
+  cacheWriteTokens: number
+  /** Reasoning / thinking tokens (subset of completionTokens). */
+  reasoningTokens: number
 }
 
 export interface UsageByModel extends UsageBucket {
@@ -671,12 +683,90 @@ export interface UsageByModel extends UsageBucket {
   cost: number
 }
 
+export interface UsageByProvider extends UsageBucket {
+  providerId: string
+  providerName: string
+  cost: number
+}
+
+export type UsagePerfStat = 'median' | 'mean' | 'p95'
+
+/** One successful request's timing sample used for performance statistics. */
+export interface UsagePerfSample {
+  day: string
+  ts: string
+  providerId?: string
+  modelId?: string
+  modelKey: string
+  stream: boolean
+  durationMs: number
+  ttftMs?: number
+  thinkMs?: number
+  completionTokens: number
+}
+
+export interface UsagePerfMetric {
+  /** null when there are no valid samples. */
+  value: number | null
+  samples: number
+}
+
+export interface UsagePerfSummary {
+  /** First-token latency in ms (streaming requests only). */
+  ttftMs: UsagePerfMetric
+  /** Output tokens per second. */
+  speed: UsagePerfMetric
+  /** Full response duration in ms. */
+  durationMs: UsagePerfMetric
+  /** Thinking phase duration in ms (streaming reasoning responses only). */
+  thinkMs: UsagePerfMetric
+}
+
+export interface UsagePerfByModel extends UsagePerfSummary {
+  model: string
+  modelKey: string
+  providerId?: string
+  modelId?: string
+}
+
+export interface UsagePerformance {
+  stat: UsagePerfStat
+  overall: UsagePerfSummary
+  byModel: UsagePerfByModel[]
+}
+
+export interface UsageRange {
+  /** Number of days in the selected window (7 / 30 / 90). */
+  days: number
+  /** 0 = current window, 1 = previous window, ... */
+  offset: number
+  /** Inclusive local day keys (YYYY-MM-DD). */
+  from: string
+  to: string
+}
+
+export interface UsageFacets {
+  providers: Array<{ providerId: string; providerName: string }>
+  models: Array<{ modelKey: string; providerId?: string; modelId?: string; providerName?: string }>
+}
+
+export interface UsageDayBucket extends UsageBucket {
+  day: string
+  cost: number
+}
+
 export interface UsageDashboard {
   totals: UsageBucket
   cost: number
   currency: string
   byModel: UsageByModel[]
-  byDay: Array<{ day: string } & UsageBucket>
+  byDay: UsageDayBucket[]
+  byProvider: UsageByProvider[]
+  performance: UsagePerformance
+  /** Present when a day window was requested; absent for the all-time ("累计") view. */
+  range?: UsageRange
+  /** Unfiltered provider / model options for the filter dropdowns. */
+  facets: UsageFacets
 }
 
 export interface ApiKeyLimits {

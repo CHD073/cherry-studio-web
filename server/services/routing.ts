@@ -8,10 +8,20 @@ import type {
   RoutingState,
   UsageBucket,
   UsageByModel,
-  UsageDashboard
+  UsageByProvider,
+  UsageDashboard,
+  UsageDayBucket,
+  UsageFacets,
+  UsagePerfByModel,
+  UsagePerfMetric,
+  UsagePerfSample,
+  UsagePerfStat,
+  UsagePerfSummary,
+  UsagePerformance,
+  UsageRange
 } from '../../shared/types'
 import { newId } from '../security'
-import { getState, persist } from '../store'
+import { getState, localDayKey, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
@@ -184,53 +194,288 @@ export function updateRoutingSettings(input: Record<string, unknown>): RoutingSt
 // Usage dashboard
 // ---------------------------------------------------------------------------
 
-export function buildUsageDashboard(): UsageDashboard {
-  const gov = getState().governance
-  const pricing = gov.settings.pricing
-  const byModel: UsageByModel[] = Object.entries(gov.usage.byModel)
-    .map(([model, bucket]) => {
-      const qualified = bucket.modelId ? `${bucket.providerId || ''}:${bucket.modelId}` : ''
-      const price = pricing.find(
-        (item) => item.model === model || (bucket.modelId !== undefined && (item.model === bucket.modelId || item.model === qualified))
-      )
-      const cost = (((bucket.promptTokens || 0) / 1_000_000) * (price?.inputPer1M || 0) + ((bucket.completionTokens || 0) / 1_000_000) * (price?.outputPer1M || 0))
-      return {
-        model,
-        providerId: bucket.providerId,
-        modelId: bucket.modelId,
-        requests: bucket.requests,
-        successRequests: bucket.successRequests,
-        promptTokens: bucket.promptTokens,
-        completionTokens: bucket.completionTokens,
-        cachedTokens: bucket.cachedTokens || 0,
-        cost: Math.round(cost * 1_000_000) / 1_000_000
-      }
-    })
-    .sort((a, b) => b.requests - a.requests || a.model.localeCompare(b.model))
-  const byDay = Object.entries(gov.usage.byDay)
-    .map(([day, bucket]: [string, UsageBucket]) => ({
-      day,
-      requests: bucket.requests,
-      successRequests: bucket.successRequests,
-      promptTokens: bucket.promptTokens,
-      completionTokens: bucket.completionTokens,
-      cachedTokens: bucket.cachedTokens || 0
-    }))
-    .sort((a, b) => (a.day < b.day ? -1 : 1))
-    .slice(-30)
-  const totals: UsageBucket = {
-    requests: gov.usage.totals.requests || 0,
-    successRequests: gov.usage.totals.successRequests || 0,
-    promptTokens: gov.usage.totals.promptTokens || 0,
-    completionTokens: gov.usage.totals.completionTokens || 0,
-    cachedTokens: gov.usage.totals.cachedTokens || 0
+export interface UsageDashboardOptions {
+  /** Day window size (7 / 30 / 90). Omit for the all-time ("累计") view. */
+  days?: number
+  /** 0 = current window, 1 = previous window, ... (only with `days`). */
+  offset?: number
+  providerId?: string
+  modelKey?: string
+  stat?: UsagePerfStat
+}
+
+function addDays(date: Date, delta: number): Date {
+  const next = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+  next.setDate(next.getDate() + delta)
+  return next
+}
+
+function emptyBucket(): UsageBucket {
+  return { requests: 0, successRequests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }
+}
+
+function addBucket(target: UsageBucket, source: UsageBucket): void {
+  target.requests += source.requests || 0
+  target.successRequests += source.successRequests || 0
+  target.promptTokens += source.promptTokens || 0
+  target.completionTokens += source.completionTokens || 0
+  target.cachedTokens += source.cachedTokens || 0
+  target.cacheWriteTokens += source.cacheWriteTokens || 0
+  target.reasoningTokens += source.reasoningTokens || 0
+}
+
+function emptyPerfSummary(): UsagePerfSummary {
+  const metric = (): UsagePerfMetric => ({ value: null, samples: 0 })
+  return { ttftMs: metric(), speed: metric(), durationMs: metric(), thinkMs: metric() }
+}
+
+function pickStat(values: number[], stat: UsagePerfStat): number | null {
+  if (values.length === 0) return null
+  const sorted = [...values].sort((a, b) => a - b)
+  if (stat === 'mean') return sorted.reduce((sum, value) => sum + value, 0) / sorted.length
+  const p = stat === 'p95' ? 0.95 : 0.5
+  const idx = (sorted.length - 1) * p
+  const lo = Math.floor(idx)
+  const hi = Math.ceil(idx)
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo)
+}
+
+function perfMetric(values: number[], stat: UsagePerfStat, digits = 0): UsagePerfMetric {
+  const value = pickStat(values, stat)
+  if (value === null) return { value: null, samples: 0 }
+  const factor = 10 ** digits
+  return { value: Math.round(value * factor) / factor, samples: values.length }
+}
+
+/** Aggregate TTFT / generation speed / full duration / thinking duration for a sample set. */
+function summarizePerf(samples: UsagePerfSample[], stat: UsagePerfStat): UsagePerfSummary {
+  const ttft: number[] = []
+  const speed: number[] = []
+  const duration: number[] = []
+  const think: number[] = []
+  for (const sample of samples) {
+    if (sample.durationMs > 0) duration.push(sample.durationMs)
+    if (typeof sample.ttftMs === 'number' && sample.ttftMs >= 0) ttft.push(sample.ttftMs)
+    if (typeof sample.thinkMs === 'number' && sample.thinkMs > 0) think.push(sample.thinkMs)
+    if (sample.completionTokens > 0) {
+      const genMs = sample.stream && typeof sample.ttftMs === 'number' ? sample.durationMs - sample.ttftMs : sample.durationMs
+      if (genMs >= 50) speed.push(sample.completionTokens / (genMs / 1000))
+    }
   }
   return {
+    ttftMs: perfMetric(ttft, stat, 0),
+    speed: perfMetric(speed, stat, 2),
+    durationMs: perfMetric(duration, stat, 0),
+    thinkMs: perfMetric(think, stat, 0)
+  }
+}
+
+function providerNameOf(providerId: string): string {
+  if (providerId === 'cherryai-subscription') return 'Cherry Plus'
+  return getState().providers.find((provider) => provider.id === providerId)?.name || providerId || '未知供应商'
+}
+
+function roundCost(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000
+}
+
+/**
+ * Build the usage dashboard. Without `options.days` the all-time ("累计") totals / byModel are
+ * returned; with `days` every figure is filtered to the local-day window (and optional provider /
+ * model filters). Performance statistics come from the retained timing samples.
+ */
+export function buildUsageDashboard(options: UsageDashboardOptions = {}): UsageDashboard {
+  const state = getState()
+  const gov = state.governance
+  const pricing = gov.settings.pricing
+  const currency = gov.settings.pricingCurrency || 'USD'
+  const stat: UsagePerfStat = options.stat === 'mean' || options.stat === 'p95' ? options.stat : 'median'
+  const providerFilter = String(options.providerId || '').trim()
+  const modelFilter = String(options.modelKey || '').trim()
+  const requestedDays = Number(options.days)
+  const windowDays = Number.isFinite(requestedDays) && requestedDays > 0 ? Math.min(90, Math.max(1, Math.floor(requestedDays))) : undefined
+  const offset = windowDays ? Math.max(0, Math.min(365, Math.floor(Number(options.offset) || 0))) : 0
+
+  const allModelKeys = Object.keys(gov.usage.byModel)
+  const providerOf = (key: string): string => gov.usage.byModel[key]?.providerId || key.split(':')[0] || 'unknown'
+  const modelIdOf = (key: string): string => gov.usage.byModel[key]?.modelId || (key.includes(':') ? key.slice(key.indexOf(':') + 1) : key)
+  const matchesModelFilter = (key: string): boolean => !modelFilter || key === modelFilter || modelIdOf(key) === modelFilter
+  const matchesFilters = (key: string): boolean => (!providerFilter || providerOf(key) === providerFilter) && matchesModelFilter(key)
+  const priceFor = (key: string): ModelPricing | undefined => {
+    const modelId = modelIdOf(key)
+    const providerId = providerOf(key)
+    return pricing.find((item) => item.model === key || item.model === modelId || item.model === `${providerId}:${modelId}`)
+  }
+  const costOf = (key: string, bucket: UsageBucket): number => {
+    const price = priceFor(key)
+    return ((bucket.promptTokens || 0) / 1_000_000) * (price?.inputPer1M || 0) + ((bucket.completionTokens || 0) / 1_000_000) * (price?.outputPer1M || 0)
+  }
+
+  // Filter dropdown facets always come from the unfiltered model list.
+  const facetProviders = new Map<string, string>()
+  const facets: UsageFacets = { providers: [], models: [] }
+  for (const key of allModelKeys) {
+    const providerId = providerOf(key)
+    if (!facetProviders.has(providerId)) facetProviders.set(providerId, providerNameOf(providerId))
+    facets.models.push({ modelKey: key, providerId, modelId: modelIdOf(key), providerName: providerNameOf(providerId) })
+  }
+  facets.providers = [...facetProviders.entries()]
+    .map(([providerId, providerName]) => ({ providerId, providerName }))
+    .sort((a, b) => a.providerName.localeCompare(b.providerName))
+  facets.models.sort((a, b) => (a.modelId || a.modelKey).localeCompare(b.modelId || b.modelKey))
+
+  let range: UsageRange | undefined
+  const rangeKeys: string[] = []
+  if (windowDays) {
+    const today = new Date()
+    const end = addDays(today, -offset * windowDays)
+    const start = addDays(end, -(windowDays - 1))
+    const from = localDayKey(start)
+    const to = localDayKey(end)
+    range = { days: windowDays, offset, from, to }
+    for (let i = 0; i < windowDays; i += 1) rangeKeys.push(localDayKey(addDays(start, i)))
+  }
+  const inRange = (day: string): boolean => !range || (day >= range.from && day <= range.to)
+
+  const modelBuckets = new Map<string, UsageBucket>()
+  const dayBuckets = new Map<string, { bucket: UsageBucket; cost: number }>()
+  const accumulateDays = (key: string, days: Record<string, UsageBucket>, addToModel = true): void => {
+    const price = priceFor(key)
+    for (const [day, bucket] of Object.entries(days)) {
+      if (!inRange(day)) continue
+      if (addToModel) {
+        let modelBucket = modelBuckets.get(key)
+        if (!modelBucket) {
+          modelBucket = emptyBucket()
+          modelBuckets.set(key, modelBucket)
+        }
+        addBucket(modelBucket, bucket)
+      }
+      const dayEntry = dayBuckets.get(day) || { bucket: emptyBucket(), cost: 0 }
+      addBucket(dayEntry.bucket, bucket)
+      dayEntry.cost += ((bucket.promptTokens || 0) / 1_000_000) * (price?.inputPer1M || 0) + ((bucket.completionTokens || 0) / 1_000_000) * (price?.outputPer1M || 0)
+      dayBuckets.set(day, dayEntry)
+    }
+  }
+
+  if (range) {
+    for (const [key, days] of Object.entries(gov.usage.byModelDay)) {
+      if (matchesFilters(key)) accumulateDays(key, days)
+    }
+    for (const day of rangeKeys) {
+      if (!dayBuckets.has(day)) dayBuckets.set(day, { bucket: emptyBucket(), cost: 0 })
+    }
+  } else {
+    // All-time view: totals / byModel come from the full-history aggregates; the daily series
+    // covers the retained 90-day per-model-day buckets.
+    for (const key of allModelKeys) {
+      if (!matchesFilters(key)) continue
+      const stored = gov.usage.byModel[key]
+      modelBuckets.set(key, {
+        requests: stored.requests || 0,
+        successRequests: stored.successRequests || 0,
+        promptTokens: stored.promptTokens || 0,
+        completionTokens: stored.completionTokens || 0,
+        cachedTokens: stored.cachedTokens || 0,
+        cacheWriteTokens: stored.cacheWriteTokens || 0,
+        reasoningTokens: stored.reasoningTokens || 0
+      })
+    }
+    const anyModelDay = Object.keys(gov.usage.byModelDay).length > 0
+    if (anyModelDay) {
+      for (const [key, days] of Object.entries(gov.usage.byModelDay)) {
+        // Totals / byModel already come from the full-history byModel buckets; only fill the daily series.
+        if (matchesFilters(key)) accumulateDays(key, days, false)
+      }
+    } else if (!providerFilter && !modelFilter) {
+      for (const [day, bucket] of Object.entries(gov.usage.byDay)) {
+        const dayEntry = dayBuckets.get(day) || { bucket: emptyBucket(), cost: 0 }
+        addBucket(dayEntry.bucket, bucket)
+        dayBuckets.set(day, dayEntry)
+      }
+    }
+  }
+
+  const byModel: UsageByModel[] = [...modelBuckets.entries()]
+    .map(([key, bucket]) => ({
+      model: key,
+      providerId: providerOf(key),
+      modelId: modelIdOf(key),
+      ...bucket,
+      cost: roundCost(costOf(key, bucket))
+    }))
+    .sort((a, b) => b.requests - a.requests || a.model.localeCompare(b.model))
+
+  let totals: UsageBucket
+  if (!range && !providerFilter && !modelFilter) {
+    const stored = gov.usage.totals
+    totals = {
+      requests: stored.requests || 0,
+      successRequests: stored.successRequests || 0,
+      promptTokens: stored.promptTokens || 0,
+      completionTokens: stored.completionTokens || 0,
+      cachedTokens: stored.cachedTokens || 0,
+      cacheWriteTokens: stored.cacheWriteTokens || 0,
+      reasoningTokens: stored.reasoningTokens || 0
+    }
+  } else {
+    totals = emptyBucket()
+    for (const bucket of modelBuckets.values()) addBucket(totals, bucket)
+  }
+
+  const providerMap = new Map<string, UsageByProvider>()
+  for (const item of byModel) {
+    const providerId = item.providerId || 'unknown'
+    const entry = providerMap.get(providerId) || { providerId, providerName: providerNameOf(providerId), ...emptyBucket(), cost: 0 }
+    addBucket(entry, item)
+    entry.cost += item.cost
+    providerMap.set(providerId, entry)
+  }
+  const byProvider = [...providerMap.values()]
+    .map((entry) => ({ ...entry, cost: roundCost(entry.cost) }))
+    .sort((a, b) => b.promptTokens + b.completionTokens - (a.promptTokens + a.completionTokens) || b.requests - a.requests)
+
+  const byDay: UsageDayBucket[] = [...dayBuckets.entries()]
+    .map(([day, entry]) => ({ day, ...entry.bucket, cost: roundCost(entry.cost) }))
+    .sort((a, b) => (a.day < b.day ? -1 : 1))
+
+  // Performance statistics from retained successful request samples.
+  const perfSamples = (gov.usage.perfSamples || []).filter((sample) => {
+    if (!inRange(sample.day)) return false
+    if (providerFilter && (sample.providerId || providerOf(sample.modelKey)) !== providerFilter) return false
+    return matchesModelFilter(sample.modelKey)
+  })
+  const perfByModelMap = new Map<string, UsagePerfSample[]>()
+  for (const sample of perfSamples) {
+    const list = perfByModelMap.get(sample.modelKey) || []
+    list.push(sample)
+    perfByModelMap.set(sample.modelKey, list)
+  }
+  const perfByModel: UsagePerfByModel[] = [...perfByModelMap.entries()]
+    .map(([key, list]) => ({
+      model: key,
+      modelKey: key,
+      providerId: providerOf(key),
+      modelId: modelIdOf(key),
+      ...summarizePerf(list, stat)
+    }))
+    .sort((a, b) => b.durationMs.samples + b.ttftMs.samples - (a.durationMs.samples + a.ttftMs.samples) || a.model.localeCompare(b.model))
+  const performance: UsagePerformance = {
+    stat,
+    overall: perfSamples.length > 0 ? summarizePerf(perfSamples, stat) : emptyPerfSummary(),
+    byModel: perfByModel
+  }
+
+  return {
     totals,
-    cost: Math.round(byModel.reduce((sum, item) => sum + item.cost, 0) * 1_000_000) / 1_000_000,
-    currency: gov.settings.pricingCurrency || 'USD',
+    cost: roundCost(byModel.reduce((sum, item) => sum + item.cost, 0)),
+    currency,
     byModel,
-    byDay
+    byDay,
+    byProvider,
+    performance,
+    ...(range ? { range } : {}),
+    facets
   }
 }
 

@@ -334,15 +334,18 @@ function mockUpstream() {
             ...(usage ? { usage } : {})
           })}\n\n`
         res.write(chunk({ role: 'assistant', content: '' }))
+        res.write(chunk({ reasoning_content: '思考中' }))
+        await new Promise((resolveWait) => setTimeout(resolveWait, 25))
         res.write(chunk({ content: 'Mock ' }))
         res.write(chunk({ content: '流式回复' }))
+        await new Promise((resolveWait) => setTimeout(resolveWait, 55))
         res.write(chunk({}, 'stop'))
         res.write(
           `data: ${JSON.stringify({
             id: 'chatcmpl-mock',
             object: 'chat.completion.chunk',
             choices: [],
-            usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9, prompt_tokens_details: { cached_tokens: 3 } }
+            usage: { prompt_tokens: 6, completion_tokens: 3, total_tokens: 9, prompt_tokens_details: { cached_tokens: 3 }, completion_tokens_details: { reasoning_tokens: 1 } }
           })}\n\n`
         )
         res.write('data: [DONE]\n\n')
@@ -354,7 +357,7 @@ function mockUpstream() {
         created: 1700000000,
         model: body.model,
         choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12, prompt_tokens_details: { cached_tokens: 2 } }
+        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12, prompt_tokens_details: { cached_tokens: 2 }, completion_tokens_details: { reasoning_tokens: 1 } }
       })
     }
 
@@ -482,7 +485,7 @@ function mockUpstream() {
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-        send('message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 8, cache_read_input_tokens: 3, output_tokens: 0 } } })
+        send('message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage: { input_tokens: 7, cache_read_input_tokens: 3, cache_creation_input_tokens: 1, output_tokens: 0 } } })
         send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
         send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Claude ' } })
         send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '流式' } })
@@ -498,7 +501,7 @@ function mockUpstream() {
         model: body.model,
         content: [{ type: 'text', text: 'Claude 回复：' + (body.messages?.[0]?.content?.[0]?.text || '') }],
         stop_reason: 'end_turn',
-        usage: { input_tokens: 6, cache_read_input_tokens: 3, output_tokens: 6 }
+        usage: { input_tokens: 5, cache_read_input_tokens: 3, cache_creation_input_tokens: 1, output_tokens: 6 }
       })
     }
 
@@ -523,7 +526,7 @@ function mockUpstream() {
       }
       return json(200, {
         candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini 回复' }] }, finishReason: 'STOP' }],
-        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10, cachedContentTokenCount: 2 }
+        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 2, thoughtsTokenCount: 1, totalTokenCount: 10, cachedContentTokenCount: 2 }
       })
     }
 
@@ -1077,6 +1080,20 @@ async function testGateway(mockUrl, providers) {
     'GET /api/gateway 统计包含缓存命中 Token 总数',
     gw.json?.stats?.totalCachedTokens >= 15 && gw.json?.stats?.totalCachedTokens <= logs.reduce((sum, l) => sum + (l.promptTokens || 0), 0),
     JSON.stringify({ cached: gw.json?.stats?.totalCachedTokens, prompt: logs.reduce((sum, l) => sum + (l.promptTokens || 0), 0) }).slice(0, 160)
+  )
+  check(
+    '请求日志记录缓存写入、推理 Token 与流式延迟（ttftMs / thinkMs）',
+    logs.some((l) => l.modelResolved === 'claude-mock' && !l.stream && l.promptTokens === 9 && l.cacheWriteTokens === 1) &&
+      logs.some((l) => l.modelResolved === 'claude-mock' && l.stream && l.promptTokens === 11 && l.cacheWriteTokens === 1) &&
+      logs.some((l) => l.modelResolved === 'mock-chat' && !l.stream && l.reasoningTokens === 1) &&
+      logs.some((l) => l.modelResolved === 'gemini-mock' && !l.stream && l.reasoningTokens === 1) &&
+      streamLog &&
+      typeof streamLog.ttftMs === 'number' &&
+      streamLog.ttftMs >= 0 &&
+      typeof streamLog.thinkMs === 'number' &&
+      streamLog.thinkMs >= 10 &&
+      !logs.some((l) => l.modelResolved === 'mock-chat' && !l.stream && l.ttftMs !== undefined),
+    JSON.stringify(logs.filter((l) => l.stream || l.reasoningTokens || l.cacheWriteTokens).map((l) => [l.modelResolved, l.stream, l.reasoningTokens, l.cacheWriteTokens, l.ttftMs, l.thinkMs]).slice(0, 8)).slice(0, 420)
   )
   const keyAfter = (gw.json?.keys || []).find((k) => k.id === keyInfo.id)
   check('密钥使用统计（requestCount）累加', keyAfter?.requestCount >= 7 && Boolean(keyAfter?.lastUsedAt), JSON.stringify(keyAfter))
@@ -3209,6 +3226,88 @@ async function testGovernance(key, keyInfo, openaiProvider) {
       (usage0.json?.byDay || []).some((item) => item.day === todayKey && item.cachedTokens > 0),
     JSON.stringify({ totals: usage0.json?.totals, chat: chatBucket && { prompt: chatBucket.promptTokens, cached: chatBucket.cachedTokens } }).slice(0, 260)
   )
+  const usagePerf = await api('GET', '/api/usage?days=30&stat=median')
+  const perfOverall = usagePerf.json?.performance?.overall
+  check(
+    'GET /api/usage?days=30&stat=median 返回范围、Token 构成与性能聚合',
+    usagePerf.status === 200 &&
+      usagePerf.json?.range?.days === 30 &&
+      usagePerf.json?.range?.offset === 0 &&
+      usagePerf.json?.totals?.reasoningTokens > 0 &&
+      usagePerf.json?.totals?.cacheWriteTokens > 0 &&
+      (usagePerf.json?.byProvider || []).length >= 1 &&
+      (usagePerf.json?.byDay || []).length === 30 &&
+      perfOverall?.ttftMs?.samples >= 1 &&
+      perfOverall.ttftMs.value !== null &&
+      perfOverall?.speed?.samples >= 1 &&
+      perfOverall.speed.value > 0 &&
+      perfOverall?.durationMs?.samples >= 1 &&
+      perfOverall.durationMs.value > 0 &&
+      perfOverall?.thinkMs?.samples >= 1 &&
+      perfOverall.thinkMs.value >= 10 &&
+      (usagePerf.json?.performance?.byModel || []).length >= 2 &&
+      usagePerf.json?.facets?.providers?.length >= 1 &&
+      usagePerf.json?.facets?.models?.length >= 1,
+    JSON.stringify({ range: usagePerf.json?.range, totals: usagePerf.json?.totals, perf: perfOverall, byDay: usagePerf.json?.byDay?.length }).slice(0, 420)
+  )
+  const providerUsage = await api('GET', `/api/usage?days=30&providerId=${encodeURIComponent(openaiProvider.id)}&modelKey=${encodeURIComponent(`${openaiProvider.id}:mock-chat`)}&stat=mean`)
+  const pPerf = providerUsage.json?.performance
+  check(
+    'GET /api/usage 支持服务商 / 模型筛选与平均值口径',
+    providerUsage.status === 200 &&
+      (providerUsage.json?.byModel || []).length === 1 &&
+      providerUsage.json.byModel[0]?.model === `${openaiProvider.id}:mock-chat` &&
+      providerUsage.json?.totals?.requests > 0 &&
+      providerUsage.json.totals.promptTokens > 0 &&
+      (providerUsage.json?.byProvider || []).length === 1 &&
+      providerUsage.json.byProvider[0]?.providerId === openaiProvider.id &&
+      (providerUsage.json?.performance?.byModel || []).length === 1 &&
+      pPerf?.stat === 'mean' &&
+      pPerf?.overall?.durationMs?.samples > 0,
+    JSON.stringify({ byModel: providerUsage.json?.byModel?.map((m) => m.model), providers: providerUsage.json?.byProvider?.map((p) => p.providerId), perf: pPerf?.stat }).slice(0, 300)
+  )
+  const allFiltered = await api('GET', `/api/usage?providerId=${encodeURIComponent(openaiProvider.id)}&modelKey=${encodeURIComponent(`${openaiProvider.id}:mock-chat`)}`)
+  check(
+    'GET /api/usage 累计模式按服务商 / 模型筛选不重复计数',
+    allFiltered.status === 200 &&
+      allFiltered.json?.range === undefined &&
+      (allFiltered.json?.byModel || []).length === 1 &&
+      allFiltered.json?.totals?.requests === allFiltered.json.byModel[0]?.requests &&
+      allFiltered.json?.totals?.promptTokens === allFiltered.json.byModel[0]?.promptTokens &&
+      allFiltered.json?.totals?.completionTokens === allFiltered.json.byModel[0]?.completionTokens &&
+      Math.abs((allFiltered.json?.cost || 0) - (allFiltered.json?.byModel?.[0]?.cost || 0)) < 1e-9 &&
+      (allFiltered.json?.byDay || []).length >= 1 &&
+      allFiltered.json?.byDay?.reduce((sum, item) => sum + item.requests, 0) === allFiltered.json?.totals?.requests,
+    JSON.stringify({ totals: allFiltered.json?.totals, model: allFiltered.json?.byModel?.[0], cost: allFiltered.json?.cost, dayRequests: allFiltered.json?.byDay?.reduce((sum, item) => sum + item.requests, 0) }).slice(0, 360)
+  )
+  const todayUsage = await api('GET', '/api/usage?days=1&offset=0')
+  const prevUsage = await api('GET', '/api/usage?days=1&offset=1')
+  check(
+    'GET /api/usage 支持上一周期（offset）与空窗口补零',
+    todayUsage.status === 200 &&
+      todayUsage.json?.totals?.requests > 0 &&
+      todayUsage.json?.byDay?.length === 1 &&
+      todayUsage.json?.byDay?.[0]?.day === todayKey &&
+      prevUsage.status === 200 &&
+      prevUsage.json?.range?.offset === 1 &&
+      prevUsage.json?.totals?.requests === 0 &&
+      prevUsage.json?.byDay?.length === 1 &&
+      prevUsage.json?.byDay?.[0]?.requests === 0 &&
+      prevUsage.json?.byDay?.[0]?.day !== todayKey &&
+      prevUsage.json?.range?.from < todayKey &&
+      prevUsage.json?.range?.to < todayKey,
+    JSON.stringify({ today: todayUsage.json?.totals?.requests, prev: prevUsage.json?.totals?.requests, prevRange: prevUsage.json?.range }).slice(0, 260)
+  )
+  check(
+    'GET /api/usage 累计模式返回性能、分布与筛选项',
+    usage0.json?.range === undefined &&
+      usage0.json?.performance?.overall?.durationMs?.samples > 0 &&
+      Array.isArray(usage0.json?.byProvider) &&
+      usage0.json?.facets?.models?.length >= 2 &&
+      usage0.json?.totals?.cacheWriteTokens > 0 &&
+      usage0.json?.totals?.reasoningTokens > 0,
+    JSON.stringify({ range: usage0.json?.range, perfSamples: usage0.json?.performance?.overall?.durationMs?.samples, facets: usage0.json?.facets?.models?.length }).slice(0, 260)
+  )
   const pricePatch = await api('PATCH', '/api/routing', { pricingCurrency: 'USD', pricing: [{ model: 'mock-chat', inputPer1M: 1000, outputPer1M: 2000 }] })
   const usage1 = await api('GET', '/api/usage')
   const pricedBucket = (usage1.json?.byModel || []).find((item) => item.model === `${openaiProvider.id}:mock-chat`)
@@ -3236,6 +3335,15 @@ async function testGovernance(key, keyInfo, openaiProvider) {
       overview.json?.usage?.totals?.requests > 0 &&
       Array.isArray(overview.json?.audit),
     JSON.stringify(overview.json?.counts).slice(0, 320)
+  )
+  check(
+    'GET /api/overview 的用量数据包含 Token 构成、分布与性能概览',
+    overview.json?.usage?.totals?.reasoningTokens > 0 &&
+      overview.json?.usage?.totals?.cacheWriteTokens > 0 &&
+      (overview.json?.usage?.byProvider || []).length >= 1 &&
+      overview.json?.usage?.performance?.overall?.ttftMs?.samples > 0 &&
+      overview.json?.usage?.performance?.overall?.durationMs?.samples > 0,
+    JSON.stringify({ totals: overview.json?.usage?.totals, perf: overview.json?.usage?.performance?.overall }).slice(0, 320)
   )
   const audit = await api('GET', '/api/audit')
   const auditLogs = audit.json?.logs || []
@@ -3829,7 +3937,7 @@ function mockCherryCloud() {
         created: 1700000000,
         model: body.model,
         choices: [{ index: 0, message: { role: 'assistant', content: `Cherry Plus 回复：${userText}` }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, prompt_tokens_details: { cached_tokens: 3 } }
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, prompt_tokens_details: { cached_tokens: 3 }, completion_tokens_details: { reasoning_tokens: 2 } }
       })
     }
 

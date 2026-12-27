@@ -1182,7 +1182,19 @@ app.patch('/api/exposed-models/:id', async (c) => {
 
 app.delete('/api/exposed-models/:id', (c) => c.json(deleteExposedModel(c.req.param('id'))))
 
-app.get('/api/usage', (c) => c.json(buildUsageDashboard()))
+app.get('/api/usage', (c) => {
+  const daysRaw = c.req.query('days')
+  const days = daysRaw && daysRaw !== 'all' ? Number(daysRaw) : undefined
+  return c.json(
+    buildUsageDashboard({
+      ...(days !== undefined && Number.isFinite(days) && days > 0 ? { days } : {}),
+      offset: Number(c.req.query('offset')) || 0,
+      providerId: c.req.query('providerId') || undefined,
+      modelKey: c.req.query('modelKey') || undefined,
+      stat: (c.req.query('stat') as 'median' | 'mean' | 'p95' | undefined) || undefined
+    })
+  )
+})
 
 app.get('/api/overview', (c) => c.json(buildOverviewState()))
 

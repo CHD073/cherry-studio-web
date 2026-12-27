@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BarChart3, CircleAlert, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
-import type { GatewayModel, RoutingState, UsageDashboard } from '../../shared/types'
+import type { GatewayModel, RoutingState } from '../../shared/types'
 import { api, errorMessage } from '../api'
-import { cn, formatCacheHitRate, formatNumber, formatTokens } from '../utils'
+import { cn } from '../utils'
+import { UsageStatsPanel } from './usage/UsageDashboard'
 import {
   Badge,
   Button,
@@ -33,15 +34,26 @@ interface PricingRow {
  * Model routing & usage page: aliases, retry / fallback policy, model pricing and the cumulative
  * usage / cost dashboard (backed by the gateway log aggregator).
  */
+function initialRoutingTab(): RoutingTab {
+  if (typeof window === 'undefined') return 'aliases'
+  const hash = window.location.hash
+  const queryIndex = hash.indexOf('?')
+  if (queryIndex >= 0) {
+    const tabParam = new URLSearchParams(hash.slice(queryIndex + 1)).get('tab')
+    if (tabParam === 'usage' || tabParam === 'policy' || tabParam === 'pricing' || tabParam === 'aliases') return tabParam
+  }
+  return 'aliases'
+}
+
 export function RoutingPage() {
   const { toast } = useToast()
   const [routing, setRouting] = useState<RoutingState | null>(null)
-  const [usage, setUsage] = useState<UsageDashboard | null>(null)
   const [models, setModels] = useState<GatewayModel[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState('')
-  const [tab, setTab] = useState<RoutingTab>('aliases')
+  const [tab, setTab] = useState<RoutingTab>(() => initialRoutingTab())
+  const [usageRefreshKey, setUsageRefreshKey] = useState(0)
 
   // Alias form
   const [aliasName, setAliasName] = useState('')
@@ -82,9 +94,8 @@ export function RoutingPage() {
         setLoadError('')
       }
       try {
-        const [routingRes, usageRes, gatewayRes] = await Promise.all([api.getRouting(), api.getUsage(), api.getGateway().catch(() => null)])
+        const [routingRes, gatewayRes] = await Promise.all([api.getRouting(), api.getGateway().catch(() => null)])
         applyRouting(routingRes)
-        setUsage(usageRes)
         if (gatewayRes) {
           setModels(gatewayRes.models)
           // Legacy fallback entries pointing at raw real models are dropped locally; only exposed single models can be fallbacks.
@@ -109,13 +120,12 @@ export function RoutingPage() {
     if (!aliasTarget && models.length > 0) setAliasTarget(models[0].qualified)
   }, [models, aliasTarget])
 
-  const refreshUsage = async () => {
-    try {
-      setUsage(await api.getUsage())
-    } catch {
-      // usage refresh is best-effort
-    }
-  }
+  // Support `#/routing?tab=usage` deep links (e.g. from 总览 → 查看用量看板).
+  useEffect(() => {
+    const handleHash = () => setTab(initialRoutingTab())
+    window.addEventListener('hashchange', handleHash)
+    return () => window.removeEventListener('hashchange', handleHash)
+  }, [])
 
   const addAlias = async () => {
     if (!aliasName.trim() || !aliasTarget || addingAlias) return
@@ -182,7 +192,7 @@ export function RoutingPage() {
           }))
       })
       applyRouting(res)
-      await refreshUsage()
+      setUsageRefreshKey((value) => value + 1)
       toast('模型单价已保存，费用看板已更新')
     } catch (error) {
       toast(errorMessage(error), 'error')
@@ -191,7 +201,6 @@ export function RoutingPage() {
     }
   }
 
-  const successRate = usage && usage.totals.requests > 0 ? Math.round((usage.totals.successRequests / usage.totals.requests) * 1000) / 10 : null
   const singleModels = useMemo(() => models.filter((model) => model.providerId !== 'model-group'), [models])
   const groupModels = useMemo(() => models.filter((model) => model.providerId === 'model-group'), [models])
   const aliasTargets = useMemo(() => [...singleModels, ...groupModels], [singleModels, groupModels])
@@ -212,7 +221,10 @@ export function RoutingPage() {
             variant="ghost"
             size="sm"
             icon={<RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />}
-            onClick={() => void load()}
+            onClick={() => {
+              void load()
+              setUsageRefreshKey((value) => value + 1)
+            }}
             disabled={loading}
           >
             刷新
@@ -494,130 +506,9 @@ export function RoutingPage() {
             </Card>
           )}
 
-          {tab === 'usage' && (
-          <>
-          <Card>
-            <SectionTitle
-              icon={<BarChart3 className="h-4 w-4" />}
-              title="用量看板"
-              subtitle="累计所有 /v1 网关请求（对话、Anthropic Messages、Responses、Embeddings、图像、语音、Rerank 等）：请求数、成功率、Token 用量（K / M / B）、缓存命中率与按单价估算的费用；按本地日期归档，保留最近 90 天。"
-              actions={
-                <Button variant="ghost" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void refreshUsage()}>
-                  刷新用量
-                </Button>
-              }
-            />
-            {usage && (
-              <>
-                <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-5">
-                  <UsageTile label="总请求数" value={formatNumber(usage.totals.requests)} hint={`成功 ${formatNumber(usage.totals.successRequests)} 次`} />
-                  <UsageTile label="成功率" value={successRate === null ? '—' : `${successRate}%`} hint={usage.totals.requests === 0 ? '暂无请求' : `${usage.totals.requests - usage.totals.successRequests} 次失败`} />
-                  <UsageTile
-                    label="Token 用量"
-                    value={formatTokens(usage.totals.promptTokens + usage.totals.completionTokens)}
-                    hint={`输入 ${formatTokens(usage.totals.promptTokens)} · 输出 ${formatTokens(usage.totals.completionTokens)}`}
-                  />
-                  <UsageTile
-                    label="缓存命中率"
-                    value={formatCacheHitRate(usage.totals.cachedTokens, usage.totals.promptTokens)}
-                    hint={`缓存命中 ${formatTokens(usage.totals.cachedTokens)} / 输入 ${formatTokens(usage.totals.promptTokens)}`}
-                  />
-                  <UsageTile label="估算费用" value={`${usage.cost.toFixed(4)} ${usage.currency}`} hint={routing.settings.pricing.length === 0 ? '未配置单价' : `按 ${routing.settings.pricing.length} 条单价估算`} />
-                </div>
-
-                <div className="mt-4 grid items-start gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.65fr)]">
-                  <div>
-                    <div className="mb-2 text-[13px] font-semibold text-ink">按模型</div>
-                    {usage.byModel.length === 0 ? (
-                      <EmptyState compact className="border-dashed" icon={<Gauge className="h-5 w-5" />} title="还没有调用记录" description="通过 /v1 网关或 Playground 发起一次请求后，这里就会出现按模型聚合的用量。" />
-                    ) : (
-                      <div className="overflow-x-auto rounded-xl border border-line">
-                        <table className="w-full min-w-[620px] border-collapse text-left text-xs">
-                          <thead className="bg-surface-2 text-[11px] text-ink-3">
-                            <tr className="border-b border-line">
-                              <th className="px-3.5 py-2 font-semibold">模型</th>
-                              <th className="px-3 py-2 text-right font-semibold">请求</th>
-                              <th className="px-3 py-2 text-right font-semibold">输入 Token</th>
-                              <th className="px-3 py-2 text-right font-semibold">输出 Token</th>
-                              <th className="px-3 py-2 text-right font-semibold">缓存命中</th>
-                              <th className="px-3.5 py-2 text-right font-semibold">费用（{usage.currency}）</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-line">
-                            {usage.byModel.map((item) => (
-                              <tr key={item.model} className="hover:bg-surface-2/60">
-                                <td className="px-3.5 py-2.5">
-                                  <div className="break-all font-mono text-[11.5px] font-medium text-ink">{item.modelId || item.model}</div>
-                                  <div className="mt-0.5 truncate text-[10.5px] text-ink-3">{item.providerId || item.model}</div>
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2">
-                                  {formatNumber(item.requests)}
-                                  <span className="ml-1 text-[10px] text-ink-3">（失败 {item.requests - item.successRequests}）</span>
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2" title={`${formatNumber(item.promptTokens)} tokens`}>
-                                  {formatTokens(item.promptTokens)}
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2" title={`${formatNumber(item.completionTokens)} tokens`}>
-                                  {formatTokens(item.completionTokens)}
-                                </td>
-                                <td
-                                  className="px-3 py-2.5 text-right font-mono text-[11.5px] text-ink-2"
-                                  title={`缓存命中 ${formatNumber(item.cachedTokens || 0)} / 输入 ${formatNumber(item.promptTokens)} tokens`}
-                                >
-                                  {formatCacheHitRate(item.cachedTokens, item.promptTokens)}
-                                  {(item.cachedTokens || 0) > 0 && <span className="ml-1 text-[10px] text-ink-3">{formatTokens(item.cachedTokens)}</span>}
-                                </td>
-                                <td className="px-3.5 py-2.5 text-right font-mono text-[11.5px] font-medium text-ink">{item.cost > 0 ? item.cost.toFixed(4) : '—'}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                  <div>
-                    <div className="mb-2 text-[13px] font-semibold text-ink">按日（最近 {Math.min(usage.byDay.length, 14)} 天）</div>
-                    {usage.byDay.length === 0 ? (
-                      <EmptyState compact className="border-dashed" icon={<Gauge className="h-5 w-5" />} title="暂无按日统计" description="用量会按服务器本地日期累计。" />
-                    ) : (
-                      <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line">
-                        {usage.byDay.slice(-14).reverse().map((item) => (
-                          <li key={item.day} className="flex items-center gap-2 px-3.5 py-2 text-xs">
-                            <span className="font-mono text-[11.5px] text-ink-2">{item.day}</span>
-                            <span className="ml-auto text-right text-[11px] text-ink-3" title={`输入 ${formatNumber(item.promptTokens)} · 输出 ${formatNumber(item.completionTokens)} · 缓存命中 ${formatNumber(item.cachedTokens || 0)} tokens`}>
-                              {formatNumber(item.requests)} 次 · {formatTokens(item.promptTokens + item.completionTokens)} tokens
-                              {item.promptTokens > 0 ? ` · 缓存 ${formatCacheHitRate(item.cachedTokens, item.promptTokens)}` : ''}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                </div>
-              </>
-            )}
-          </Card>
-
-          <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
-            <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              累计用量保存在 data/db.json 中，升级前产生的历史请求不会回填；缓存命中数来自上游返回的 usage（OpenAI / DeepSeek 的 prompt_tokens_details.cached_tokens 或 prompt_cache_hit_tokens、Anthropic 的 cache_read_input_tokens、Gemini 的 cachedContentTokenCount），缓存命中率 = 缓存命中 Token ÷ 输入 Token，历史请求按 0 计算。图像 / 语音 / Rerank 等请求没有 Token 用量，只计入请求数。重试与回退会增加上游调用次数，但日志与用量仍只记一次客户端请求。
-            </span>
-          </div>
-          </>
-          )}
+          {tab === 'usage' && <UsageStatsPanel pricingCount={routing.settings.pricing.length} refreshKey={usageRefreshKey} />}
         </div>
       ) : null}
-    </div>
-  )
-}
-
-function UsageTile({ label, value, hint }: { label: string; value: string; hint: string }) {
-  return (
-    <div className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-3">
-      <div className="text-[11px] font-medium text-ink-3">{label}</div>
-      <div className="mt-1 text-xl font-semibold tracking-tight text-ink">{value}</div>
-      <div className="mt-0.5 truncate text-[11px] text-ink-3">{hint}</div>
     </div>
   )
 }

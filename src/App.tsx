@@ -462,7 +462,7 @@ export default function App() {
 
       <div className={cn(sidebarHasSecondary ? 'lg:pl-64' : 'lg:pl-[68px]')}>
         <main className="mx-auto w-full max-w-[1480px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {route === 'overview' && <OverviewPage />}
+          {route === 'overview' && <OverviewPage onOpenUsage={() => { window.location.hash = '#/routing?tab=usage' }} />}
           {route === 'providers' && <ProvidersPage onOpenGateway={() => navigate('gateway')} />}
           {route === 'gateway' && <GatewayPage onOpenProviders={() => navigate('providers')} onOpenExposedModels={() => navigate('exposed')} />}
           {route === 'mcp' && <McpPage onOpenGateway={() => navigate('gateway')} />}

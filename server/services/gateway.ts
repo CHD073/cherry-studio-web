@@ -182,6 +182,8 @@ export function makeLog(partial: Partial<GatewayLog>): GatewayLog {
     completionTokens: 0,
     totalTokens: 0,
     cachedTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
     stream: false,
     ...partial
   }
@@ -291,6 +293,10 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
         completionTokens: tracker.usage.completionTokens,
         totalTokens: tracker.usage.totalTokens,
         cachedTokens: tracker.usage.cachedTokens || 0,
+        cacheWriteTokens: tracker.usage.cacheWriteTokens || 0,
+        reasoningTokens: tracker.usage.reasoningTokens || 0,
+        ...(tracker.ttftMs !== undefined ? { ttftMs: tracker.ttftMs } : {}),
+        ...(tracker.thinkMs !== undefined ? { thinkMs: tracker.thinkMs } : {}),
         preview: tracker.preview ? tracker.preview.slice(0, 500) : undefined,
         error: tracker.error || undefined
       })
@@ -338,6 +344,8 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
       completionTokens: usage?.completionTokens || 0,
       totalTokens: usage?.totalTokens || 0,
       cachedTokens: usage?.cachedTokens || 0,
+      cacheWriteTokens: usage?.cacheWriteTokens || 0,
+      reasoningTokens: usage?.reasoningTokens || 0,
       preview: result.tracker?.preview || undefined
     })
     return { status: 200, json: result.json }

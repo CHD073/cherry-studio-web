@@ -256,7 +256,16 @@ export const api = {
   updateAlias: (id: string, payload: { alias?: string; target?: string }) =>
     request<RoutingState>('PATCH', `/api/aliases/${encodeURIComponent(id)}`, payload),
   deleteAlias: (id: string) => request<RoutingState>('DELETE', `/api/aliases/${encodeURIComponent(id)}`),
-  getUsage: () => request<UsageDashboard>('GET', '/api/usage'),
+  getUsage: (params?: { days?: number | 'all'; offset?: number; providerId?: string; modelKey?: string; stat?: 'median' | 'mean' | 'p95' }) => {
+    const query = new URLSearchParams()
+    if (params?.days !== undefined && params.days !== 'all') query.set('days', String(params.days))
+    if (params?.days !== undefined && params.days !== 'all' && params.offset) query.set('offset', String(params.offset))
+    if (params?.providerId) query.set('providerId', params.providerId)
+    if (params?.modelKey) query.set('modelKey', params.modelKey)
+    if (params?.stat) query.set('stat', params.stat)
+    const qs = query.toString()
+    return request<UsageDashboard>('GET', qs ? `/api/usage?${qs}` : '/api/usage')
+  },
   getOverview: () => request<OverviewState>('GET', '/api/overview'),
 
   // Model groups & automatic failover
