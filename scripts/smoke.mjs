@@ -33,6 +33,10 @@ let ADMIN_TOKEN = process.env.SMOKE_ADMIN_TOKEN || ''
 const created = { providers: [], keys: [], mcp: [], knowledgeBases: [], knowledge: { prevEmbeddingModel: null }, memory: { ids: [] }, tasks: [], prompts: [], skills: [], aliasIds: [], channels: [], apps: [], modelGroups: [], exposed: [] }
 const mockWebhookCalls = []
 const mockUpstreamCalls = []
+/** Anthropic-protocol upstream calls (kept apart from mockUpstreamCalls so OpenAI call counts stay exact). */
+const mockAnthropicCalls = []
+/** Gemini-protocol upstream calls (kept apart from mockUpstreamCalls so OpenAI call counts stay exact). */
+const mockGeminiCalls = []
 const mockTelegram = { updates: [], sent: [] }
 let mockWebdavFile = ''
 
@@ -249,7 +253,20 @@ function mockUpstream() {
         return json(200, { data: [{ id: 'claude-mock', display_name: 'Claude Mock', type: 'model' }], has_more: false })
       }
       if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
-      return json(200, { object: 'list', data: [{ id: 'mock-chat' }, { id: 'mock-chat-2' }, { id: 'mock-reasoner' }] })
+      return json(200, {
+        object: 'list',
+        data: [
+          { id: 'mock-chat' },
+          {
+            id: 'mock-chat-2',
+            context_length: 64000,
+            max_output_tokens: 4096,
+            architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+            supported_parameters: ['tools', 'reasoning', 'structured_outputs', 'temperature']
+          },
+          { id: 'mock-reasoner' }
+        ]
+      })
     }
 
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
@@ -257,7 +274,7 @@ function mockUpstream() {
       // Routing tests: record attempts and allow deterministic upstream 500 failures.
       const failProbe = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
       const failText = failProbe && typeof failProbe.content === 'string' ? failProbe.content : ''
-      mockUpstreamCalls.push({ path: '/v1/chat/completions', model: body.model, text: failText.slice(0, 40) })
+      mockUpstreamCalls.push({ path: '/v1/chat/completions', model: body.model, text: failText.slice(0, 40), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens })
       if (failText.includes('trigger-500')) return json(500, { error: { message: 'mock upstream 500' } })
       // Deterministic per-model behaviors used by the model-group failover tests.
       const groupModel = String(body.model || '')
@@ -482,6 +499,7 @@ function mockUpstream() {
     // ---- Anthropic ----
     if (url.pathname === '/v1/messages' && req.method === 'POST') {
       if (req.headers['x-api-key'] !== 'test-key') return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })
+      mockAnthropicCalls.push({ path: '/v1/messages', model: body.model, maxTokens: body.max_tokens })
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -510,7 +528,7 @@ function mockUpstream() {
       if (req.headers['x-goog-api-key'] !== 'test-key') return json(403, { error: { message: 'API key not valid' } })
       return json(200, {
         models: [
-          { name: 'models/gemini-mock', displayName: 'Gemini Mock', supportedGenerationMethods: ['generateContent', 'streamGenerateContent'] },
+          { name: 'models/gemini-mock', displayName: 'Gemini Mock', supportedGenerationMethods: ['generateContent', 'streamGenerateContent'], inputTokenLimit: 1048576, outputTokenLimit: 8192, thinking: true },
           { name: 'models/embedding-mock', displayName: 'Embedding Mock', supportedGenerationMethods: ['embedContent'] }
         ]
       })
@@ -518,6 +536,7 @@ function mockUpstream() {
     const geminiMatch = /^\/v1beta\/models\/([^:]+):(generateContent|streamGenerateContent)$/.exec(url.pathname)
     if (geminiMatch && req.method === 'POST') {
       if (req.headers['x-goog-api-key'] !== 'test-key') return json(403, { error: { message: 'API key not valid' } })
+      mockGeminiCalls.push({ path: `/v1beta/models/${geminiMatch[1]}:${geminiMatch[2]}`, model: geminiMatch[1], maxOutputTokens: body?.generationConfig?.maxOutputTokens })
       if (geminiMatch[2] === 'streamGenerateContent') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini ' }] } }] })}\n\n`)
@@ -682,6 +701,22 @@ async function testProviders(mockUrl) {
   const modelsRes = await api('GET', '/api/providers')
   check('GET /api/providers 返回列表', modelsRes.status === 200 && Array.isArray(modelsRes.json?.providers))
 
+  const catalogRes = await api('GET', '/api/catalog')
+  const anthropicPreset = (catalogRes.json?.presets || []).find((p) => p.id === 'anthropic')
+  const deepseekPreset = (catalogRes.json?.presets || []).find((p) => p.id === 'deepseek')
+  const presetModel = (deepseekPreset?.suggestedModels || []).find((m) => m.id === 'deepseek-v4-pro') || deepseekPreset?.suggestedModels?.[0]
+  check(
+    '预置模型目录携带最大输出 / 思考档位 / 输入输出能力 / 功能标签',
+    catalogRes.status === 200 &&
+      Boolean(presetModel?.maxOutputTokens) &&
+      presetModel?.inputModalities?.includes('text') &&
+      presetModel?.outputModalities?.includes('text') &&
+      Boolean(presetModel?.reasoning?.supportedEfforts?.length) &&
+      (presetModel?.capabilities || []).length > 0 &&
+      Boolean(anthropicPreset?.suggestedModels?.some((m) => m.maxOutputTokens > 0 && m.reasoning?.supportedEfforts?.length)),
+    JSON.stringify({ preset: presetModel && { id: presetModel.id, max: presetModel.maxOutputTokens, input: presetModel.inputModalities, efforts: presetModel.reasoning?.supportedEfforts } }).slice(0, 300)
+  )
+
   // --- OpenAI-compatible custom provider ---
   const openaiRes = await api('POST', '/api/providers', {
     name: `Smoke OpenAI ${SUFFIX}`,
@@ -699,6 +734,16 @@ async function testProviders(mockUrl) {
 
   const fetchRes = await api('POST', `/api/providers/${openaiProvider.id}/fetch-models`, {})
   check('POST /providers/:id/fetch-models 拉取上游模型列表', fetchRes.status === 200 && fetchRes.json?.models?.some((m) => m.id === 'mock-reasoner'), JSON.stringify(fetchRes.json).slice(0, 200))
+  const fetchedMeta = (fetchRes.json?.models || []).find((m) => m.id === 'mock-chat-2')
+  check(
+    '从上游 /models 解析模型元数据（上下文 / 最大输出 / 输入输出能力 / 功能标签）',
+    fetchedMeta?.contextWindow === 64000 &&
+      fetchedMeta?.maxOutputTokens === 4096 &&
+      fetchedMeta?.inputModalities?.join(',') === 'text,image' &&
+      fetchedMeta?.outputModalities?.join(',') === 'text' &&
+      ['function-call', 'reasoning', 'structured-output'].every((cap) => fetchedMeta?.capabilities?.includes(cap)),
+    JSON.stringify(fetchedMeta).slice(0, 320)
+  )
 
   const addModels = await api('POST', `/api/providers/${openaiProvider.id}/models`, {
     models: [
@@ -712,8 +757,90 @@ async function testProviders(mockUrl) {
   const addSingle = await api('POST', `/api/providers/${openaiProvider.id}/models`, { id: 'single-model', source: 'manual' })
   check('POST /providers/:id/models 支持单个模型添加', addSingle.status === 200 && addSingle.json?.provider?.models?.some((m) => m.id === 'single-model'))
 
+  const addMeta = await api('POST', `/api/providers/${openaiProvider.id}/models`, {
+    id: 'meta-model',
+    name: 'Meta Model',
+    source: 'manual',
+    maxOutputTokens: 8192,
+    inputModalities: ['text'],
+    outputModalities: ['text'],
+    capabilities: ['reasoning'],
+    reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'low' }
+  })
+  const addMetaModel = addMeta.json?.provider?.models?.find((m) => m.id === 'meta-model')
+  check(
+    'POST /providers/:id/models 保留手动添加的模型元数据',
+    addMeta.status === 200 &&
+      addMetaModel?.maxOutputTokens === 8192 &&
+      addMetaModel?.inputModalities?.join(',') === 'text' &&
+      addMetaModel?.outputModalities?.join(',') === 'text' &&
+      addMetaModel?.capabilities?.join(',') === 'reasoning' &&
+      addMetaModel?.reasoning?.defaultEffort === 'low',
+    JSON.stringify(addMetaModel).slice(0, 300)
+  )
+  await api('DELETE', `/api/providers/${openaiProvider.id}/models?modelId=meta-model`)
+
   const disableModel = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'extra-model', enabled: false })
   check('PATCH /providers/:id/models 停用模型', disableModel.status === 200 && disableModel.json?.provider?.models?.find((m) => m.id === 'extra-model')?.enabled === false)
+
+  const metaPatch = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, {
+    modelId: 'single-model',
+    name: '单模型 显示名',
+    contextWindow: 128000,
+    maxOutputTokens: 32000,
+    capabilities: ['function-call', 'reasoning'],
+    inputModalities: ['text', 'image'],
+    outputModalities: ['text'],
+    reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'high', thinkingTokenLimits: { min: 1024, max: 32000 } }
+  })
+  const metaModel = metaPatch.json?.provider?.models?.find((m) => m.id === 'single-model')
+  check(
+    'PATCH /providers/:id/models 编辑模型元数据（最大输出 / 思考档位 / 输入输出能力 / 功能标签）并标记手动字段',
+    metaPatch.status === 200 &&
+      metaModel?.name === '单模型 显示名' &&
+      metaModel?.contextWindow === 128000 &&
+      metaModel?.maxOutputTokens === 32000 &&
+      metaModel?.inputModalities?.join(',') === 'text,image' &&
+      metaModel?.outputModalities?.join(',') === 'text' &&
+      metaModel?.capabilities?.join(',') === 'function-call,reasoning' &&
+      metaModel?.reasoning?.supportedEfforts?.join(',') === 'low,high' &&
+      metaModel?.reasoning?.defaultEffort === 'high' &&
+      metaModel?.reasoning?.thinkingTokenLimits?.min === 1024 &&
+      metaModel?.reasoning?.thinkingTokenLimits?.max === 32000 &&
+      ['name', 'contextWindow', 'maxOutputTokens', 'capabilities', 'inputModalities', 'outputModalities', 'reasoning'].every((field) => metaModel?.manualFields?.includes(field)),
+    JSON.stringify(metaModel).slice(0, 420)
+  )
+  const metaInvalid = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'single-model', maxOutputTokens: -5 })
+  const metaInvalidModality = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'single-model', inputModalities: ['hologram'] })
+  const metaInvalidEffort = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, {
+    modelId: 'single-model',
+    reasoning: { supportedEfforts: ['low'], defaultEffort: 'high' }
+  })
+  check(
+    'PATCH /providers/:id/models 拒绝非法元数据（负最大输出 / 未知模态 / 默认档位不在可选档位）',
+    metaInvalid.status === 400 &&
+      metaInvalid.json?.error === 'invalid_input' &&
+      metaInvalidModality.status === 400 &&
+      metaInvalidModality.json?.error === 'invalid_input' &&
+      metaInvalidEffort.status === 400 &&
+      metaInvalidEffort.json?.error === 'invalid_input',
+    JSON.stringify({ maxOutput: metaInvalid.status, modality: metaInvalidModality.status, effort: metaInvalidEffort.status }).slice(0, 180)
+  )
+  const metaRestore = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'single-model', restoreAuto: true })
+  const restoredModel = metaRestore.json?.provider?.models?.find((m) => m.id === 'single-model')
+  check(
+    '恢复自动值清空手动元数据并还原显示名称',
+    metaRestore.status === 200 &&
+      restoredModel?.name === 'single-model' &&
+      restoredModel?.maxOutputTokens === undefined &&
+      restoredModel?.contextWindow === undefined &&
+      restoredModel?.reasoning === undefined &&
+      restoredModel?.inputModalities === undefined &&
+      restoredModel?.outputModalities === undefined &&
+      restoredModel?.capabilities === undefined &&
+      restoredModel?.manualFields === undefined,
+    JSON.stringify(restoredModel).slice(0, 280)
+  )
 
   const removeModel = await api('DELETE', `/api/providers/${openaiProvider.id}/models?modelId=single-model`)
   check('DELETE /providers/:id/models 删除模型', removeModel.status === 200 && !removeModel.json?.provider?.models?.some((m) => m.id === 'single-model'))
@@ -748,6 +875,15 @@ async function testProviders(mockUrl) {
   check('创建 Gemini 协议提供商', geminiRes.status === 201 && geminiProvider?.protocol === 'gemini')
   const geminiFetch = await api('POST', `/api/providers/${geminiProvider.id}/fetch-models`, {})
   check('Gemini fetch-models 适配 /v1beta/models 并过滤非对话模型', geminiFetch.status === 200 && geminiFetch.json?.models?.length === 1 && geminiFetch.json?.models?.[0]?.id === 'gemini-mock', JSON.stringify(geminiFetch.json).slice(0, 200))
+  const geminiFetched = geminiFetch.json?.models?.[0]
+  check(
+    'Gemini fetch-models 解析上下文 / 最大输出与思考标记',
+    geminiFetched?.contextWindow === 1048576 &&
+      geminiFetched?.maxOutputTokens === 8192 &&
+      geminiFetched?.reasoning !== undefined &&
+      geminiFetched?.capabilities?.includes('reasoning'),
+    JSON.stringify(geminiFetched).slice(0, 240)
+  )
 
   // --- Failure cases ---
   const badKeyRes = await api('POST', '/api/providers', { name: 'Bad', protocol: 'openai', baseUrl: `${mockUrl}/v1`, apiKey: 'wrong-key', models: [{ id: 'mock-chat' }] })
@@ -1135,6 +1271,154 @@ async function testGateway(mockUrl, providers) {
   const playStream = await api('POST', '/api/gateway/chat', { model: 'mock-chat', messages: [{ role: 'user', content: 'p' }], stream: true })
   const playParsed = collectOpenAIStream(playStream.text)
   check('Playground 流式可用', playStream.status === 200 && playParsed.content === 'Mock 流式回复' && playParsed.sawDone)
+
+  // ---- Default max_tokens fill-in from model metadata ----
+  section('API 网关 · 未传 max_tokens 时自动填入模型最大输出')
+  const patchModelMeta = (providerId, modelId, payload) => api('PATCH', `/api/providers/${providerId}/models`, { modelId, ...payload })
+  await patchModelMeta(openaiProvider.id, 'mock-chat', { maxOutputTokens: 12345 })
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: 4321 })
+  await patchModelMeta(geminiProvider.id, 'gemini-mock', { maxOutputTokens: 6000 })
+
+  mockUpstreamCalls.length = 0
+  const auto1 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '自动补全' }] }, auth)
+  const autoCall1 = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '客户端未传 max_tokens 时自动填入模型最大输出（OpenAI 兼容上游）',
+    auto1.status === 200 && autoCall1?.maxTokens === 12345 && autoCall1?.maxCompletionTokens === undefined,
+    JSON.stringify(autoCall1).slice(0, 200)
+  )
+
+  const auto2 = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '客户端值' }], max_tokens: 77 }, auth)
+  const autoCall2 = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  const autoBig = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: '客户端超大值' }], max_tokens: 999999 }, auth)
+  const autoCallBig = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  const autoCompletion = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: 'max_completion_tokens' }], max_completion_tokens: 55 }, auth)
+  const autoCallCompletion = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '客户端传入 max_tokens / max_completion_tokens 时原样使用（不截断、不补 max_tokens）',
+    auto2.status === 200 &&
+      autoCall2?.maxTokens === 77 &&
+      autoBig.status === 200 &&
+      autoCallBig?.maxTokens === 999999 &&
+      autoCompletion.status === 200 &&
+      autoCallCompletion?.maxCompletionTokens === 55 &&
+      autoCallCompletion?.maxTokens === undefined,
+    JSON.stringify({ small: autoCall2?.maxTokens, big: autoCallBig?.maxTokens, completion: autoCallCompletion && { max: autoCallCompletion.maxTokens, maxCompletion: autoCallCompletion.maxCompletionTokens } }).slice(0, 260)
+  )
+
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: null })
+  mockUpstreamCalls.length = 0
+  const autoNoMeta = await api('POST', '/v1/chat/completions', { model: 'mock-reasoner', messages: [{ role: 'user', content: '无元数据' }] }, auth)
+  const autoCallNoMeta = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '模型没有最大输出元数据时 OpenAI 兼容上游不带 max_tokens',
+    autoNoMeta.status === 200 && autoCallNoMeta?.maxTokens === undefined && autoCallNoMeta?.maxCompletionTokens === undefined,
+    JSON.stringify(autoCallNoMeta).slice(0, 200)
+  )
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: 4321 })
+
+  mockGeminiCalls.length = 0
+  const autoGemini = await api('POST', '/v1/chat/completions', { model: 'gemini-mock', messages: [{ role: 'user', content: 'Gemini 自动补全' }] }, auth)
+  const autoCallGemini = mockGeminiCalls[mockGeminiCalls.length - 1]
+  check(
+    'Gemini 上游未传 max_tokens 时填入 generationConfig.maxOutputTokens',
+    autoGemini.status === 200 && autoCallGemini?.maxOutputTokens === 6000,
+    JSON.stringify(autoCallGemini).slice(0, 200)
+  )
+
+  const msgAuth = { ...auth, 'anthropic-version': '2023-06-01' }
+  mockAnthropicCalls.length = 0
+  const autoMsgDefault = await api('POST', '/v1/messages', { model: 'claude-mock', messages: [{ role: 'user', content: 'Anthropic 默认' }] }, msgAuth)
+  const autoMsgCall1 = mockAnthropicCalls[0]
+  check(
+    '/v1/messages 未传 max_tokens 且模型无最大输出时回退 4096（Anthropic 上游）',
+    autoMsgDefault.status === 200 && autoMsgCall1?.maxTokens === 4096,
+    JSON.stringify(autoMsgCall1).slice(0, 200)
+  )
+
+  await patchModelMeta(anthropicProvider.id, 'claude-mock', { maxOutputTokens: 2048 })
+  mockAnthropicCalls.length = 0
+  const autoMsg2 = await api('POST', '/v1/messages', { model: 'claude-mock', messages: [{ role: 'user', content: 'Anthropic 元数据' }] }, msgAuth)
+  const autoMsgCall2 = mockAnthropicCalls[0]
+  const autoMsg3 = await api('POST', '/v1/messages', { model: 'claude-mock', max_tokens: 64, messages: [{ role: 'user', content: 'Anthropic 客户端值' }] }, msgAuth)
+  const autoMsgCall3 = mockAnthropicCalls[1]
+  check(
+    '/v1/messages 未传 max_tokens 时填入模型最大输出，客户端传入时原样使用（含转发到 Anthropic 上游）',
+    autoMsg2.status === 200 && autoMsgCall2?.maxTokens === 2048 && autoMsg3.status === 200 && autoMsgCall3?.maxTokens === 64,
+    JSON.stringify({ auto: autoMsgCall2?.maxTokens, client: autoMsgCall3?.maxTokens }).slice(0, 160)
+  )
+
+  mockUpstreamCalls.length = 0
+  const autoResp = await api('POST', '/v1/responses', { model: 'mock-chat', input: 'Responses 自动补全' }, auth)
+  const autoCallResp = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  const autoResp2 = await api('POST', '/v1/responses', { model: 'mock-chat', input: 'Responses 客户端值', max_output_tokens: 64 }, auth)
+  const autoCallResp2 = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '/v1/responses 未传 max_output_tokens 时填入模型最大输出，传入时原样使用',
+    autoResp.status === 200 && autoCallResp?.maxTokens === 12345 && autoResp2.status === 200 && autoCallResp2?.maxTokens === 64,
+    JSON.stringify({ auto: autoCallResp?.maxTokens, client: autoCallResp2?.maxTokens }).slice(0, 160)
+  )
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: null })
+  mockUpstreamCalls.length = 0
+  const autoRespFallback = await api('POST', '/v1/responses', { model: 'mock-reasoner', input: 'Responses 回退默认值' }, auth)
+  const autoCallRespFallback = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '/v1/responses 未传上限且模型无最大输出时回退 4096',
+    autoRespFallback.status === 200 && autoCallRespFallback?.maxTokens === 4096,
+    JSON.stringify(autoCallRespFallback).slice(0, 200)
+  )
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: 4321 })
+
+  mockUpstreamCalls.length = 0
+  const autoPlay = await api('POST', '/api/gateway/chat', { model: 'mock-chat', messages: [{ role: 'user', content: 'Playground 自动补全' }] })
+  const autoCallPlay = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check('Playground（/api/gateway/chat）未传 max_tokens 时同样自动补全', autoPlay.status === 200 && autoCallPlay?.maxTokens === 12345, JSON.stringify(autoCallPlay).slice(0, 200))
+
+  const autoGroupRes = await api('POST', '/api/model-groups', {
+    name: 'autofill-group',
+    strategy: 'priority',
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [{ model: `${openaiProvider.id}:mock-reasoner`, priority: 1, weight: 1 }]
+  })
+  const autoGroupId = autoGroupRes.json?.groups?.find((g) => g.name === 'autofill-group')?.id
+  if (autoGroupId) created.modelGroups.push(autoGroupId)
+  mockUpstreamCalls.length = 0
+  const autoGroupChat = await api('POST', '/v1/chat/completions', { model: 'autofill-group', messages: [{ role: 'user', content: '模型组自动补全' }] }, auth)
+  const autoCallGroup = mockUpstreamCalls[mockUpstreamCalls.length - 1]
+  check(
+    '模型组按实际命中成员的最大输出自动补全',
+    autoGroupRes.status === 201 && Boolean(autoGroupId) && autoGroupChat.status === 200 && autoCallGroup?.model === 'mock-reasoner' && autoCallGroup?.maxTokens === 4321,
+    JSON.stringify(autoCallGroup).slice(0, 220)
+  )
+  if (autoGroupId) {
+    await api('DELETE', `/api/model-groups/${autoGroupId}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== autoGroupId)
+  }
+
+  await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: true, fallbackModels: ['gemini-mock'] })
+  mockUpstreamCalls.length = 0
+  mockGeminiCalls.length = 0
+  const autoFallback = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [{ role: 'user', content: 'trigger-500 自动补全回退' }] }, auth)
+  const autoFallbackCalls = mockUpstreamCalls.slice(-2)
+  const autoFallbackGemini = mockGeminiCalls[mockGeminiCalls.length - 1]
+  check(
+    '回退时主模型与回退模型各自按自身最大输出补全',
+    autoFallback.status === 200 &&
+      autoFallbackCalls.length === 1 &&
+      autoFallbackCalls[0]?.model === 'mock-chat' &&
+      autoFallbackCalls[0]?.maxTokens === 12345 &&
+      autoFallbackGemini?.model === 'gemini-mock' &&
+      autoFallbackGemini?.maxOutputTokens === 6000,
+    JSON.stringify({ openai: autoFallbackCalls, gemini: autoFallbackGemini }).slice(0, 300)
+  )
+  await api('PATCH', '/api/routing', { retries: 0, fallbackEnabled: false, fallbackModels: [] })
+
+  // Clear the temporary metadata overrides so later sections keep their original defaults.
+  await patchModelMeta(openaiProvider.id, 'mock-chat', { maxOutputTokens: null })
+  await patchModelMeta(openaiProvider.id, 'mock-reasoner', { maxOutputTokens: null })
+  await patchModelMeta(geminiProvider.id, 'gemini-mock', { maxOutputTokens: null })
+  await patchModelMeta(anthropicProvider.id, 'claude-mock', { maxOutputTokens: null })
 
   return { key, keyInfo }
 }
@@ -3960,7 +4244,7 @@ function mockCherryCloud() {
       state.lastReplayMatched = replayMatched
       const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === 'user')
       const userText = typeof lastUser?.content === 'string' ? lastUser.content : ''
-      state.chatCalls.push({ model: body.model, stream: Boolean(body.stream), idempotencyKey, replayMatched, userText })
+      state.chatCalls.push({ model: body.model, stream: Boolean(body.stream), idempotencyKey, replayMatched, userText, maxTokens: body.max_tokens })
       if (!idempotencyKey) return send(400, { error: { message: 'Idempotency-Key required' } })
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
@@ -4080,6 +4364,16 @@ async function testCherryCloud(gatewayKey, cloud) {
       !modelIds.includes('claude-anthropic-endpoint'),
     JSON.stringify({ phase: st1.json?.phase, modelIds, plan: st1.json?.plan, error: st1.json?.lastError }).slice(0, 400)
   )
+  const syncedFlash = (st1.json?.models || []).find((m) => m.id === 'deepseek-v4.1-flash-1214')
+  check(
+    'Cherry Plus 同步保留上下文 / 最大输出 / 功能标签元数据',
+    syncedFlash?.contextWindow === 1000000 &&
+      syncedFlash?.maxOutputTokens === 393216 &&
+      syncedFlash?.capabilities?.includes('reasoning') &&
+      syncedFlash?.capabilities?.includes('image-recognition') &&
+      syncedFlash?.manualFields === undefined,
+    JSON.stringify(syncedFlash).slice(0, 300)
+  )
   check(
     '账号与模型目录请求通过 Bearer + Ed25519 设备签名校验',
     state.verifyErrors.length === 0 && state.counters.account >= 1 && state.counters.catalog >= 1,
@@ -4134,6 +4428,11 @@ async function testCherryCloud(gatewayKey, cloud) {
       Boolean(lastCall1?.idempotencyKey),
     JSON.stringify({ status: chat1.status, content: chat1.json?.choices?.[0]?.message?.content, call: lastCall1 }).slice(0, 360)
   )
+  check(
+    'Cherry Plus 上游未传 max_tokens 时自动填入账号目录的最大输出',
+    chat1.status === 200 && lastCall1?.maxTokens === 393216,
+    JSON.stringify({ maxTokens: lastCall1?.maxTokens }).slice(0, 120)
+  )
 
   const chatStream = await api('POST', '/v1/chat/completions', { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: '流式测试' }] }, { Authorization: `Bearer ${gatewayKey}` })
   const lastCallStream = state.chatCalls[state.chatCalls.length - 1]
@@ -4178,6 +4477,30 @@ async function testCherryCloud(gatewayKey, cloud) {
     JSON.stringify({ status: chatQuota.status, body: chatQuota.json }).slice(0, 340)
   )
 
+  const cloudMetaPatch = await api('PATCH', '/api/providers/cherryai-subscription/models', {
+    modelId: 'deepseek-v4.1-flash-1214',
+    name: '手动 名称 Flash',
+    maxOutputTokens: 50000,
+    inputModalities: ['text', 'image'],
+    outputModalities: ['text'],
+    capabilities: ['function-call', 'reasoning'],
+    reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'high' }
+  })
+  const cloudPatched = cloudMetaPatch.json?.model
+  check(
+    'PATCH /api/providers/cherryai-subscription/models 编辑 Cherry Plus 模型元数据并标记手动字段',
+    cloudMetaPatch.status === 200 &&
+      cloudPatched?.name === '手动 名称 Flash' &&
+      cloudPatched?.maxOutputTokens === 50000 &&
+      cloudPatched?.inputModalities?.join(',') === 'text,image' &&
+      cloudPatched?.outputModalities?.join(',') === 'text' &&
+      cloudPatched?.capabilities?.join(',') === 'function-call,reasoning' &&
+      cloudPatched?.reasoning?.defaultEffort === 'high' &&
+      ['name', 'maxOutputTokens', 'capabilities', 'inputModalities', 'outputModalities', 'reasoning'].every((field) => cloudPatched?.manualFields?.includes(field)) &&
+      !cloudPatched?.manualFields?.includes('contextWindow'),
+    JSON.stringify(cloudPatched).slice(0, 360)
+  )
+
   const manualRefresh = await api('POST', '/api/cherry-cloud/refresh', {})
   check(
     'POST /api/cherry-cloud/refresh 刷新登录并同步模型与额度',
@@ -4189,6 +4512,36 @@ async function testCherryCloud(gatewayKey, cloud) {
       Boolean(manualRefresh.json?.quotaUpdatedAt) &&
       state.verifyErrors.length === 0,
     JSON.stringify({ status: manualRefresh.status, models: manualRefresh.json?.models?.length, pools: manualRefresh.json?.quotaPools?.length, error: manualRefresh.json?.lastError }).slice(0, 280)
+  )
+  const syncedAfterManual = (manualRefresh.json?.models || []).find((m) => m.id === 'deepseek-v4.1-flash-1214')
+  const qwenAfterManual = (manualRefresh.json?.models || []).find((m) => m.id === 'qwen3.8-flash')
+  check(
+    'Cherry Plus 重新同步后保留手动值，未手动字段继续跟随账号目录',
+    syncedAfterManual?.name === '手动 名称 Flash' &&
+      syncedAfterManual?.maxOutputTokens === 50000 &&
+      syncedAfterManual?.inputModalities?.join(',') === 'text,image' &&
+      syncedAfterManual?.capabilities?.join(',') === 'function-call,reasoning' &&
+      syncedAfterManual?.reasoning?.defaultEffort === 'high' &&
+      syncedAfterManual?.contextWindow === 1000000 &&
+      qwenAfterManual?.maxOutputTokens === 128000 &&
+      qwenAfterManual?.manualFields === undefined,
+    JSON.stringify({
+      flash: syncedAfterManual && { name: syncedAfterManual.name, max: syncedAfterManual.maxOutputTokens, ctx: syncedAfterManual.contextWindow, manual: syncedAfterManual.manualFields },
+      qwen: qwenAfterManual && { max: qwenAfterManual.maxOutputTokens }
+    }).slice(0, 380)
+  )
+  const cloudRestore = await api('PATCH', '/api/providers/cherryai-subscription/models', { modelId: 'deepseek-v4.1-flash-1214', restoreAuto: true })
+  const cloudRestored = cloudRestore.json?.model
+  check(
+    '恢复自动值重新同步 Cherry Plus 模型并清除手动覆盖',
+    cloudRestore.status === 200 &&
+      cloudRestored?.name === 'DeepSeek V4.1 Flash 1214' &&
+      cloudRestored?.maxOutputTokens === 393216 &&
+      cloudRestored?.capabilities?.join(',') === 'function-call,reasoning,image-recognition' &&
+      cloudRestored?.inputModalities === undefined &&
+      cloudRestored?.reasoning === undefined &&
+      cloudRestored?.manualFields === undefined,
+    JSON.stringify(cloudRestored).slice(0, 320)
   )
 
   const disabled = await api('PATCH', '/api/cherry-cloud', { enabled: false })

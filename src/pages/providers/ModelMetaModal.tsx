@@ -1,0 +1,419 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { CircleAlert, Pencil, RotateCcw } from 'lucide-react'
+import type { ModelConfig, ModelMetadataInput, ModelReasoning, ProviderConfig } from '../../../shared/types'
+import { api, errorMessage } from '../../api'
+import { cn } from '../../utils'
+import {
+  INPUT_MODALITY_OPTIONS,
+  MANUAL_FIELD_LABELS,
+  MODEL_CAPABILITY_OPTIONS,
+  OUTPUT_MODALITY_OPTIONS,
+  REASONING_EFFORT_OPTIONS,
+  capabilityLabel,
+  inputModalityLabel,
+  outputModalityLabel,
+  reasoningEffortLabel
+} from '../../modelMeta'
+import { Button, Field, Input, Modal, Notice, Select, Switch, useToast } from '../../components/ui'
+
+export interface ModelMetaSaveResult {
+  provider: ProviderConfig | null
+  model: ModelConfig | null
+}
+
+interface ModelMetaModalProps {
+  providerId: string
+  /** Model being edited; null keeps the dialog closed. */
+  model: ModelConfig | null
+  /** Cherry Cloud models: manual fields survive re-sync and restore triggers a sync. */
+  isCloud?: boolean
+  onClose: () => void
+  onSaved: (result: ModelMetaSaveResult, message: string) => void
+}
+
+function parseOptionalPositive(raw: string): number | null | 'invalid' {
+  const text = raw.trim()
+  if (!text) return null
+  const n = Number(text)
+  if (!Number.isFinite(n) || n <= 0) return 'invalid'
+  return Math.floor(n)
+}
+
+function parseOptionalNonNegative(raw: string): number | null | 'invalid' {
+  const text = raw.trim()
+  if (!text) return null
+  const n = Number(text)
+  if (!Number.isFinite(n) || n < 0) return 'invalid'
+  return Math.floor(n)
+}
+
+function sameSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  const left = [...a].sort()
+  const right = [...b].sort()
+  return left.every((item, index) => item === right[index])
+}
+
+function reasoningShape(reasoning?: ModelReasoning | null) {
+  if (!reasoning) return null
+  return {
+    supportedEfforts: reasoning.supportedEfforts && reasoning.supportedEfforts.length > 0 ? [...reasoning.supportedEfforts].sort().join(',') : '',
+    defaultEffort: reasoning.defaultEffort || '',
+    min: reasoning.thinkingTokenLimits?.min ?? null,
+    max: reasoning.thinkingTokenLimits?.max ?? null
+  }
+}
+
+function sameReasoning(a?: ModelReasoning | null, b?: ModelReasoning | null): boolean {
+  const left = reasoningShape(a)
+  const right = reasoningShape(b)
+  if (!left || !right) return left === right
+  return left.supportedEfforts === right.supportedEfforts && left.defaultEffort === right.defaultEffort && left.min === right.min && left.max === right.max
+}
+
+function ChipGroup({
+  options,
+  labels,
+  selected,
+  onToggle,
+  ariaLabel
+}: {
+  options: string[]
+  labels: (value: string) => string
+  selected: string[]
+  onToggle: (value: string) => void
+  ariaLabel: string
+}) {
+  return (
+    <div className="flex flex-wrap gap-1.5" role="group" aria-label={ariaLabel}>
+      {options.map((option) => {
+        const active = selected.includes(option)
+        return (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onToggle(option)}
+            className={cn(
+              'rounded-full border px-2.5 py-1 text-[12px] leading-4 transition-colors',
+              active ? 'border-brand/40 bg-brand-soft font-medium text-brand' : 'border-line bg-surface-2 text-ink-2 hover:border-line-strong hover:text-ink'
+            )}
+          >
+            {labels(option)}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * Edit descriptive model metadata shared by normal providers and the Cherry Cloud account:
+ * display name, context window, max output tokens, input / output modalities, capability tags
+ * and reasoning levels. Only changed fields are sent so untouched fields stay auto-managed.
+ */
+export function ModelMetaModal({ providerId, model, isCloud = false, onClose, onSaved }: ModelMetaModalProps) {
+  const { toast } = useToast()
+  const [name, setName] = useState('')
+  const [contextWindow, setContextWindow] = useState('')
+  const [maxOutputTokens, setMaxOutputTokens] = useState('')
+  const [capabilities, setCapabilities] = useState<string[]>([])
+  const [inputModalities, setInputModalities] = useState<string[]>([])
+  const [outputModalities, setOutputModalities] = useState<string[]>([])
+  const [reasoningOn, setReasoningOn] = useState(false)
+  const [efforts, setEfforts] = useState<string[]>([])
+  const [defaultEffort, setDefaultEffort] = useState('')
+  const [budgetMin, setBudgetMin] = useState('')
+  const [budgetMax, setBudgetMax] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [restoring, setRestoring] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!model) return
+    setName(model.name)
+    setContextWindow(model.contextWindow ? String(model.contextWindow) : '')
+    setMaxOutputTokens(model.maxOutputTokens ? String(model.maxOutputTokens) : '')
+    setCapabilities([...(model.capabilities || [])])
+    setInputModalities([...(model.inputModalities || [])])
+    setOutputModalities([...(model.outputModalities || [])])
+    setReasoningOn(Boolean(model.reasoning))
+    setEfforts([...(model.reasoning?.supportedEfforts || [])])
+    setDefaultEffort(model.reasoning?.defaultEffort || '')
+    setBudgetMin(model.reasoning?.thinkingTokenLimits?.min !== undefined ? String(model.reasoning.thinkingTokenLimits.min) : '')
+    setBudgetMax(model.reasoning?.thinkingTokenLimits?.max !== undefined ? String(model.reasoning.thinkingTokenLimits.max) : '')
+    setError('')
+    setSaving(false)
+    setRestoring(false)
+  }, [model])
+
+  const capabilityOptions = useMemo(
+    () => Array.from(new Set([...MODEL_CAPABILITY_OPTIONS, ...(model?.capabilities || [])])),
+    [model]
+  )
+  const effortOptions = useMemo(
+    () => Array.from(new Set([...REASONING_EFFORT_OPTIONS, ...(model?.reasoning?.supportedEfforts || [])])),
+    [model]
+  )
+  const orderedEfforts = useMemo(() => effortOptions.filter((effort) => efforts.includes(effort)), [effortOptions, efforts])
+
+  const toggle = (list: string[], value: string, setter: (next: string[]) => void) => {
+    setter(list.includes(value) ? list.filter((item) => item !== value) : [...list, value])
+  }
+
+  const toggleEffort = (value: string) => {
+    const next = efforts.includes(value) ? efforts.filter((item) => item !== value) : [...efforts, value]
+    setEfforts(next)
+    if (defaultEffort && !next.includes(defaultEffort)) setDefaultEffort('')
+  }
+
+  const submit = async (event?: FormEvent) => {
+    event?.preventDefault()
+    if (!model || saving || restoring) return
+    const trimmedName = name.trim() || model.id
+    const nextContext = parseOptionalPositive(contextWindow)
+    const nextMaxOutput = parseOptionalPositive(maxOutputTokens)
+    if (nextContext === 'invalid') {
+      setError('上下文窗口需为正整数（Token 数），留空表示未知')
+      return
+    }
+    if (nextMaxOutput === 'invalid') {
+      setError('最大输出需为正整数（Token 数），留空表示不自动填入')
+      return
+    }
+    const nextMin = reasoningOn ? parseOptionalNonNegative(budgetMin) : null
+    const nextMax = reasoningOn ? parseOptionalPositive(budgetMax) : null
+    if (nextMin === 'invalid' || nextMax === 'invalid') {
+      setError('思考预算需为数字：下限可为 0，上限须为正整数，留空表示不限制')
+      return
+    }
+    if (nextMin !== null && nextMax !== null && nextMin > nextMax) {
+      setError('思考预算下限不能大于上限')
+      return
+    }
+    const nextReasoning: ModelReasoning | null = reasoningOn
+      ? {
+          ...(orderedEfforts.length > 0 ? { supportedEfforts: orderedEfforts } : {}),
+          ...(defaultEffort && orderedEfforts.includes(defaultEffort) ? { defaultEffort } : {}),
+          ...(nextMin !== null || nextMax !== null
+            ? { thinkingTokenLimits: { ...(nextMin !== null ? { min: nextMin } : {}), ...(nextMax !== null ? { max: nextMax } : {}) } }
+            : {})
+        }
+      : null
+
+    const selectedCapabilities = capabilityOptions.filter((item) => capabilities.includes(item))
+    const selectedInputs = INPUT_MODALITY_OPTIONS.filter((item) => inputModalities.includes(item))
+    const selectedOutputs = OUTPUT_MODALITY_OPTIONS.filter((item) => outputModalities.includes(item))
+
+    const payload: { modelId: string; name?: string } & ModelMetadataInput = { modelId: model.id }
+    if (trimmedName !== model.name) payload.name = trimmedName
+    if ((model.contextWindow ?? null) !== nextContext) payload.contextWindow = nextContext
+    if ((model.maxOutputTokens ?? null) !== nextMaxOutput) payload.maxOutputTokens = nextMaxOutput
+    if (!sameSet(model.capabilities || [], selectedCapabilities)) payload.capabilities = selectedCapabilities.length > 0 ? selectedCapabilities : null
+    if (!sameSet(model.inputModalities || [], selectedInputs)) payload.inputModalities = selectedInputs.length > 0 ? selectedInputs : null
+    if (!sameSet(model.outputModalities || [], selectedOutputs)) payload.outputModalities = selectedOutputs.length > 0 ? selectedOutputs : null
+    if (!sameReasoning(model.reasoning, nextReasoning)) payload.reasoning = nextReasoning
+
+    if (Object.keys(payload).length === 1) {
+      onClose()
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const res = await api.updateModel(providerId, payload)
+      onSaved({ provider: res.provider ?? null, model: res.model ?? null }, `模型「${trimmedName}」信息已更新`)
+    } catch (err) {
+      const message = errorMessage(err)
+      setError(message)
+      toast(message, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const restore = async () => {
+    if (!model || saving || restoring) return
+    setRestoring(true)
+    setError('')
+    try {
+      const res = await api.updateModel(providerId, { modelId: model.id, restoreAuto: true })
+      onSaved({ provider: res.provider ?? null, model: res.model ?? null }, isCloud ? `模型「${model.id}」已重新同步，恢复为账号返回的值` : `模型「${model.id}」已恢复自动获取的值`)
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setRestoring(false)
+    }
+  }
+
+  const manualFields = model?.manualFields || []
+
+  return (
+    <Modal
+      open={Boolean(model)}
+      onClose={() => {
+        if (!saving && !restoring) onClose()
+      }}
+      size="lg"
+      title="编辑模型信息"
+      description="最大输出、思考能力与输入 / 输出能力仅用于展示与编辑，不会校验或改写下发的请求；客户端未传 max_tokens 时，网关会用这里填写的最大输出自动补全。"
+      icon={
+        <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
+          <Pencil className="h-4 w-4" />
+        </span>
+      }
+      footer={
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void restore()}
+            loading={restoring}
+            disabled={saving || restoring || !model}
+            icon={<RotateCcw className="h-3.5 w-3.5" />}
+            className="mr-auto"
+          >
+            {isCloud ? '恢复自动值（重新同步）' : '恢复自动值'}
+          </Button>
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={saving || restoring}>
+            取消
+          </Button>
+          <Button type="submit" form="model-meta-form" variant="primary" size="sm" loading={saving} disabled={restoring || !model}>
+            保存修改
+          </Button>
+        </>
+      }
+    >
+      {model && (
+        <form id="model-meta-form" onSubmit={submit} className="space-y-4">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5 text-[12px] text-ink-2">
+            <span>
+              模型 ID：<code className="font-mono text-ink">{model.id}</code>
+            </span>
+            {isCloud && manualFields.length > 0 && (
+              <span className="text-warn">已手动覆盖：{manualFields.map((field) => MANUAL_FIELD_LABELS[field] || field).join('、')}（Cherry Plus 同步时保留）</span>
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="显示名称" htmlFor="mm-name" className="sm:col-span-2" hint="仅用于界面展示，留空则使用模型 ID。">
+              <Input id="mm-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={model.id} maxLength={200} />
+            </Field>
+            <Field label="上下文窗口（Token）" htmlFor="mm-context" hint="留空表示未知。">
+              <Input
+                id="mm-context"
+                inputMode="numeric"
+                value={contextWindow}
+                onChange={(event) => setContextWindow(event.target.value)}
+                placeholder="例如 128000"
+              />
+            </Field>
+            <Field label="最大输出（Token）" htmlFor="mm-maxout" hint="客户端未传 max_tokens 时网关自动填入该值；留空表示不自动填入。">
+              <Input
+                id="mm-maxout"
+                inputMode="numeric"
+                value={maxOutputTokens}
+                onChange={(event) => setMaxOutputTokens(event.target.value)}
+                placeholder="例如 64000"
+              />
+            </Field>
+          </div>
+
+          <Field label="输入能力" hint="模型接受的输入类型（仅展示与编辑，不做请求校验）。">
+            <ChipGroup
+              ariaLabel="输入能力"
+              options={INPUT_MODALITY_OPTIONS}
+              labels={inputModalityLabel}
+              selected={inputModalities}
+              onToggle={(value) => toggle(inputModalities, value, setInputModalities)}
+            />
+          </Field>
+          <Field label="输出能力" hint="模型可以产出的内容类型。">
+            <ChipGroup
+              ariaLabel="输出能力"
+              options={OUTPUT_MODALITY_OPTIONS}
+              labels={outputModalityLabel}
+              selected={outputModalities}
+              onToggle={(value) => toggle(outputModalities, value, setOutputModalities)}
+            />
+          </Field>
+          <Field label="功能标签" hint="如工具调用、推理、图像理解等；目录或账号返回的未知标签会保留为选项。">
+            <ChipGroup
+              ariaLabel="功能标签"
+              options={capabilityOptions}
+              labels={capabilityLabel}
+              selected={capabilities}
+              onToggle={(value) => toggle(capabilities, value, setCapabilities)}
+            />
+          </Field>
+
+          <div className="rounded-xl border border-line bg-surface-2/40 p-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-ink">支持思考（推理）</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-ink-3">
+                  记录模型是否支持思考以及可选档位与预算；网关不会据此改写请求参数。
+                </div>
+              </div>
+              <Switch checked={reasoningOn} onChange={setReasoningOn} label="支持思考" />
+            </div>
+            {reasoningOn && (
+              <div className="mt-3.5 space-y-3">
+                <Field label="可选思考档位" hint="选中模型支持的档位；不选表示只标记支持思考、不区分档位。">
+                  <ChipGroup
+                    ariaLabel="可选思考档位"
+                    options={effortOptions}
+                    labels={reasoningEffortLabel}
+                    selected={efforts}
+                    onToggle={toggleEffort}
+                  />
+                </Field>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field label="默认档位" htmlFor="mm-default-effort">
+                    <Select
+                      id="mm-default-effort"
+                      value={orderedEfforts.includes(defaultEffort) ? defaultEffort : ''}
+                      onChange={(event) => setDefaultEffort(event.target.value)}
+                      disabled={orderedEfforts.length === 0}
+                    >
+                      <option value="">未设置</option>
+                      {orderedEfforts.map((effort) => (
+                        <option key={effort} value={effort}>
+                          {reasoningEffortLabel(effort)}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                  <Field label="思考预算下限" htmlFor="mm-budget-min" hint="Token，留空不限制">
+                    <Input
+                      id="mm-budget-min"
+                      inputMode="numeric"
+                      value={budgetMin}
+                      onChange={(event) => setBudgetMin(event.target.value)}
+                      placeholder="例如 1024"
+                    />
+                  </Field>
+                  <Field label="思考预算上限" htmlFor="mm-budget-max" hint="Token，留空不限制">
+                    <Input
+                      id="mm-budget-max"
+                      inputMode="numeric"
+                      value={budgetMax}
+                      onChange={(event) => setBudgetMax(event.target.value)}
+                      placeholder="例如 64000"
+                    />
+                  </Field>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>
+              {error}
+            </Notice>
+          )}
+        </form>
+      )}
+    </Modal>
+  )
+}

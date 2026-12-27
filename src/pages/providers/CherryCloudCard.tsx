@@ -6,13 +6,15 @@ import {
   Gauge,
   KeyRound,
   LogOut,
+  Pencil,
   RefreshCw,
   ShieldCheck,
   Sparkles
 } from 'lucide-react'
-import type { CherryCloudQuotaPool, CherryCloudQuotaWindow, CherryCloudStatus } from '../../../shared/types'
+import { CHERRY_CLOUD_PROVIDER_ID, type CherryCloudQuotaPool, type CherryCloudQuotaWindow, type CherryCloudStatus, type ModelConfig } from '../../../shared/types'
 import { api, errorMessage } from '../../api'
-import { cn, formatContextWindow, formatTime } from '../../utils'
+import { capabilityLabel, modelMetaSummary } from '../../modelMeta'
+import { cn, formatTime } from '../../utils'
 import {
   Badge,
   Button,
@@ -25,13 +27,7 @@ import {
   Switch,
   useToast
 } from '../../components/ui'
-
-const CAPABILITY_LABEL: Record<string, string> = {
-  'function-call': '工具调用',
-  reasoning: '推理',
-  'image-recognition': '图像理解',
-  'video-recognition': '视频理解'
-}
+import { ModelMetaModal } from './ModelMetaModal'
 
 type BusyAction = 'login' | 'cancel' | 'refresh' | 'logout' | 'toggle' | 'complete' | ''
 
@@ -69,6 +65,7 @@ export function CherryCloudCard({
   const [manualOpen, setManualOpen] = useState(false)
   const [callbackUrl, setCallbackUrl] = useState('')
   const [actionError, setActionError] = useState('')
+  const [editModel, setEditModel] = useState<ModelConfig | null>(null)
   const handledHashRef = useRef(false)
   const statusCallbackRef = useRef(onStatusChange)
   statusCallbackRef.current = onStatusChange
@@ -497,23 +494,41 @@ export function CherryCloudCard({
                     )}
                   </div>
                   <div className="grid items-start gap-2.5 lg:grid-cols-2">
-                    {status.models.map((model) => (
-                      <div key={model.id} className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[13px] font-semibold text-ink">{model.name}</span>
-                          <Badge tone={model.enabled ? 'ok' : 'neutral'}>{model.enabled ? '已启用' : '已停用'}</Badge>
-                          {model.contextWindow && <Badge tone="neutral">{formatContextWindow(model.contextWindow)} 上下文</Badge>}
+                    {status.models.map((model) => {
+                      const summary = modelMetaSummary(model)
+                      const manualCount = model.manualFields?.length || 0
+                      return (
+                        <div key={model.id} className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[13px] font-semibold text-ink">{model.name}</span>
+                            <Badge tone={model.enabled ? 'ok' : 'neutral'}>{model.enabled ? '已启用' : '已停用'}</Badge>
+                            {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在 Cherry Cloud 同步时会保留">手动 {manualCount}</Badge>}
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              icon={<Pencil className="h-3.5 w-3.5" />}
+                              onClick={() => setEditModel(model)}
+                              title="编辑模型信息"
+                              aria-label={`编辑模型 ${model.name}`}
+                              className="ml-auto"
+                            />
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{model.id}</code>
+                            {(model.capabilities || []).map((capability) => (
+                              <span key={capability} className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-ink-3" title={capability}>
+                                {capabilityLabel(capability)}
+                              </span>
+                            ))}
+                          </div>
+                          {summary && (
+                            <div className="mt-1.5 break-words text-[11px] leading-relaxed text-ink-3" title={summary}>
+                              {summary}
+                            </div>
+                          )}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{model.id}</code>
-                          {(model.capabilities || []).map((capability) => (
-                            <span key={capability} className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-ink-3">
-                              {CAPABILITY_LABEL[capability] || capability}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -525,6 +540,18 @@ export function CherryCloudCard({
           )}
         </div>
       ) : null}
+      <ModelMetaModal
+        providerId={CHERRY_CLOUD_PROVIDER_ID}
+        model={editModel}
+        isCloud
+        onClose={() => setEditModel(null)}
+        onSaved={(_result, message) => {
+          setEditModel(null)
+          toast(message)
+          // The Cloud model edit returns the refreshed virtual provider; reload the full status (models + quota).
+          void load(true)
+        }}
+      />
     </>
   )
 

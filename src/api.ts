@@ -17,6 +17,7 @@ import type {
   MemorySearchResult,
   MiniAppsState,
   ModelGroupsState,
+  ModelMetadataInput,
   OverviewState,
   PromptLibraryState,
   RoutingState,
@@ -27,6 +28,7 @@ import type {
   McpServerView,
   McpTemplate,
   McpToolCallResult,
+  ModelConfig,
   ProviderConfig,
   ProviderPreset,
   TestResult,
@@ -140,10 +142,13 @@ export const api = {
     request<TestResult>('POST', `/api/providers/${encodeURIComponent(id)}/test`, draft),
   fetchProviderModels: (id: string, draft: { baseUrl?: string; apiKey?: string }) =>
     request<FetchModelsResult>('POST', `/api/providers/${encodeURIComponent(id)}/fetch-models`, draft),
-  addModels: (id: string, models: Array<{ id: string; name?: string }>, source: 'fetched' | 'manual' = 'fetched') =>
+  addModels: (id: string, models: Array<{ id: string; name?: string } & ModelMetadataInput>, source: 'fetched' | 'manual' = 'fetched') =>
     request<{ provider: ProviderConfig; added: number }>('POST', `/api/providers/${encodeURIComponent(id)}/models`, { models, source }),
-  updateModel: (id: string, payload: { modelId: string; enabled?: boolean; name?: string }) =>
-    request<{ provider: ProviderConfig }>('PATCH', `/api/providers/${encodeURIComponent(id)}/models`, payload),
+  updateModel: (
+    id: string,
+    payload: { modelId: string; enabled?: boolean; name?: string; restoreAuto?: boolean } & ModelMetadataInput
+  ) =>
+    request<{ provider: ProviderConfig | null; model?: ModelConfig | null }>('PATCH', `/api/providers/${encodeURIComponent(id)}/models`, payload),
   deleteModel: (id: string, modelId: string) =>
     request<{ provider: ProviderConfig }>(
       'DELETE',

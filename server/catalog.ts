@@ -1,6 +1,7 @@
 import { createRegistry } from '@cherrystudio/provider-registry'
 import { bundledCatalog } from '@cherrystudio/provider-registry/data'
 import type { Protocol, ProviderPreset, SuggestedModel } from '../shared/types'
+import { positiveInt, sanitizeCapabilities, sanitizeInputModalities, sanitizeOutputModalities, sanitizeReasoning } from './modelMeta'
 
 const registry = createRegistry(bundledCatalog as any)
 
@@ -158,12 +159,45 @@ function isChatModel(model: any): boolean {
 }
 
 function toSuggested(model: any, apiId: string): SuggestedModel {
+  const capabilities = sanitizeCapabilities(model?.capabilities)
+  const contextWindow = positiveInt(model?.contextWindow)
+  const maxOutputTokens = positiveInt(model?.maxOutputTokens)
+  const inputModalities = sanitizeInputModalities(model?.inputModalities)
+  const outputModalities = sanitizeOutputModalities(model?.outputModalities)
+  const reasoning = sanitizeReasoning(model?.reasoning)
   return {
     id: apiId,
     name: model?.name || apiId,
-    capabilities: Array.isArray(model?.capabilities) ? model.capabilities : undefined,
-    contextWindow: typeof model?.contextWindow === 'number' ? model.contextWindow : undefined
+    ...(capabilities ? { capabilities } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
+    ...(inputModalities ? { inputModalities } : {}),
+    ...(outputModalities ? { outputModalities } : {}),
+    ...(reasoning ? { reasoning } : {})
   }
+}
+
+/** Look up catalog metadata for a model ID that is not in a preset's suggested list (best effort). */
+export function findCatalogModelMeta(modelId: string): SuggestedModel | null {
+  const id = String(modelId || '').trim()
+  if (!id) return null
+  const candidates = new Set<string>([id, id.toLowerCase()])
+  const slash = Math.max(id.lastIndexOf('/'), id.lastIndexOf(':'))
+  const short = slash >= 0 ? id.slice(slash + 1) : id
+  for (const base of [id, short]) {
+    candidates.add(base)
+    candidates.add(base.toLowerCase())
+    candidates.add(base.replace(/\./g, '-').toLowerCase())
+  }
+  for (const candidate of candidates) {
+    try {
+      const meta = registry.findModel(candidate) as any
+      if (meta) return toSuggested(meta, id)
+    } catch {
+      // ignore lookup failures and try the next variant
+    }
+  }
+  return null
 }
 
 function pickTop(candidates: Array<{ id: string; apiId: string; name: string; rank: number }>, limit: number): Array<{ apiId: string; modelId: string }> {

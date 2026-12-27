@@ -23,6 +23,7 @@ import type {
   SkillRecord,
   WebToolsConfig
 } from '../../shared/types'
+import { storedModelMeta } from '../modelMeta'
 import { getState, persist, type GatewayKeyRecord, type RuntimeState } from '../store'
 import { GatewayError } from '../errors'
 import { sanitizeModelGroups } from './modelGroups'
@@ -144,8 +145,7 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
           id: String(model.id),
           name: String(model.name || model.id),
           enabled: model.enabled !== false,
-          ...(Array.isArray(model.capabilities) ? { capabilities: model.capabilities.map(String) } : {}),
-          ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
+          ...storedModelMeta(model),
           ...(model.source ? { source: model.source } : {})
         })),
       createdAt: item.createdAt || now,

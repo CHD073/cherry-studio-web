@@ -32,6 +32,7 @@ import type {
   RoutingState
 } from '../../shared/types'
 import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
+import { capabilityLabel, inputModalityLabel, outputModalityLabel, reasoningSummary } from '../modelMeta'
 import { api, errorMessage } from '../api'
 import { cn, formatCacheHitRate, formatContextWindow, formatDuration, formatNumber, formatTime, formatTokens } from '../utils'
 import {
@@ -136,7 +137,11 @@ function realOptionToGatewayModel(option: RealModelOption): GatewayModel {
     providerColor: option.providerColor,
     name: option.modelName,
     capabilities: option.capabilities,
-    contextWindow: option.contextWindow
+    contextWindow: option.contextWindow,
+    maxOutputTokens: option.maxOutputTokens,
+    inputModalities: option.inputModalities,
+    outputModalities: option.outputModalities,
+    reasoning: option.reasoning
   }
 }
 
@@ -802,15 +807,26 @@ function ExposedModelDetail({
           <InfoTile label="对外模型 ID" value={model.name} mono hint="客户端 model 参数" />
           <InfoTile label="真实模型" value={model.modelId} mono hint={model.providerName} />
           <InfoTile label="显示名" value={model.displayName || '—'} hint="用于 Playground 与列表展示" />
-          <InfoTile label="上下文窗口" value={model.contextWindow ? formatContextWindow(model.contextWindow) : '—'} hint={model.capabilities?.length ? `${model.capabilities.length} 项能力` : '供应商未提供'} />
+          <InfoTile label="最大输出" value={model.maxOutputTokens ? formatContextWindow(model.maxOutputTokens) : '—'} hint="客户端未传 max_tokens 时自动填入" mono />
         </div>
 
-        {model.capabilities && model.capabilities.length > 0 && (
+        {(model.contextWindow || model.inputModalities?.length || model.outputModalities?.length || model.reasoning || (model.capabilities && model.capabilities.length > 0)) && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-medium text-ink-3">能力</span>
-            {model.capabilities.slice(0, 10).map((cap) => (
-              <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] leading-4 text-ink-2">
-                {cap}
+            {model.contextWindow ? <Badge tone="neutral">上下文 {formatContextWindow(model.contextWindow)}</Badge> : null}
+            {model.inputModalities?.length ? (
+              <Badge tone="outline">输入 {model.inputModalities.map(inputModalityLabel).join(' / ')}</Badge>
+            ) : null}
+            {model.outputModalities?.length ? (
+              <Badge tone="outline">输出 {model.outputModalities.map(outputModalityLabel).join(' / ')}</Badge>
+            ) : null}
+            {model.reasoning ? (
+              <Badge tone="brand" title={model.reasoning.wireDialect ? `目录标注协议：${model.reasoning.wireDialect}` : undefined}>
+                思考 {reasoningSummary(model.reasoning)}
+              </Badge>
+            ) : null}
+            {(model.capabilities || []).slice(0, 10).map((cap) => (
+              <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] leading-4 text-ink-2" title={cap}>
+                {capabilityLabel(cap)}
               </span>
             ))}
           </div>
@@ -1051,12 +1067,16 @@ function AddModelsModal({
                         {option.modelName && option.modelName !== option.modelId && <span className="truncate text-[12px] text-ink-2">{option.modelName}</span>}
                         <Badge tone="neutral">{option.providerName}</Badge>
                         {option.contextWindow ? <span className="text-[11px] text-ink-3">上下文 {formatContextWindow(option.contextWindow)}</span> : null}
+                        {option.maxOutputTokens ? <span className="text-[11px] text-ink-3">最大输出 {formatContextWindow(option.maxOutputTokens)}</span> : null}
+                        {option.inputModalities?.length ? <span className="text-[11px] text-ink-3">输入 {option.inputModalities.map(inputModalityLabel).join('/')}</span> : null}
+                        {option.outputModalities?.length ? <span className="text-[11px] text-ink-3">输出 {option.outputModalities.map(outputModalityLabel).join('/')}</span> : null}
+                        {option.reasoning ? <span className="text-[11px] text-ink-3">思考 {reasoningSummary(option.reasoning)}</span> : null}
                       </div>
                       {option.capabilities && option.capabilities.length > 0 && (
                         <div className="mt-1 flex flex-wrap gap-1">
                           {option.capabilities.slice(0, 6).map((cap) => (
-                            <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10px] leading-4 text-ink-3">
-                              {cap}
+                            <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10px] leading-4 text-ink-3" title={cap}>
+                              {capabilityLabel(cap)}
                             </span>
                           ))}
                         </div>

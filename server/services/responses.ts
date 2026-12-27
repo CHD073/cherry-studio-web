@@ -92,7 +92,8 @@ export function responsesToOpenAIRequest(body: any, modelId: string): any {
   const payload: any = {
     model: modelId,
     messages,
-    max_tokens: Number.isFinite(maxOut) && maxOut > 0 ? Math.floor(maxOut) : 4096,
+    // Omit when the client sent no limit: routing fills the resolved model's max output (or 4096).
+    ...(Number.isFinite(maxOut) && maxOut > 0 ? { max_tokens: Math.floor(maxOut) } : {}),
     stream: Boolean(body.stream)
   }
   if (typeof body.temperature === 'number') payload.temperature = body.temperature
@@ -542,7 +543,7 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
   }
 
   const internalBody = responsesToOpenAIRequest(body, initialModelId)
-  const routed = await runRoutedChat(body.model, internalBody, signal)
+  const routed = await runRoutedChat(body.model, internalBody, signal, { defaultMaxTokens: 4096 })
   if (routed.resolutionError || !routed.result) {
     const failure = routed.resolutionError
       ? openaiError(routed.resolutionError.message, routed.resolutionError.status, routed.resolutionError.code)

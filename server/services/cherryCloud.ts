@@ -14,6 +14,7 @@ import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBy
 import { existsSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
+import { CHERRY_CLOUD_PROVIDER_ID } from '../../shared/types'
 import type {
   CherryCloudCredentials,
   CherryCloudEdition,
@@ -26,9 +27,17 @@ import type {
   ProviderConfig
 } from '../../shared/types'
 import { GatewayError } from '../errors'
+import {
+  overlayManualFields,
+  positiveInt,
+  sanitizeCapabilities,
+  sanitizeInputModalities,
+  sanitizeOutputModalities,
+  sanitizeReasoning
+} from '../modelMeta'
 import { getState, persist } from '../store'
 
-export const CHERRY_CLOUD_PROVIDER_ID = 'cherryai-subscription'
+export { CHERRY_CLOUD_PROVIDER_ID }
 
 const CLOUD_ORIGINS: Record<CherryCloudEdition, string> = {
   cn: 'https://cloud.cherryai.com.cn',
@@ -686,16 +695,28 @@ export async function syncCherryCloudModels(): Promise<ModelConfig[]> {
       const usable = isAmd ? entry.activation_required !== true : standalone ? true : entitledIds.has(entry.id)
       if (!usable) continue
       const id = entry.id.trim()
-      const capabilities = Array.isArray(entry.capabilities) ? entry.capabilities.map(String) : []
-      models.push({
+      const previous = existing.get(id)
+      const capabilities = sanitizeCapabilities(entry.capabilities)
+      const contextWindow = positiveInt(entry.context_window)
+      const maxOutputTokens = positiveInt(entry.max_output_tokens)
+      const inputModalities = sanitizeInputModalities(entry.input_modalities ?? entry.inputModalities)
+      const outputModalities = sanitizeOutputModalities(entry.output_modalities ?? entry.outputModalities)
+      const reasoning = sanitizeReasoning(entry.reasoning)
+      const displayName = typeof entry.display_name === 'string' && entry.display_name.trim() ? entry.display_name.trim() : id
+      const auto: ModelConfig = {
         id,
-        name: typeof entry.display_name === 'string' && entry.display_name.trim() ? entry.display_name.trim() : id,
-        enabled: existing.get(id)?.enabled ?? true,
-        ...(capabilities.length > 0 ? { capabilities } : {}),
-        ...(Number.isFinite(Number(entry.context_window)) && Number(entry.context_window) > 0 ? { contextWindow: Number(entry.context_window) } : {}),
-        ...(Number.isFinite(Number(entry.max_output_tokens)) && Number(entry.max_output_tokens) > 0 ? { maxOutputTokens: Number(entry.max_output_tokens) } : {}),
+        name: displayName,
+        enabled: previous?.enabled ?? true,
+        ...(capabilities ? { capabilities } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(maxOutputTokens ? { maxOutputTokens } : {}),
+        ...(inputModalities ? { inputModalities } : {}),
+        ...(outputModalities ? { outputModalities } : {}),
+        ...(reasoning ? { reasoning } : {}),
         source: 'fetched'
-      })
+      }
+      // Manually edited metadata (and display name) survives re-sync; other fields follow the catalog.
+      models.push(overlayManualFields(auto, previous))
     }
     const planSource = activeEntitlements.find((item) => item.is_free === false) || activeEntitlements[0]
     const plan: CherryCloudPlan | null = planSource

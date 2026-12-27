@@ -196,7 +196,8 @@ export function anthropicToOpenAIRequest(body: any, modelId: string): any {
   const payload: any = {
     model: modelId,
     messages,
-    max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 4096,
+    // Omit when the client sent no limit: routing fills the resolved model's max output (or 4096).
+    ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: Math.floor(maxTokens) } : {}),
     stream: Boolean(body.stream)
   }
   if (typeof body.temperature === 'number') payload.temperature = body.temperature
@@ -697,7 +698,7 @@ export async function handleAnthropicMessagesRequest(options: ChatHandlerOptions
   }
 
   const internalBody = anthropicToOpenAIRequest(body, initialModelId)
-  const routed = await runRoutedChat(body.model, internalBody, signal)
+  const routed = await runRoutedChat(body.model, internalBody, signal, { defaultMaxTokens: 4096 })
   if (routed.resolutionError || !routed.result) {
     const status = routed.resolutionError instanceof GatewayError ? routed.resolutionError.status : 400
     const failure = anthropicError(routed.resolutionError?.message || '上游服务请求失败', status)

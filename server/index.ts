@@ -5,8 +5,20 @@ import { cors } from 'hono/cors'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { GatewayState, McpServerInput, ModelConfig, OverviewState, ProviderConfig, ProviderPreset, Protocol } from '../shared/types'
-import { getCatalogStats, getPreset, listPresets } from './catalog'
+import type { GatewayState, McpServerInput, ModelConfig, ModelManualField, ModelReasoning, OverviewState, ProviderConfig, ProviderPreset, Protocol } from '../shared/types'
+import { findCatalogModelMeta, getCatalogStats, getPreset, listPresets } from './catalog'
+import {
+  INPUT_MODALITIES,
+  MANUAL_MODEL_FIELDS,
+  MAX_MODEL_TOKENS,
+  OUTPUT_MODALITIES,
+  positiveInt,
+  sanitizeCapabilities,
+  sanitizeInputModalities,
+  sanitizeManualFields,
+  sanitizeOutputModalities,
+  sanitizeReasoning
+} from './modelMeta'
 import { adminAuthEnabled, DATA_DIR, generateGatewayKey, newId, sha256, verifyAdminToken } from './security'
 import {
   autoConnectEnabledMcpServers,
@@ -134,14 +146,17 @@ import { buildMiniAppsState, createMiniApp, deleteMiniApp, findPublicMiniApp, up
 import { applyBackupSnapshot, buildBackupSnapshot, buildBackupState, restoreBackupFromWebDav, updateBackupConfig, uploadBackupToWebDav } from './services/backup'
 import {
   cancelCherryCloudLogin,
+  CHERRY_CLOUD_PROVIDER_ID,
   completeCherryCloudLogin,
+  getCherryCloudProvider,
   getCherryCloudStatus,
   initCherryCloudOnStartup,
   logoutCherryCloud,
   refreshCherryCloud,
   setCherryCloudEnabled,
   shutdownCherryCloud,
-  startCherryCloudLogin
+  startCherryCloudLogin,
+  syncCherryCloudModels
 } from './services/cherryCloud'
 import { normalizeWebSearchProvider, testWebSearch } from './services/webTools'
 import { addAuditLog, getState, persist, type GatewayKeyRecord } from './store'
@@ -219,8 +234,18 @@ function normalizeModels(input: unknown, source: ModelConfig['source'] = 'manual
       enabled: item.enabled !== false,
       source
     }
-    if (Array.isArray(item.capabilities)) model.capabilities = item.capabilities.map(String).slice(0, 12)
-    if (typeof item.contextWindow === 'number' && Number.isFinite(item.contextWindow)) model.contextWindow = item.contextWindow
+    const capabilities = sanitizeCapabilities(item.capabilities)
+    if (capabilities) model.capabilities = capabilities
+    const contextWindow = positiveInt(item.contextWindow)
+    if (contextWindow) model.contextWindow = contextWindow
+    const maxOutputTokens = positiveInt(item.maxOutputTokens)
+    if (maxOutputTokens) model.maxOutputTokens = maxOutputTokens
+    const inputModalities = sanitizeInputModalities(item.inputModalities)
+    if (inputModalities) model.inputModalities = inputModalities
+    const outputModalities = sanitizeOutputModalities(item.outputModalities)
+    if (outputModalities) model.outputModalities = outputModalities
+    const reasoning = sanitizeReasoning(item.reasoning)
+    if (reasoning) model.reasoning = reasoning
     models.push(model)
   }
   return models
@@ -245,8 +270,12 @@ function presetToConfig(preset: ProviderPreset, overrides: { apiKey?: string; ba
       id: model.id,
       name: model.name,
       enabled: true,
-      capabilities: model.capabilities,
-      contextWindow: model.contextWindow,
+      ...(model.capabilities ? { capabilities: model.capabilities } : {}),
+      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
+      ...(model.inputModalities ? { inputModalities: model.inputModalities } : {}),
+      ...(model.outputModalities ? { outputModalities: model.outputModalities } : {}),
+      ...(model.reasoning ? { reasoning: model.reasoning } : {}),
       source: 'preset' as const
     })),
     createdAt: now,
@@ -481,17 +510,169 @@ app.post('/api/providers/:id/models', async (c) => {
   return c.json({ provider, added })
 })
 
+function parseTokenField(value: unknown, field: string): number | null {
+  if (value === null || value === '') return null
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) throw new GatewayError(`${field} 需为正数`, 400, 'invalid_input')
+  return Math.min(MAX_MODEL_TOKENS, Math.floor(n))
+}
+
+function parseCapabilitiesField(value: unknown): string[] | null {
+  if (value === null) return null
+  if (!Array.isArray(value)) throw new GatewayError('capabilities 必须是字符串数组', 400, 'invalid_input')
+  const out: string[] = []
+  for (const item of value) {
+    const text = typeof item === 'string' ? item.trim().slice(0, 40) : ''
+    if (!text) continue
+    if (!out.includes(text)) out.push(text)
+    if (out.length >= 20) break
+  }
+  return out.length > 0 ? out : null
+}
+
+function parseModalitiesField(value: unknown, allowed: readonly string[], field: string): string[] | null {
+  if (value === null) return null
+  if (!Array.isArray(value)) throw new GatewayError(`${field} 必须是字符串数组`, 400, 'invalid_input')
+  const out: string[] = []
+  for (const item of value) {
+    const text = typeof item === 'string' ? item.trim().toLowerCase() : ''
+    if (!text || !allowed.includes(text)) throw new GatewayError(`${field} 包含不支持的取值：${String(item)}`, 400, 'invalid_input')
+    if (!out.includes(text)) out.push(text)
+  }
+  return out.length > 0 ? out : null
+}
+
+function parseReasoningField(value: unknown): ModelReasoning | null {
+  if (value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) throw new GatewayError('reasoning 必须是对象或 null', 400, 'invalid_input')
+  const raw = value as Record<string, any>
+  if (raw.supportedEfforts !== undefined && !Array.isArray(raw.supportedEfforts)) {
+    throw new GatewayError('supportedEfforts 必须是字符串数组', 400, 'invalid_input')
+  }
+  const efforts: string[] = []
+  for (const item of (raw.supportedEfforts as unknown[]) || []) {
+    const text = typeof item === 'string' ? item.trim().toLowerCase() : ''
+    if (!/^[a-z0-9][a-z0-9._-]{0,19}$/.test(text)) throw new GatewayError(`不支持的思考档位：${String(item)}`, 400, 'invalid_input')
+    if (!efforts.includes(text)) efforts.push(text)
+  }
+  if (efforts.length > 12) throw new GatewayError('思考档位最多 12 个', 400, 'invalid_input')
+  let defaultEffort: string | undefined
+  if (raw.defaultEffort !== undefined && raw.defaultEffort !== null && String(raw.defaultEffort).trim() !== '') {
+    defaultEffort = String(raw.defaultEffort).trim().toLowerCase()
+    if (!/^[a-z0-9][a-z0-9._-]{0,19}$/.test(defaultEffort)) {
+      throw new GatewayError(`不支持的默认思考档位：${String(raw.defaultEffort)}`, 400, 'invalid_input')
+    }
+    if (efforts.length > 0 && !efforts.includes(defaultEffort)) throw new GatewayError('默认思考档位必须在可选档位中', 400, 'invalid_input')
+  }
+  const result: ModelReasoning = {}
+  if (efforts.length > 0) result.supportedEfforts = efforts
+  if (defaultEffort) result.defaultEffort = defaultEffort
+  if (raw.thinkingTokenLimits !== undefined && raw.thinkingTokenLimits !== null) {
+    if (typeof raw.thinkingTokenLimits !== 'object' || Array.isArray(raw.thinkingTokenLimits)) {
+      throw new GatewayError('thinkingTokenLimits 必须是对象', 400, 'invalid_input')
+    }
+    const limits = raw.thinkingTokenLimits as Record<string, any>
+    const minRaw = limits.min
+    const maxRaw = limits.max
+    const min = minRaw === undefined || minRaw === null || minRaw === '' ? undefined : Number(minRaw)
+    const max = maxRaw === undefined || maxRaw === null || maxRaw === '' ? undefined : Number(maxRaw)
+    if (min !== undefined && (!Number.isFinite(min) || min < 0)) throw new GatewayError('思考预算下限需为非负数字', 400, 'invalid_input')
+    if (max !== undefined && (!Number.isFinite(max) || max <= 0)) throw new GatewayError('思考预算上限需为正数', 400, 'invalid_input')
+    if (min !== undefined && max !== undefined && min > max) throw new GatewayError('思考预算下限不能大于上限', 400, 'invalid_input')
+    if (min !== undefined || max !== undefined) {
+      result.thinkingTokenLimits = {
+        ...(min !== undefined ? { min: Math.min(MAX_MODEL_TOKENS, Math.floor(min)) } : {}),
+        ...(max !== undefined ? { max: Math.min(MAX_MODEL_TOKENS, Math.floor(max)) } : {})
+      }
+    }
+  }
+  return result
+}
+
+/** Apply manually edited metadata fields and track them in `manualFields`. */
+function applyModelMetadataPatch(model: ModelConfig, body: Record<string, any>): void {
+  const updates: Array<[ModelManualField, unknown]> = []
+  if (body.contextWindow !== undefined) updates.push(['contextWindow', parseTokenField(body.contextWindow, '上下文窗口')])
+  if (body.maxOutputTokens !== undefined) updates.push(['maxOutputTokens', parseTokenField(body.maxOutputTokens, '最大输出')])
+  if (body.capabilities !== undefined) updates.push(['capabilities', parseCapabilitiesField(body.capabilities)])
+  if (body.inputModalities !== undefined) updates.push(['inputModalities', parseModalitiesField(body.inputModalities, INPUT_MODALITIES, '输入能力')])
+  if (body.outputModalities !== undefined) updates.push(['outputModalities', parseModalitiesField(body.outputModalities, OUTPUT_MODALITIES, '输出能力')])
+  if (body.reasoning !== undefined) updates.push(['reasoning', parseReasoningField(body.reasoning)])
+  const manual = new Set(sanitizeManualFields(model.manualFields))
+  for (const [field, value] of updates) {
+    if (value === null || value === undefined) {
+      delete (model as Record<string, any>)[field]
+      manual.delete(field)
+    } else {
+      ;(model as Record<string, any>)[field] = value
+      manual.add(field)
+    }
+  }
+  if (body.name !== undefined) {
+    model.name = String(body.name).trim().slice(0, 200) || model.id
+    manual.add('name')
+  }
+  if (manual.size > 0) model.manualFields = MANUAL_MODEL_FIELDS.filter((field) => manual.has(field))
+  else delete model.manualFields
+}
+
+/** Reset a normal provider model's metadata to catalog defaults (clears manual overrides). */
+function restoreAutoModelMetadata(model: ModelConfig, presetId: string | undefined): void {
+  const preset = getPreset(presetId)
+  const auto = preset?.suggestedModels.find((item) => item.id === model.id) ?? findCatalogModelMeta(model.id)
+  model.name = auto?.name?.trim() || model.id
+  for (const field of MANUAL_MODEL_FIELDS) {
+    if (field !== 'name') delete (model as Record<string, any>)[field]
+  }
+  delete model.manualFields
+  if (!auto) return
+  const capabilities = sanitizeCapabilities(auto.capabilities)
+  if (capabilities) model.capabilities = capabilities
+  const contextWindow = positiveInt(auto.contextWindow)
+  if (contextWindow) model.contextWindow = contextWindow
+  const maxOutputTokens = positiveInt(auto.maxOutputTokens)
+  if (maxOutputTokens) model.maxOutputTokens = maxOutputTokens
+  const inputModalities = sanitizeInputModalities(auto.inputModalities)
+  if (inputModalities) model.inputModalities = inputModalities
+  const outputModalities = sanitizeOutputModalities(auto.outputModalities)
+  if (outputModalities) model.outputModalities = outputModalities
+  const reasoning = sanitizeReasoning(auto.reasoning)
+  if (reasoning) model.reasoning = reasoning
+}
+
 app.patch('/api/providers/:id/models', async (c) => {
-  const provider = requireProvider(c.req.param('id'))
+  const providerId = c.req.param('id')
   const body = await readJson(c)
   const modelId = String(body.modelId ?? '')
-  const model = provider.models.find((m) => m.id === modelId)
+  const cloud = providerId === CHERRY_CLOUD_PROVIDER_ID
+  const provider = cloud ? null : requireProvider(providerId)
+  const models = cloud ? getState().cherryCloud.models : provider!.models
+  const model = models.find((m) => m.id === modelId)
   if (!model) throw new GatewayError('模型不存在', 404, 'not_found')
-  if (body.enabled !== undefined) model.enabled = Boolean(body.enabled)
-  if (body.name !== undefined) model.name = String(body.name).trim().slice(0, 200) || model.id
-  provider.updatedAt = new Date().toISOString()
+  if (body.restoreAuto === true) {
+    if (cloud) {
+      const previousManual = model.manualFields
+      delete model.manualFields
+      try {
+        await syncCherryCloudModels()
+      } catch (error) {
+        model.manualFields = previousManual
+        throw error
+      }
+      return c.json({ provider: getCherryCloudProvider(), model: getState().cherryCloud.models.find((m) => m.id === modelId) || null })
+    }
+    restoreAutoModelMetadata(model, provider!.presetId)
+  } else {
+    if (body.enabled !== undefined) model.enabled = Boolean(body.enabled)
+    applyModelMetadataPatch(model, body)
+  }
+  if (cloud) {
+    persist()
+    return c.json({ provider: getCherryCloudProvider(), model })
+  }
+  provider!.updatedAt = new Date().toISOString()
   persist()
-  return c.json({ provider })
+  return c.json({ provider: provider!, model })
 })
 
 app.delete('/api/providers/:id/models', (c) => {
@@ -661,7 +842,7 @@ app.patch('/api/gateway/keys/:id', async (c) => {
       delete record.limits
     } else if (body.limits && typeof body.limits === 'object' && !Array.isArray(body.limits)) {
       const limits: { dailyRequests?: number; monthlyTokens?: number } = {}
-      const dailyRaw = (body.limits as Record<string, unknown>).dailyRequests
+      const dailyRaw = (body.limits as Record<string, any>).dailyRequests
       if (dailyRaw !== undefined && dailyRaw !== null && dailyRaw !== '' && Number(dailyRaw) !== 0) {
         const daily = Number(dailyRaw)
         if (!Number.isInteger(daily) || daily < 1 || daily > 10_000_000) {
@@ -669,7 +850,7 @@ app.patch('/api/gateway/keys/:id', async (c) => {
         }
         limits.dailyRequests = daily
       }
-      const monthlyRaw = (body.limits as Record<string, unknown>).monthlyTokens
+      const monthlyRaw = (body.limits as Record<string, any>).monthlyTokens
       if (monthlyRaw !== undefined && monthlyRaw !== null && monthlyRaw !== '' && Number(monthlyRaw) !== 0) {
         const monthly = Number(monthlyRaw)
         if (!Number.isInteger(monthly) || monthly < 1 || monthly > 1_000_000_000) {

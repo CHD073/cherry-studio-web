@@ -39,6 +39,10 @@ export function listRealGatewayModels(): GatewayModel[] {
         name: model.name,
         capabilities: model.capabilities,
         contextWindow: model.contextWindow,
+        maxOutputTokens: model.maxOutputTokens,
+        inputModalities: model.inputModalities,
+        outputModalities: model.outputModalities,
+        reasoning: model.reasoning,
         shared: (counters.get(model.id) || 0) > 1
       })
     }
@@ -56,7 +60,11 @@ export function listRealModelOptions(): RealModelOption[] {
     modelId: model.id,
     modelName: model.name,
     capabilities: model.capabilities,
-    contextWindow: model.contextWindow
+    contextWindow: model.contextWindow,
+    maxOutputTokens: model.maxOutputTokens,
+    inputModalities: model.inputModalities,
+    outputModalities: model.outputModalities,
+    reasoning: model.reasoning
   }))
 }
 

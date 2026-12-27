@@ -1,10 +1,67 @@
 export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'cherry-cloud'
 
+/** Virtual provider id of the signed-in Cherry Plus account. */
+export const CHERRY_CLOUD_PROVIDER_ID = 'cherryai-subscription'
+
+/** Modality identifiers used for model input / output capabilities. */
+export type InputModality = 'text' | 'image' | 'audio' | 'video'
+export type OutputModality = 'text' | 'image' | 'audio' | 'video' | 'vector'
+
+/** A reasoning control advertised by the model catalog (toggle / effort levels / token budget). */
+export interface ModelReasoningControl {
+  kind: 'toggle' | 'effort' | 'budget'
+  /** Effort values when kind = 'effort'. */
+  values?: string[]
+  /** Default effort value or toggle default when advertised by the catalog. */
+  default?: string | boolean
+  /** Token budget bounds when kind = 'budget'. */
+  min?: number
+  max?: number
+}
+
+/**
+ * Reasoning / thinking metadata. Purely descriptive: it is shown in the UI and can be edited
+ * manually, but the gateway never validates or translates client reasoning parameters with it.
+ */
+export interface ModelReasoning {
+  /** Effort levels the model accepts, e.g. none / low / medium / high / xhigh / max / auto. */
+  supportedEfforts?: string[]
+  defaultEffort?: string
+  controls?: ModelReasoningControl[]
+  thinkingTokenLimits?: { min?: number; max?: number }
+  /** Catalog hint about the provider wire format (e.g. budget / effort / adaptive-always). */
+  wireDialect?: string
+}
+
+/** Model metadata fields that can be overridden manually; Cherry Cloud sync keeps these values. */
+export type ModelManualField =
+  | 'name'
+  | 'contextWindow'
+  | 'maxOutputTokens'
+  | 'capabilities'
+  | 'inputModalities'
+  | 'outputModalities'
+  | 'reasoning'
+
+/** Client payload for editing model metadata; `null` clears the field (and its manual override). */
+export interface ModelMetadataInput {
+  contextWindow?: number | null
+  maxOutputTokens?: number | null
+  capabilities?: string[] | null
+  inputModalities?: string[] | null
+  outputModalities?: string[] | null
+  reasoning?: ModelReasoning | null
+}
+
 export interface SuggestedModel {
   id: string
   name: string
   capabilities?: string[]
   contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
 }
 
 export interface ProviderPreset {
@@ -28,6 +85,11 @@ export interface ModelConfig {
   capabilities?: string[]
   contextWindow?: number
   maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
+  /** Metadata fields manually edited by the admin (used to keep overrides across Cherry Cloud sync). */
+  manualFields?: ModelManualField[]
   source?: 'preset' | 'manual' | 'fetched'
 }
 
@@ -166,6 +228,10 @@ export interface ExposedModelView extends ExposedModel {
   modelName: string
   capabilities?: string[]
   contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
   available: boolean
   unavailableReason?: string
 }
@@ -181,6 +247,10 @@ export interface RealModelOption {
   modelName: string
   capabilities?: string[]
   contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
   /** Existing exposed single-model entry pointing at this target, if any. */
   exposedId?: string
   exposedName?: string
@@ -202,6 +272,10 @@ export interface GatewayModel {
   name: string
   capabilities?: string[]
   contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: ModelReasoning
   shared?: boolean
   /** Exposed single model or virtual model group. */
   kind?: 'model' | 'group'
@@ -1103,7 +1177,18 @@ export interface WebToolTestResult {
 }
 
 export interface FetchModelsResult {
-  models: Array<{ id: string; name?: string; ownedBy?: string; created?: number }>
+  models: Array<{
+    id: string
+    name?: string
+    ownedBy?: string
+    created?: number
+    capabilities?: string[]
+    contextWindow?: number
+    maxOutputTokens?: number
+    inputModalities?: string[]
+    outputModalities?: string[]
+    reasoning?: ModelReasoning
+  }>
   total: number
   triedEndpoint?: string
 }

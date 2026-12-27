@@ -85,6 +85,10 @@ export function listExposedGatewayModels(): GatewayModel[] {
         name: entry.displayName || entry.name,
         capabilities: resolved.model.capabilities,
         contextWindow: resolved.model.contextWindow,
+        maxOutputTokens: resolved.model.maxOutputTokens,
+        inputModalities: resolved.model.inputModalities,
+        outputModalities: resolved.model.outputModalities,
+        reasoning: resolved.model.reasoning,
         shared: false,
         kind: 'model'
       })
@@ -121,6 +125,10 @@ function toView(entry: ExposedModel): ExposedModelView {
       modelName: resolved.model.name,
       capabilities: resolved.model.capabilities,
       contextWindow: resolved.model.contextWindow,
+      maxOutputTokens: resolved.model.maxOutputTokens,
+      inputModalities: resolved.model.inputModalities,
+      outputModalities: resolved.model.outputModalities,
+      reasoning: resolved.model.reasoning,
       available: true
     }
   } catch (error) {

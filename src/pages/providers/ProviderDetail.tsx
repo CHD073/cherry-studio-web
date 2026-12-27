@@ -9,6 +9,7 @@ import {
   Globe,
   Info,
   KeyRound,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -16,9 +17,11 @@ import {
   Trash2,
   Zap
 } from 'lucide-react'
-import type { FetchModelsResult, ProviderConfig, ProviderPreset, Protocol, TestResult } from '../../../shared/types'
+import type { FetchModelsResult, ModelConfig, ProviderConfig, ProviderPreset, Protocol, TestResult } from '../../../shared/types'
 import { api, errorMessage } from '../../api'
-import { cn, formatContextWindow, formatDuration, formatTime, protocolLabel } from '../../utils'
+import { capabilityLabel, modelMetaSummary } from '../../modelMeta'
+import { ModelMetaModal } from './ModelMetaModal'
+import { cn, formatDuration, formatTime, protocolLabel } from '../../utils'
 import { SecretInput } from '../../components/SecretInput'
 import {
   Badge,
@@ -72,6 +75,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [bulkBusy, setBulkBusy] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
+  const [editModel, setEditModel] = useState<ModelConfig | null>(null)
 
   const total = provider.models.length
   const enabledCount = useMemo(() => provider.models.filter((model) => model.enabled).length, [provider.models])
@@ -163,7 +167,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
     setBusyModel(modelId)
     try {
       const res = await api.updateModel(provider.id, { modelId, enabled })
-      onUpdated(res.provider)
+      if (res.provider) onUpdated(res.provider)
     } catch (error) {
       toast(errorMessage(error), 'error')
     } finally {
@@ -515,6 +519,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           <ul className="mt-3 divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
             {filteredModels.map((model) => {
               const busy = busyModel === model.id
+              const metaSummary = modelMetaSummary(model)
               return (
                 <li
                   key={model.id}
@@ -527,20 +532,22 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       </span>
                       {model.source === 'manual' && <Badge tone="neutral">手动</Badge>}
                       {model.source === 'fetched' && <Badge tone="info">上游获取</Badge>}
-                      {model.contextWindow ? (
-                        <span className="text-[11px] text-ink-3">上下文 {formatContextWindow(model.contextWindow)}</span>
-                      ) : null}
                     </div>
                     {model.name && model.name !== model.id && (
                       <div className="mt-0.5 truncate text-xs text-ink-2" title={model.name}>
                         {model.name}
                       </div>
                     )}
+                    {metaSummary && (
+                      <div className="mt-1 break-words text-[11px] leading-relaxed text-ink-3" title={metaSummary}>
+                        {metaSummary}
+                      </div>
+                    )}
                     {model.capabilities && model.capabilities.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
-                        {model.capabilities.slice(0, 6).map((cap) => (
-                          <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] leading-4 text-ink-3">
-                            {cap}
+                        {model.capabilities.slice(0, 8).map((cap) => (
+                          <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] leading-4 text-ink-3" title={cap}>
+                            {capabilityLabel(cap)}
                           </span>
                         ))}
                       </div>
@@ -548,6 +555,15 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                   </div>
                   <div className="flex shrink-0 items-center gap-1 pt-0.5">
                     {busy && <Spinner className="mr-0.5 h-3.5 w-3.5" />}
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon={<Pencil className="h-3.5 w-3.5" />}
+                      onClick={() => setEditModel(model)}
+                      disabled={busy}
+                      title="编辑模型信息"
+                      aria-label={`编辑模型 ${model.id}`}
+                    />
                     <Switch
                       checked={model.enabled}
                       onChange={(next) => handleToggleModel(model.id, next)}
@@ -621,6 +637,17 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
         />
       )}
 
+      <ModelMetaModal
+        providerId={provider.id}
+        model={editModel}
+        onClose={() => setEditModel(null)}
+        onSaved={(result, message) => {
+          if (result.provider) onUpdated(result.provider)
+          setEditModel(null)
+          toast(message)
+        }}
+      />
+
       <ConfirmModal
         open={confirmDelete}
         onClose={() => setConfirmDelete(false)}
@@ -668,9 +695,9 @@ function FetchModelsModal({
   const [submitError, setSubmitError] = useState('')
 
   const existing = useMemo(() => new Set(provider.models.map((model) => model.id)), [provider.models])
-  const nameById = useMemo(() => {
-    const map = new Map<string, string | undefined>()
-    for (const item of result?.models || []) map.set(item.id, item.name)
+  const metaById = useMemo(() => {
+    const map = new Map<string, FetchModelsResult['models'][number]>()
+    for (const item of result?.models || []) map.set(item.id, item)
     return map
   }, [result])
 
@@ -744,8 +771,18 @@ function FetchModelsModal({
     setSubmitError('')
     try {
       const payload = Array.from(selected).map((id) => {
-        const display = nameById.get(id)
-        return display && display !== id ? { id, name: display } : { id }
+        const item = metaById.get(id)
+        const display = item?.name && item.name !== id ? item.name : undefined
+        return {
+          id,
+          ...(display ? { name: display } : {}),
+          ...(item?.capabilities ? { capabilities: item.capabilities } : {}),
+          ...(item?.contextWindow ? { contextWindow: item.contextWindow } : {}),
+          ...(item?.maxOutputTokens ? { maxOutputTokens: item.maxOutputTokens } : {}),
+          ...(item?.inputModalities ? { inputModalities: item.inputModalities } : {}),
+          ...(item?.outputModalities ? { outputModalities: item.outputModalities } : {}),
+          ...(item?.reasoning ? { reasoning: item.reasoning } : {})
+        }
       })
       const res = await api.addModels(provider.id, payload, 'fetched')
       onAdded(res.provider, res.added)
@@ -976,7 +1013,7 @@ function AddModelModal({
       title="手动添加模型"
       description={
         <>
-          填写上游服务实际接受的模型 ID。创建后默认启用，也可以随时在列表中停用。
+          填写上游服务实际接受的模型 ID。创建后默认启用，可在列表中点击编辑图标填写显示名称、最大输出、思考档位与输入 / 输出能力。
         </>
       }
       icon={

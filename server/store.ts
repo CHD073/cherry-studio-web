@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { storedModelMeta } from './modelMeta'
 import type {
   AuditLogEntry,
   BackupState,
@@ -501,8 +502,7 @@ function parseProvider(raw: any): ProviderConfig | null {
               id: m.id,
               name: typeof m.name === 'string' && m.name.trim() ? m.name : m.id,
               enabled: m.enabled !== false,
-              capabilities: Array.isArray(m.capabilities) ? m.capabilities : undefined,
-              contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
+              ...storedModelMeta(m),
               source: m.source
             })
           )
@@ -1000,9 +1000,7 @@ export function loadState(): RuntimeState {
             id: String(model.id),
             name: String(model.name || model.id),
             enabled: model.enabled !== false,
-            ...(Array.isArray(model.capabilities) ? { capabilities: model.capabilities.map(String) } : {}),
-            ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
-            ...(typeof model.maxOutputTokens === 'number' ? { maxOutputTokens: model.maxOutputTokens } : {}),
+            ...storedModelMeta(model),
             source: 'fetched'
           }))
       : []

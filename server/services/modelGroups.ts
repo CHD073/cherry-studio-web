@@ -34,6 +34,7 @@ import type {
 } from '../../shared/types'
 import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import { newId } from '../security'
+import { withDefaultMaxTokens } from '../modelMeta'
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
@@ -724,7 +725,12 @@ function buildGroupLogInfo(group: ModelGroup, attempts: ModelGroupAttempt[], sel
   }
 }
 
-export async function executeModelGroupChat(group: ModelGroup, body: Record<string, any>, signal?: AbortSignal): Promise<RoutedChatResult> {
+export async function executeModelGroupChat(
+  group: ModelGroup,
+  body: Record<string, any>,
+  signal?: AbortSignal,
+  options: { defaultMaxTokens?: number } = {}
+): Promise<RoutedChatResult> {
   const stats = groupStats(group.id)
   stats.requests += 1
   const attemptsLog: ModelGroupAttempt[] = []
@@ -807,7 +813,7 @@ export async function executeModelGroupChat(group: ModelGroup, body: Record<stri
           result = await createChatCompletion(
             resolved.provider,
             resolved.model.id,
-            { ...body, model: resolved.model.id },
+            withDefaultMaxTokens({ ...body, model: resolved.model.id }, resolved.model, options.defaultMaxTokens),
             { signal: controller.signal }
           )
         } catch (error) {

@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { GatewayError } from '../errors'
+import {
+  positiveInt,
+  sanitizeCapabilities,
+  sanitizeInputModalities,
+  sanitizeOutputModalities,
+  sanitizeReasoning
+} from '../modelMeta'
 import { cherryCloudChatFetch } from './cherryCloud'
 import type { FetchModelsResult, Protocol, ProviderConfig, TestResult } from '../../shared/types'
 
@@ -1450,6 +1457,73 @@ export async function callOpenAITranscription(
 // Model discovery
 // ---------------------------------------------------------------------------
 
+type FetchedModel = FetchModelsResult['models'][number]
+
+function firstPositive(source: any, paths: string[]): number | undefined {
+  for (const path of paths) {
+    const value = path.split('.').reduce((acc: any, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), source)
+    const n = positiveInt(value)
+    if (n) return n
+  }
+  return undefined
+}
+
+/** Best-effort metadata extraction from OpenAI-compatible `/models` entries (OpenRouter & similar). */
+function openAIFetchedMeta(item: any): Partial<FetchedModel> {
+  if (!item || typeof item !== 'object') return {}
+  const meta: Partial<FetchedModel> = {}
+  const contextWindow = firstPositive(item, ['context_length', 'context_window', 'contextWindow', 'max_context_length', 'max_input_tokens'])
+  if (contextWindow) meta.contextWindow = contextWindow
+  const maxOutputTokens = firstPositive(item, [
+    'max_output_tokens',
+    'max_completion_tokens',
+    'maxOutputTokens',
+    'output_token_limit',
+    'top_provider.max_completion_tokens',
+    'top_provider.max_output_tokens'
+  ])
+  if (maxOutputTokens) meta.maxOutputTokens = maxOutputTokens
+  const inputModalities = sanitizeInputModalities(
+    item?.architecture?.input_modalities ?? item?.input_modalities ?? item?.inputModalities ?? item?.modalities?.input
+  )
+  if (inputModalities) meta.inputModalities = inputModalities
+  const outputModalities = sanitizeOutputModalities(
+    item?.architecture?.output_modalities ?? item?.output_modalities ?? item?.outputModalities ?? item?.modalities?.output
+  )
+  if (outputModalities) meta.outputModalities = outputModalities
+  let capabilities = sanitizeCapabilities(item.capabilities)
+  const params: string[] = Array.isArray(item.supported_parameters) ? item.supported_parameters.map(String) : []
+  if (params.length > 0) {
+    const derived = new Set(capabilities || [])
+    if (params.includes('tools') || params.includes('tool_choice') || params.includes('function_calling')) derived.add('function-call')
+    if (params.includes('reasoning') || params.includes('include_reasoning') || params.includes('reasoning_effort')) derived.add('reasoning')
+    if (params.includes('structured_outputs') || params.includes('response_format')) derived.add('structured-output')
+    if (derived.size > 0) capabilities = [...derived]
+  }
+  if (capabilities) meta.capabilities = capabilities
+  const reasoning = sanitizeReasoning(item.reasoning)
+  if (reasoning) meta.reasoning = reasoning
+  return meta
+}
+
+/** Metadata available on Gemini `/v1beta/models` entries (context window, max output, thinking flag). */
+function geminiFetchedMeta(item: any): Partial<FetchedModel> {
+  const meta: Partial<FetchedModel> = {}
+  const contextWindow = positiveInt(item?.inputTokenLimit)
+  if (contextWindow) meta.contextWindow = contextWindow
+  const maxOutputTokens = positiveInt(item?.outputTokenLimit)
+  if (maxOutputTokens) meta.maxOutputTokens = maxOutputTokens
+  const inputModalities = sanitizeInputModalities(item?.inputModalities)
+  if (inputModalities) meta.inputModalities = inputModalities
+  const outputModalities = sanitizeOutputModalities(item?.outputModalities)
+  if (outputModalities) meta.outputModalities = outputModalities
+  if (item?.thinking === true) {
+    meta.capabilities = ['reasoning']
+    meta.reasoning = {}
+  }
+  return meta
+}
+
 export async function fetchProviderModels(provider: ProviderConfig): Promise<FetchModelsResult> {
   requireKey(provider)
   if (!provider.baseUrl) throw new GatewayError('尚未配置 API 地址', 400)
@@ -1490,7 +1564,7 @@ export async function fetchProviderModels(provider: ProviderConfig): Promise<Fet
           if (methods.length && !methods.includes('generateContent')) continue
           const id = String(item.name || '').replace(/^models\//, '')
           if (!id) continue
-          models.push({ id, name: item.displayName || id })
+          models.push({ id, name: item.displayName || id, ...geminiFetchedMeta(item) })
         }
         if (!json?.nextPageToken) break
         pageToken = json.nextPageToken
@@ -1509,7 +1583,13 @@ export async function fetchProviderModels(provider: ProviderConfig): Promise<Fet
       const id = typeof item === 'string' ? item : item?.id || item?.name || item?.model
       if (!id || seen.has(String(id))) continue
       seen.add(String(id))
-      models.push({ id: String(id), name: typeof item === 'object' ? item?.name || item?.display_name || undefined : undefined, ownedBy: item?.owned_by, created: item?.created })
+      models.push({
+        id: String(id),
+        name: typeof item === 'object' ? item?.name || item?.display_name || undefined : undefined,
+        ownedBy: item?.owned_by,
+        created: item?.created,
+        ...openAIFetchedMeta(item)
+      })
     }
     return { models, total: models.length, triedEndpoint: endpoint }
   } catch (error: any) {

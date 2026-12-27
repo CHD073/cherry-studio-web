@@ -21,6 +21,7 @@ import type {
   UsageRange
 } from '../../shared/types'
 import { newId } from '../security'
+import { withDefaultMaxTokens } from '../modelMeta'
 import { getState, localDayKey, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
@@ -515,11 +516,21 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+export interface RoutedChatOptions {
+  /** Fallback output limit when the client sent none and the resolved model has no maxOutputTokens. */
+  defaultMaxTokens?: number
+}
+
 /**
  * Resolve `requested` (alias-aware) and execute a chat completion with retries on retryable
  * failures (429 / 5xx) and, when enabled, ordered fallback models.
  */
-export async function runRoutedChat(requestedModel: unknown, body: Record<string, any>, signal?: AbortSignal): Promise<RoutedChatResult> {
+export async function runRoutedChat(
+  requestedModel: unknown,
+  body: Record<string, any>,
+  signal?: AbortSignal,
+  options: RoutedChatOptions = {}
+): Promise<RoutedChatResult> {
   const requested = typeof requestedModel === 'string' ? requestedModel.trim() : ''
   const aliasRecord = requested ? findAliasForRequest(requested) : null
   const alias = aliasRecord?.alias
@@ -527,7 +538,7 @@ export async function runRoutedChat(requestedModel: unknown, body: Record<string
   const effectiveRequested = aliasRecord ? aliasRecord.target : requested
   const group = effectiveRequested ? findModelGroupForRequest(effectiveRequested) : null
   if (group) {
-    const groupResult = await executeModelGroupChat(group, body, signal)
+    const groupResult = await executeModelGroupChat(group, body, signal, options)
     return alias ? { ...groupResult, alias } : groupResult
   }
   const gov = getState().governance
@@ -581,7 +592,12 @@ export async function runRoutedChat(requestedModel: unknown, body: Record<string
           ...(alias ? { alias } : {})
         }
       }
-      const result = await createChatCompletion(candidate.provider, candidate.model.id, { ...body, model: candidate.model.id }, { signal })
+      const result = await createChatCompletion(
+        candidate.provider,
+        candidate.model.id,
+        withDefaultMaxTokens({ ...body, model: candidate.model.id }, candidate.model, options.defaultMaxTokens),
+        { signal }
+      )
       attempts += 1
       if (result.ok) {
         return {

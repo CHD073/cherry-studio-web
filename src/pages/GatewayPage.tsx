@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, GatewayState } from '../../shared/types'
 import { api, errorMessage, getAdminToken } from '../api'
+import { capabilityLabel, modelMetaSummary } from '../modelMeta'
 import { cn, copyText, formatCacheHitRate, formatDuration, formatNumber, formatTime, formatTokens, relativeTime, truncate } from '../utils'
 import {
   Badge,
@@ -919,7 +920,10 @@ function ModelsCard({
         </div>
       ) : (
         <div className="scroll-area mt-4 grid max-h-[460px] grid-cols-1 gap-2 overflow-y-auto pr-1 md:grid-cols-2 2xl:grid-cols-3">
-          {filtered.map((model) => (
+          {filtered.map((model) => {
+            const metaSummary = modelMetaSummary(model)
+            const capabilityText = (model.capabilities || []).map(capabilityLabel)
+            return (
             <div
               key={model.qualified}
               className="group flex flex-col gap-2 rounded-xl border border-line bg-surface-2/50 p-3 transition-all hover:border-brand/35 hover:bg-brand-soft/30"
@@ -937,6 +941,11 @@ function ModelsCard({
                     )}
                   </div>
                   <div className="mt-0.5 truncate text-[11.5px] text-ink-2">{model.providerName}</div>
+                  {metaSummary && (
+                    <div className="mt-0.5 break-words text-[11px] leading-relaxed text-ink-3" title={metaSummary}>
+                      {metaSummary}
+                    </div>
+                  )}
                 </div>
                 <Button variant="ghost" size="xs" onClick={() => onUse(model)} className="shrink-0 text-brand hover:bg-brand-soft">
                   测试
@@ -944,10 +953,13 @@ function ModelsCard({
               </div>
               <div className="flex items-center justify-between gap-2 text-[11px] text-ink-3">
                 <code className="min-w-0 break-all rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{model.qualified}</code>
-                <span className="shrink-0">{model.capabilities?.slice(0, 1)[0] || ''}</span>
+                <span className="shrink-0" title={capabilityText.join(' · ')}>
+                  {capabilityText.slice(0, 2).join(' · ')}
+                </span>
               </div>
             </div>
-          ))}
+            )
+          })}
         </div>
       )}
       {models.length > 0 && filtered.length > 0 && (
