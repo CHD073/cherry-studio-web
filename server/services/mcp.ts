@@ -2,7 +2,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { dirname, resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type {
   McpPromptInfo,
@@ -20,7 +21,18 @@ import { newId } from '../security'
 import { getState, persist } from '../store'
 import { GatewayError } from './llm'
 
-const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+/** Locate the project root both from `server/services` (tsx) and from the `dist-server` bundle. */
+function findProjectRoot(start: string): string {
+  let dir = start
+  for (let i = 0; i < 6; i++) {
+    if (existsSync(join(dir, 'package.json')) && (existsSync(join(dir, 'server')) || existsSync(join(dir, 'dist')))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return resolve(start, '..', '..')
+}
+const PROJECT_ROOT = findProjectRoot(dirname(fileURLToPath(import.meta.url)))
 const CONNECT_TIMEOUT_MS = Number(process.env.MCP_CONNECT_TIMEOUT_MS || 60000)
 const CALL_TIMEOUT_MS = Number(process.env.MCP_CALL_TIMEOUT_MS || 60000)
 

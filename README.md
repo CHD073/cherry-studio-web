@@ -768,7 +768,7 @@ docker compose up -d --build
 
 要点：
 
-- 镜像构建分三个阶段：`deps`（完整依赖 + `pnpm build`）→ `prod-deps`（`pnpm prune --prod`）→ 运行镜像（只保留生产依赖、`dist/`、`server/`、`shared/`、`package.json`、`tsconfig.json`）
+- 镜像构建分阶段：`deps`（完整依赖）→ `build`（`pnpm build` 构建前端 + `node scripts/build-server.mjs` 用 esbuild 把服务端预编译为单文件 `dist-server/index.js`，第三方依赖保持 external）→ `prod-deps`（`pnpm prune --prod`）→ 运行镜像（只保留生产依赖、`dist/`、`dist-server/`、`server/`（演示 MCP 脚本等）、`shared/`、`package.json`、`tsconfig.json`）；容器以 `node dist-server/index.js` 启动，不再通过 `tsx` 运行 TypeScript，省去 tsx CLI 与 esbuild 常驻进程（空闲内存约 120MB → 70MB 左右）；本地可用 `pnpm build:server` 生成 `dist-server/index.js`
 - Dockerfile 不使用外部 `# syntax=...` 前端镜像，兼容只代理 Docker Hub 镜像的 registry mirror；构建阶段默认以 `NODE_OPTIONS=--max-old-space-size=1024` 限制 Node 堆，可用 compose 构建参数 `APT_MIRROR=mirrors.aliyun.com`（默认 `deb.debian.org`）替换运行阶段 apt 源；内存较小的主机建议配置 swap（如 4GB）后再构建
 - 运行镜像以非 root 的 `node` 用户（uid 1000）运行；数据目录绑定为 `./data:/data`，请确保宿主机 `./data` 对 uid 1000 可写（Linux 上可执行 `chown -R 1000:1000 ./data`；Windows Docker Desktop 通常无需处理）
 - 容器内固定 `NODE_ENV=production`、`HOST=0.0.0.0`、`PORT=8787`、`CHERRY_WEB_DATA_DIR=/data`；Compose 将端口发布到 `${CSW_BIND}:${CSW_PORT}`，默认 `127.0.0.1:8787`（仅本机），对外开放可设 `CSW_BIND=0.0.0.0`

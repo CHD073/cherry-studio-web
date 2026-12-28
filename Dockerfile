@@ -18,7 +18,7 @@ RUN pnpm install --frozen-lockfile
 
 FROM deps AS build
 COPY . .
-RUN pnpm build
+RUN pnpm build && node scripts/build-server.mjs
 
 FROM deps AS prod-deps
 # Remove devDependencies (vite, typescript, tailwind, concurrently, ...) from the runtime tree.
@@ -45,6 +45,7 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
 
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/dist-server ./dist-server
 COPY --from=build /app/server ./server
 COPY --from=build /app/shared ./shared
 COPY --from=build /app/package.json ./package.json
@@ -58,4 +59,5 @@ EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD node -e "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "node_modules/tsx/dist/cli.mjs", "server/index.ts"]
+# Run the precompiled bundle (plain node) instead of tsx to avoid the tsx CLI + esbuild processes.
+CMD ["node", "dist-server/index.js"]
