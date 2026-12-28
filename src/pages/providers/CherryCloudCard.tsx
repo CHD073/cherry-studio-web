@@ -540,7 +540,7 @@ export function CherryCloudCard({
                       </button>
                     )}
                   </div>
-                  <div className="grid items-start gap-2.5 lg:grid-cols-2">
+                  <div className="grid gap-2.5 lg:grid-cols-2">
                     {status.models.map((model) => {
                       const summary = modelMetaSummary(model)
                       const manualCount = model.manualFields?.length || 0
@@ -548,16 +548,18 @@ export function CherryCloudCard({
                       const isTesting = Boolean(testingModels[model.id])
                       const test = modelTests[model.id]
                       return (
-                        <div key={model.id} className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[13px] font-semibold text-ink">{model.name}</span>
-                            {!model.enabled && (
-                              <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
-                                不对外显示
-                              </Badge>
-                            )}
-                            {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在同步模型时会恢复为自动值">手动 {manualCount}</Badge>}
-                            <div className="ml-auto flex shrink-0 items-center gap-1">
+                        <div key={model.id} className="flex h-full flex-col rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                              <span className="break-words text-[13px] font-semibold leading-5 text-ink">{model.name}</span>
+                              {!model.enabled && (
+                                <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
+                                  不对外显示
+                                </Badge>
+                              )}
+                              {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在同步模型时会恢复为自动值">手动 {manualCount}</Badge>}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
                               {busyModel && <Spinner className="mr-0.5 h-3.5 w-3.5" />}
                               {!isTesting && test && (
                                 test.ok ? (
