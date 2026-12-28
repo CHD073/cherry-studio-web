@@ -87,15 +87,6 @@ async function api(method, path, body, headers = {}, opts = {}) {
   return { status: res.status, json, text, headers: res.headers }
 }
 
-/** Publish a real model as an exposed single model ("对外模型") and remember it for cleanup. */
-async function expose(target, name, extra = {}) {
-  const res = await api('POST', '/api/exposed-models', { target, ...(name ? { name } : {}), ...extra })
-  if (res.status !== 201) throw new Error(`发布对外模型失败 ${target}: ${res.status} ${res.text.slice(0, 200)}`)
-  const entry = (res.json?.models || []).find((item) => item.target === target)
-  if (entry && !created.exposed.includes(entry.id)) created.exposed.push(entry.id)
-  return { res, entry, state: res.json }
-}
-
 // ---------------------------------------------------------------------------
 // Mock upstream
 // ---------------------------------------------------------------------------
@@ -957,169 +948,92 @@ async function testProviders(mockUrl) {
   return { openaiProvider, anthropicProvider, geminiProvider }
 }
 
-async function testExposedModels(providers) {
-  section('对外模型（发布清单）')
+async function testModelDisplayAndTest(providers) {
+  section('模型对外显示开关与单模型连接测速')
   const { openaiProvider, anthropicProvider, geminiProvider } = providers
   const targetOf = (provider, id) => `${provider.id}:${id}`
 
-  // Add an enabled real model that stays unexposed, to prove real models are not reachable until published.
-  const addUnexposed = await api('POST', `/api/providers/${openaiProvider.id}/models`, { models: [{ id: 'mock-unexposed', name: 'Mock Unexposed' }], source: 'manual' })
-  check('添加一个不发布的真实模型用于对照', addUnexposed.status === 200 && addUnexposed.json?.provider?.models?.some((m) => m.id === 'mock-unexposed'))
-
-  const init = await api('GET', '/api/exposed-models')
-  const realTargets = (init.json?.realModels || []).map((m) => m.target)
-  check(
-    'GET /api/exposed-models 初始为空并列出已启用真实模型',
-    init.status === 200 &&
-      Array.isArray(init.json?.models) &&
-      init.json.models.length === 0 &&
-      realTargets.includes(targetOf(openaiProvider, 'mock-chat')) &&
-      realTargets.includes(targetOf(openaiProvider, 'mock-reasoner')) &&
-      realTargets.includes(targetOf(openaiProvider, 'mock-unexposed')) &&
-      realTargets.includes(targetOf(anthropicProvider, 'claude-mock')) &&
-      realTargets.includes(targetOf(geminiProvider, 'gemini-mock')) &&
-      !realTargets.includes(targetOf(openaiProvider, 'extra-model')),
-    JSON.stringify({ models: init.json?.models?.length, realTargets }).slice(0, 360)
-  )
-
-  const gwBefore = await api('GET', '/api/gateway')
-  check('未发布任何对外模型时网关模型列表为空', gwBefore.status === 200 && Array.isArray(gwBefore.json?.models) && gwBefore.json.models.length === 0, JSON.stringify(gwBefore.json?.models).slice(0, 200))
-
-  const badTarget = await api('POST', '/api/exposed-models', { target: 'nope:model' })
-  check('发布不存在的真实模型返回 400 model_not_found', badTarget.status === 400 && badTarget.json?.error === 'model_not_found', JSON.stringify(badTarget.json).slice(0, 200))
-  const badName = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'bad name:1' })
-  const badNameCases = []
-  for (const invalidName of ['has  two', 'has:colon', 'bad😀', '-leading']) {
-    const res = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: invalidName })
-    badNameCases.push({ name: invalidName, status: res.status, error: res.json?.error })
-  }
-  check(
-    '非法对外模型名（冒号 / 连续空格 / 非字母数字开头 / 表情符号）返回 400 invalid_input',
-    badName.status === 400 && badName.json?.error === 'invalid_input' && badNameCases.every((item) => item.status === 400 && item.error === 'invalid_input'),
-    JSON.stringify({ colon: badName.status, cases: badNameCases }).slice(0, 320)
-  )
-  const groupTarget = await api('POST', '/api/exposed-models', { target: 'group:whatever', name: 'whatever' })
-  check('对外模型不能指向模型组', groupTarget.status === 400 && groupTarget.json?.error === 'invalid_input', JSON.stringify(groupTarget.json).slice(0, 200))
-
-  const single = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-chat') })
-  const chatEntry = (single.json?.models || []).find((m) => m.target === targetOf(openaiProvider, 'mock-chat'))
-  if (chatEntry?.id) created.exposed.push(chatEntry.id)
-  const chatReal = (single.json?.realModels || []).find((m) => m.target === targetOf(openaiProvider, 'mock-chat'))
-  check(
-    'POST /api/exposed-models 发布单个模型（默认名称 = 真实模型 ID）',
-    single.status === 201 &&
-      chatEntry?.name === 'mock-chat' &&
-      chatEntry?.enabled === true &&
-      chatEntry?.available === true &&
-      chatEntry?.providerId === openaiProvider.id &&
-      chatEntry?.modelId === 'mock-chat' &&
-      chatReal?.exposedId === chatEntry?.id &&
-      chatReal?.exposedName === 'mock-chat',
-    JSON.stringify({ entry: chatEntry, real: chatReal }).slice(0, 360)
-  )
-
-  const dupTarget = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-chat'), name: 'another-name' })
-  check('重复发布同一个真实模型返回 409 already_exists', dupTarget.status === 409 && dupTarget.json?.error === 'already_exists', JSON.stringify(dupTarget.json).slice(0, 200))
-  const dupName = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-chat' })
-  check('对外模型名称冲突返回 409 already_exists', dupName.status === 409 && dupName.json?.error === 'already_exists', JSON.stringify(dupName.json).slice(0, 200))
-
-  // Chinese + single-space public names: trimmed on save, listed by /api/gateway, renamable.
-  const cnExposedName = `深度求索 V4 Flash ${SUFFIX}`
-  const cnRenamedName = `通义 千问 Plus ${SUFFIX}`
-  const cnExposed = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: `  ${cnExposedName}  `, displayName: 'DeepSeek V4 Flash' })
-  const cnEntry = (cnExposed.json?.models || []).find((m) => m.name === cnExposedName)
-  if (cnEntry?.id) created.exposed.push(cnEntry.id)
-  const gwCn = (await api('GET', '/api/gateway')).json?.models || []
-  const cnRenamed = cnEntry?.id ? await api('PATCH', `/api/exposed-models/${cnEntry.id}`, { name: cnRenamedName }) : { status: 0, json: null }
-  const gwCnAfter = (await api('GET', '/api/gateway')).json?.models || []
-  const cnDeleted = cnEntry?.id ? await api('DELETE', `/api/exposed-models/${cnEntry.id}`) : { status: 0, json: null }
-  if (cnEntry?.id) created.exposed = created.exposed.filter((id) => id !== cnEntry.id)
-  check(
-    '对外模型名支持中文与单个空格：自动去首尾空格、可改名并出现在网关模型列表',
-    cnExposed.status === 201 &&
-      Boolean(cnEntry?.id) &&
-      cnEntry?.displayName === 'DeepSeek V4 Flash' &&
-      gwCn.some((m) => m.id === cnExposedName && m.qualified === cnExposedName && m.name === 'DeepSeek V4 Flash') &&
-      cnRenamed.status === 200 &&
-      (cnRenamed.json?.models || []).some((m) => m.id === cnEntry.id && m.name === cnRenamedName) &&
-      !gwCnAfter.some((m) => m.id === cnExposedName) &&
-      gwCnAfter.some((m) => m.id === cnRenamedName) &&
-      cnDeleted.status === 200,
-    JSON.stringify({ create: cnExposed.status, entry: cnEntry && { name: cnEntry.name, display: cnEntry.displayName }, gwIds: gwCn.map((m) => m.id).slice(0, 6), rename: cnRenamed.status, gwAfter: gwCnAfter.map((m) => m.id).slice(0, 6), del: cnDeleted.status }).slice(0, 420)
-  )
-
-  const batch = await api('POST', '/api/exposed-models', {
-    items: [
-      { target: targetOf(openaiProvider, 'mock-reasoner') },
-      { target: targetOf(anthropicProvider, 'claude-mock'), displayName: 'Claude Mock' },
-      { target: targetOf(geminiProvider, 'gemini-mock') }
-    ]
+  // Add a model with enabled=false ("不对外显示"): hidden from standalone /v1, still usable in model groups & tests.
+  const addHidden = await api('POST', `/api/providers/${openaiProvider.id}/models`, {
+    models: [{ id: 'mock-unexposed', name: 'Mock Unexposed', enabled: false }],
+    source: 'manual'
   })
-  for (const entry of batch.json?.models || []) {
-    if (!created.exposed.includes(entry.id)) created.exposed.push(entry.id)
-  }
-  const names = (batch.json?.models || []).map((m) => m.name)
+  const hiddenModel = addHidden.json?.provider?.models?.find((m) => m.id === 'mock-unexposed')
   check(
-    'POST /api/exposed-models 支持批量发布并校验名称 / 目标',
-    batch.status === 201 &&
-      names.length === 4 &&
-      ['mock-chat', 'mock-reasoner', 'claude-mock', 'gemini-mock'].every((name) => names.includes(name)) &&
-      (batch.json?.models || []).find((m) => m.name === 'claude-mock')?.displayName === 'Claude Mock' &&
-      !names.includes('mock-unexposed'),
-    JSON.stringify(names).slice(0, 240)
+    '添加不对外显示的模型（enabled=false）',
+    addHidden.status === 200 && hiddenModel?.enabled === false,
+    JSON.stringify(hiddenModel).slice(0, 200)
   )
 
-  const batchConflict = await api('POST', '/api/exposed-models', {
-    items: [
-      { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'fresh-name' },
-      { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'fresh-name-2' }
-    ]
-  })
-  const afterConflict = await api('GET', '/api/exposed-models')
+  // Verify GET /api/model-groups returns realModels including BOTH public and hidden models.
+  const mgInit = await api('GET', '/api/model-groups')
+  const realModels = mgInit.json?.realModels || []
   check(
-    '批量发布校验失败时不会部分写入',
-    batchConflict.status === 400 && afterConflict.json?.models?.length === 4 && !(afterConflict.json?.models || []).some((m) => m.name === 'fresh-name'),
-    JSON.stringify({ status: batchConflict.status, models: afterConflict.json?.models?.length }).slice(0, 200)
+    'GET /api/model-groups 返回 realModels（包含对外显示与不对外显示的全部已启用供应商模型）',
+    mgInit.status === 200 &&
+      realModels.some((m) => m.target === targetOf(openaiProvider, 'mock-chat') && m.publicDisplay === true) &&
+      realModels.some((m) => m.target === targetOf(openaiProvider, 'mock-unexposed') && m.publicDisplay === false) &&
+      realModels.some((m) => m.target === targetOf(openaiProvider, 'extra-model') && m.publicDisplay === false) &&
+      realModels.some((m) => m.target === targetOf(anthropicProvider, 'claude-mock') && m.publicDisplay === true) &&
+      realModels.some((m) => m.target === targetOf(geminiProvider, 'gemini-mock') && m.publicDisplay === true),
+    JSON.stringify(realModels.map((m) => [m.target, m.publicDisplay])).slice(0, 360)
   )
 
-  // Rename / edit / toggle / delete a temporary exposed entry.
-  const temp = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-temp-exposed', displayName: 'Temp', description: '临时条目' })
-  const tempEntry = (temp.json?.models || []).find((m) => m.target === targetOf(openaiProvider, 'mock-unexposed'))
-  if (tempEntry?.id) created.exposed.push(tempEntry.id)
-  check('发布带自定义名称 / 显示名 / 描述的对外模型', temp.status === 201 && tempEntry?.name === 'mock-temp-exposed' && tempEntry?.displayName === 'Temp' && tempEntry?.description === '临时条目', JSON.stringify(tempEntry).slice(0, 260))
+  // Per-model connectivity test endpoint: POST /api/providers/:id/models/test
+  const testMissingId = await api('POST', `/api/providers/${openaiProvider.id}/models/test`, {})
+  check('单模型测速缺少 modelId 返回 400 invalid_input', testMissingId.status === 400 && testMissingId.json?.error === 'invalid_input', JSON.stringify(testMissingId.json).slice(0, 160))
 
-  const renameConflict = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'mock-chat' })
-  check('重命名为已占用的对外模型名返回 409', renameConflict.status === 409 && renameConflict.json?.error === 'already_exists', JSON.stringify(renameConflict.json).slice(0, 180))
-  const renameBad = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'has  two' })
-  check('重命名为非法名称（连续空格）返回 400', renameBad.status === 400 && renameBad.json?.error === 'invalid_input', JSON.stringify(renameBad.json).slice(0, 180))
-  const targetChange = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { target: targetOf(openaiProvider, 'mock-chat') })
-  check('不允许修改对外模型的目标模型', targetChange.status === 400 && targetChange.json?.error === 'invalid_input', JSON.stringify(targetChange.json).slice(0, 180))
-  const renamed = await api('PATCH', `/api/exposed-models/${tempEntry.id}`, { name: 'mock-temp-renamed', displayName: '', enabled: false })
-  const renamedEntry = (renamed.json?.models || []).find((m) => m.id === tempEntry.id)
+  const testPublic = await api('POST', `/api/providers/${openaiProvider.id}/models/test`, { modelId: 'mock-chat' })
   check(
-    'PATCH /api/exposed-models/:id 修改名称 / 显示名 / 启停',
-    renamed.status === 200 && renamedEntry?.name === 'mock-temp-renamed' && renamedEntry?.enabled === false && renamedEntry?.displayName === undefined,
-    JSON.stringify(renamedEntry).slice(0, 240)
+    'POST /api/providers/:id/models/test 测试 OpenAI 对外显示模型并返回耗时',
+    testPublic.status === 200 && testPublic.json?.ok === true && testPublic.json?.modelId === 'mock-chat' && typeof testPublic.json?.latencyMs === 'number' && testPublic.json.latencyMs > 0,
+    JSON.stringify(testPublic.json).slice(0, 220)
   )
-  const deleted = await api('DELETE', `/api/exposed-models/${tempEntry.id}`)
-  created.exposed = created.exposed.filter((id) => id !== tempEntry.id)
-  check(
-    'DELETE /api/exposed-models/:id 删除对外模型并释放真实模型',
-    deleted.status === 200 && !(deleted.json?.models || []).some((m) => m.id === tempEntry.id) && (deleted.json?.realModels || []).some((m) => m.target === targetOf(openaiProvider, 'mock-unexposed') && !m.exposedId),
-    JSON.stringify((deleted.json?.realModels || []).filter((m) => m.target === targetOf(openaiProvider, 'mock-unexposed'))).slice(0, 240)
-  )
-  const delMissing = await api('DELETE', `/api/exposed-models/${tempEntry.id}`)
-  check('删除不存在的对外模型返回 404', delMissing.status === 404 && delMissing.json?.error === 'not_found', JSON.stringify(delMissing.json).slice(0, 160))
 
-  // Namespace rules: model groups may share their name with an exposed single model; an enabled
-  // group wins and shadows the single model under the plain public name (no `group:` entries).
-  // Unexposed real model ids do not occupy public names; aliases stay exclusive.
+  const testHidden = await api('POST', `/api/providers/${openaiProvider.id}/models/test`, { modelId: 'mock-unexposed' })
+  check(
+    '关闭对外显示的模型仍可直接测试连接（关闭不是停用）',
+    testHidden.status === 200 && testHidden.json?.ok === true && testHidden.json?.modelId === 'mock-unexposed' && testHidden.json?.latencyMs > 0,
+    JSON.stringify(testHidden.json).slice(0, 220)
+  )
+
+  const testAnthropic = await api('POST', `/api/providers/${anthropicProvider.id}/models/test`, { modelId: 'claude-mock' })
+  const testGemini = await api('POST', `/api/providers/${geminiProvider.id}/models/test`, { modelId: 'gemini-mock' })
+  check(
+    '单模型连接测试兼容 Anthropic 与 Gemini 协议',
+    testAnthropic.status === 200 && testAnthropic.json?.ok === true && testGemini.status === 200 && testGemini.json?.ok === true,
+    JSON.stringify({ anthropic: testAnthropic.json, gemini: testGemini.json }).slice(0, 300)
+  )
+
+  const testDraftBad = await api('POST', `/api/providers/${openaiProvider.id}/models/test`, { modelId: 'mock-chat', apiKey: 'wrong-key' })
+  check(
+    '单模型测试支持未保存草稿凭据：错误密钥返回 ok=false 与可读错误',
+    testDraftBad.status === 200 && testDraftBad.json?.ok === false && /401|鉴权失败|invalid/i.test(testDraftBad.json?.message || ''),
+    JSON.stringify(testDraftBad.json).slice(0, 240)
+  )
+
+  // Toggling enabled on/off immediately updates /api/gateway models list.
+  const showHidden = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'mock-unexposed', enabled: true })
+  const gwShown = (await api('GET', '/api/gateway')).json?.models || []
+  const hideAgain = await api('PATCH', `/api/providers/${openaiProvider.id}/models`, { modelId: 'mock-unexposed', enabled: false })
+  const gwHidden = (await api('GET', '/api/gateway')).json?.models || []
+  check(
+    'PATCH /api/providers/:id/models 切换对外显示实时控制网关模型列表',
+    showHidden.status === 200 &&
+      gwShown.some((m) => m.id === 'mock-unexposed') &&
+      hideAgain.status === 200 &&
+      !gwHidden.some((m) => m.id === 'mock-unexposed'),
+    JSON.stringify({ shown: gwShown.some((m) => m.id === 'mock-unexposed'), hidden: gwHidden.some((m) => m.id === 'mock-unexposed') })
+  )
+
+  // Namespace rules: model groups may share their name with a publicly displayed single model;
+  // an enabled group wins and shadows the single model under the plain name (no `group:` entries).
   const groupClash = await api('POST', '/api/model-groups', { name: 'mock-chat', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
   const clashGroupId = groupClash.json?.groups?.find((g) => g.name === 'mock-chat')?.id
   const gwClash = await api('GET', '/api/gateway')
   const clashModels = gwClash.json?.models || []
   check(
-    '模型组可以与对外模型同名：启用组优先并覆盖单模型，只列 plain 名称',
+    '模型组可以与对外显示单模型同名：启用组优先并覆盖单模型，只列 plain 名称',
     groupClash.status === 201 &&
       Boolean(clashGroupId) &&
       clashModels.filter((m) => m.id === 'mock-chat').length === 1 &&
@@ -1135,48 +1049,34 @@ async function testExposedModels(providers) {
       '删除同名模型组后同名单模型恢复并重新出现在网关列表',
       delClash.status === 200 &&
         !(delClash.json?.groups || []).some((g) => g.id === clashGroupId) &&
-        (gwRestored.json?.models || []).some((m) => m.qualified === 'mock-chat' && m.kind === 'model' && m.providerId === openaiProvider.id),
+        (gwRestored.json?.models || []).some((m) => m.id === 'mock-chat' && m.qualified === targetOf(openaiProvider, 'mock-chat') && m.kind === 'model' && m.providerId === openaiProvider.id),
       JSON.stringify((gwRestored.json?.models || []).filter((m) => m.id === 'mock-chat')).slice(0, 260)
     )
   }
-  const groupOverUnexposed = await api('POST', '/api/model-groups', { name: 'mock-unexposed', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
-  const groupOverUnexposedId = groupOverUnexposed.json?.groups?.find((g) => g.name === 'mock-unexposed')?.id
-  if (groupOverUnexposedId) {
-    created.modelGroups.push(groupOverUnexposedId)
-    await api('DELETE', `/api/model-groups/${groupOverUnexposedId}`)
-    created.modelGroups = created.modelGroups.filter((id) => id !== groupOverUnexposedId)
-  }
-  check('模型组可以使用未发布真实模型的 ID 作为名称（真实模型不占用公开名称）', groupOverUnexposed.status === 201 && Boolean(groupOverUnexposedId), JSON.stringify(groupOverUnexposed.json).slice(0, 220))
-  const exposedOverUnexposed = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-unexposed' })
-  const tmpExposed = exposedOverUnexposed.status === 201 ? (exposedOverUnexposed.json?.models || []).find((m) => m.name === 'mock-unexposed') : null
-  if (tmpExposed?.id) {
-    created.exposed.push(tmpExposed.id)
-    await api('DELETE', `/api/exposed-models/${tmpExposed.id}`)
-    created.exposed = created.exposed.filter((id) => id !== tmpExposed.id)
-  }
-  check('真实模型可以用自己的 ID 发布为对外模型', exposedOverUnexposed.status === 201 && tmpExposed?.available === true, JSON.stringify(exposedOverUnexposed.json?.message || '').slice(0, 200))
 
-  // Publishing a single model whose name equals an enabled group is allowed, but the group shadows it.
-  const preGroup = await api('POST', '/api/model-groups', { name: 'mock-grp-same', strategy: 'priority', members: [{ model: targetOf(openaiProvider, 'mock-chat') }] })
-  const preGroupId = preGroup.json?.groups?.find((g) => g.name === 'mock-grp-same')?.id
-  const overGroup = await api('POST', '/api/exposed-models', { target: targetOf(openaiProvider, 'mock-unexposed'), name: 'mock-grp-same' })
-  const overGroupEntry = overGroup.status === 201 ? (overGroup.json?.models || []).find((m) => m.name === 'mock-grp-same') : null
-  const gwOverGroup = overGroupEntry ? await api('GET', '/api/gateway') : null
-  const overGroupModels = (gwOverGroup?.json?.models || []).filter((m) => m.id === 'mock-grp-same')
+  // Hidden model can still be used as a model group member AND its plain ID can be used as a group name.
+  const groupHiddenMember = await api('POST', '/api/model-groups', {
+    name: 'mock-unexposed',
+    strategy: 'priority',
+    members: [{ model: targetOf(openaiProvider, 'mock-unexposed') }]
+  })
+  const hiddenGroupId = groupHiddenMember.json?.groups?.find((g) => g.name === 'mock-unexposed')?.id
+  const hiddenGroupPlay = hiddenGroupId
+    ? await api('POST', '/api/gateway/chat', { model: 'mock-unexposed', messages: [{ role: 'user', content: 'hidden member via group' }] })
+    : { status: 0, json: null }
+  if (hiddenGroupId) {
+    created.modelGroups.push(hiddenGroupId)
+    await api('DELETE', `/api/model-groups/${hiddenGroupId}`)
+    created.modelGroups = created.modelGroups.filter((id) => id !== hiddenGroupId)
+  }
   check(
-    '对外模型可以与已有启用模型组同名：组优先，单模型被覆盖且列表只出现一次',
-    preGroup.status === 201 &&
-      Boolean(preGroupId) &&
-      overGroup.status === 201 &&
-      Boolean(overGroupEntry?.id) &&
-      overGroupModels.length === 1 &&
-      overGroupModels[0]?.kind === 'group' &&
-      overGroupModels[0]?.qualified === 'mock-grp-same' &&
-      !(gwOverGroup?.json?.models || []).some((m) => m.qualified.startsWith('group:')),
-    JSON.stringify({ preGroup: preGroup.status, overGroup: overGroup.status, models: overGroupModels }).slice(0, 320)
+    '不对外显示的模型仍可作为模型组成员并正常通过模型组调用（且模型组可使用其同名）',
+    groupHiddenMember.status === 201 &&
+      Boolean(hiddenGroupId) &&
+      hiddenGroupPlay.status === 200 &&
+      hiddenGroupPlay.json?.choices?.[0]?.message?.content?.includes('Mock 回复'),
+    JSON.stringify({ create: groupHiddenMember.status, play: hiddenGroupPlay.status, body: hiddenGroupPlay.json }).slice(0, 320)
   )
-  if (overGroupEntry?.id) await api('DELETE', `/api/exposed-models/${overGroupEntry.id}`)
-  if (preGroupId) await api('DELETE', `/api/model-groups/${preGroupId}`)
 
   return { targetOf }
 }
@@ -1201,14 +1101,14 @@ async function testGateway(mockUrl, providers) {
   const list = await api('GET', '/v1/models', undefined, auth)
   const ids = (list.json?.data || []).map((m) => m.id)
   check(
-    'GET /v1/models 只列出已发布的对外模型',
+    'GET /v1/models 只列出开启「对外显示」的模型',
     list.status === 200 &&
       ['mock-chat', 'mock-reasoner', 'claude-mock', 'gemini-mock'].every((id) => ids.includes(id)) &&
       ids.length === 4 &&
       !ids.some((id) => id.includes(':')),
     ids.join(',')
   )
-  check('未发布的真实模型（含 providerId:modelId 引用与已停用模型）不出现在 /v1/models', !ids.includes(`${openaiProvider.id}:mock-chat`) && !ids.includes('mock-unexposed') && !ids.includes('extra-model'))
+  check('关闭「对外显示」的模型不出现在 /v1/models', !ids.includes('mock-unexposed') && !ids.includes('extra-model'))
 
   const xApiKey = await api('GET', '/v1/models', undefined, { 'x-api-key': key })
   check('支持 x-api-key 方式鉴权', xApiKey.status === 200)
@@ -1256,14 +1156,16 @@ async function testGateway(mockUrl, providers) {
 
   const missing = await api('POST', '/v1/chat/completions', { model: 'nope-model', messages: [{ role: 'user', content: 'hi' }] }, auth)
   check('未知模型返回 404 model_not_found', missing.status === 404 && missing.json?.error?.code === 'model_not_found')
-  const unexposed = await api('POST', '/v1/chat/completions', { model: 'mock-unexposed', messages: [{ role: 'user', content: 'hi' }] }, auth)
+  const hiddenPlain = await api('POST', '/v1/chat/completions', { model: 'mock-unexposed', messages: [{ role: 'user', content: 'hi' }] }, auth)
   check(
-    '未发布的真实模型即使已启用也不能调用（404，提示先在对外模型中添加）',
-    unexposed.status === 404 && unexposed.json?.error?.code === 'model_not_found' && /对外模型/.test(unexposed.json?.error?.message || ''),
-    JSON.stringify(unexposed.json).slice(0, 220)
+    '关闭对外显示的模型不能直接调用（404，提示未开启对外显示）',
+    hiddenPlain.status === 404 && hiddenPlain.json?.error?.code === 'model_not_found' && /未开启对外显示/.test(hiddenPlain.json?.error?.message || ''),
+    JSON.stringify(hiddenPlain.json).slice(0, 220)
   )
-  const rawRef = await api('POST', '/v1/chat/completions', { model: `${openaiProvider.id}:mock-chat`, messages: [{ role: 'user', content: 'hi' }] }, auth)
-  check('providerId:modelId 原始引用不能绕过对外模型清单（404）', rawRef.status === 404 && rawRef.json?.error?.code === 'model_not_found', JSON.stringify(rawRef.json).slice(0, 200))
+  const hiddenQualified = await api('POST', '/v1/chat/completions', { model: `${openaiProvider.id}:mock-unexposed`, messages: [{ role: 'user', content: 'hi' }] }, auth)
+  check('providerId:modelId 也不能绕过「对外显示」开关（404）', hiddenQualified.status === 404 && hiddenQualified.json?.error?.code === 'model_not_found', JSON.stringify(hiddenQualified.json).slice(0, 200))
+  const publicQualified = await api('POST', '/v1/chat/completions', { model: `${openaiProvider.id}:mock-chat`, messages: [{ role: 'user', content: '限定引用' }] }, auth)
+  check('已开启对外显示的模型支持 providerId:modelId 限定引用调用', publicQualified.status === 200 && publicQualified.json?.choices?.[0]?.message?.content?.includes('Mock 回复'), JSON.stringify(publicQualified.json).slice(0, 200))
 
   const badMessages = await api('POST', '/v1/chat/completions', { model: 'mock-chat', messages: [] }, auth)
   check('空 messages 返回 400 invalid_request', badMessages.status === 400 && badMessages.json?.error?.type === 'invalid_request_error')
@@ -2469,18 +2371,18 @@ async function testKnowledge(key, openaiProvider) {
     addModel.status === 200 && addModel.json?.provider?.models?.some((m) => m.id === 'mock-embed'),
     JSON.stringify(addModel.json).slice(0, 160)
   )
-  await expose(`${openaiProvider.id}:mock-embed`, 'mock-embed')
 
+  const expectedEmbedQualified = `${openaiProvider.id}:mock-embed`
   const st0 = await api('GET', '/api/knowledge')
   created.knowledge.prevEmbeddingModel = st0.json?.embeddingModel ?? ''
   check(
-    'GET /api/knowledge 返回初始状态并自动发现名称含 embed 的模型',
+    'GET /api/knowledge 返回初始状态并自动发现名称含 embed 的对外显示模型',
     st0.status === 200 &&
       st0.json?.enabled === true &&
       Array.isArray(st0.json?.bases) &&
       st0.json.bases.length === 0 &&
-      st0.json?.embeddingModels?.some((m) => m.qualified === 'mock-embed') &&
-      st0.json?.embeddingModel === 'mock-embed' &&
+      st0.json?.embeddingModels?.some((m) => m.id === 'mock-embed' && m.qualified === expectedEmbedQualified) &&
+      st0.json?.embeddingModel === expectedEmbedQualified &&
       st0.json?.embeddingModelAvailable === true,
     JSON.stringify({ model: st0.json?.embeddingModel, options: st0.json?.embeddingModels?.map((m) => m.qualified) })
   )
@@ -2513,11 +2415,11 @@ async function testKnowledge(key, openaiProvider) {
     embSingle.status === 200 && embSingle.json?.data?.length === 1 && embSingle.json.data[0].embedding.length === 128,
     JSON.stringify(embSingle.json).slice(0, 200)
   )
-  const embRaw = await api('POST', '/v1/embeddings', { model: `${openaiProvider.id}:mock-embed`, input: 'raw ref' }, auth)
+  const embHidden = await api('POST', '/v1/embeddings', { model: `${openaiProvider.id}:mock-unexposed`, input: 'hidden ref' }, auth)
   check(
-    '未发布的真实引用 providerId:modelId 不能调用 Embeddings（404）',
-    embRaw.status === 404 && embRaw.json?.error?.code === 'model_not_found',
-    JSON.stringify(embRaw.json).slice(0, 200)
+    '未开启对外显示的模型不能调用 Embeddings（404）',
+    embHidden.status === 404 && embHidden.json?.error?.code === 'model_not_found',
+    JSON.stringify(embHidden.json).slice(0, 200)
   )
   const vecA = emb.json?.data?.[0]?.embedding || []
   const vecB = emb.json?.data?.[1]?.embedding || []
@@ -3109,7 +3011,6 @@ async function testMediaRerank(key, openaiProvider) {
     source: 'manual'
   })
   check('为供应商添加图像 / 语音 / 转写 / Rerank 模型', add.status === 200 && add.json?.added === 4, JSON.stringify(add.json).slice(0, 180))
-  for (const id of ['mock-image', 'tts-mock', 'whisper-mock', 'rerank-mock']) await expose(`${openaiProvider.id}:${id}`, id)
 
   const imgNoAuth = await api('POST', '/v1/images/generations', { model: 'mock-image', prompt: 'x' })
   check('未带密钥访问 /v1/images/generations 返回 401', imgNoAuth.status === 401 && imgNoAuth.json?.error?.code === 'invalid_api_key', JSON.stringify(imgNoAuth.json).slice(0, 160))
@@ -3680,9 +3581,9 @@ async function testGovernance(key, keyInfo, openaiProvider) {
   const badTarget = await api('POST', '/api/aliases', { alias: `alias-bad-${SUFFIX}`, target: 'nope-model' })
   check('别名目标不存在返回 400 model_not_found', badTarget.status === 400 && badTarget.json?.error === 'model_not_found', JSON.stringify(badTarget.json).slice(0, 200))
   const unexposedTarget = await api('POST', '/api/aliases', { alias: `alias-unexposed-${SUFFIX}`, target: 'mock-unexposed' })
-  check('别名不能指向未发布的真实模型（400 model_not_found）', unexposedTarget.status === 400 && unexposedTarget.json?.error === 'model_not_found', JSON.stringify(unexposedTarget.json).slice(0, 200))
+  check('别名不能指向未开启对外显示的模型（400 model_not_found）', unexposedTarget.status === 400 && unexposedTarget.json?.error === 'model_not_found', JSON.stringify(unexposedTarget.json).slice(0, 200))
   const aliasOverExposed = await api('POST', '/api/aliases', { alias: 'mock-chat', target: 'gemini-mock' })
-  check('别名不能与对外模型重名（409 already_exists）', aliasOverExposed.status === 409 && aliasOverExposed.json?.error === 'already_exists', JSON.stringify(aliasOverExposed.json).slice(0, 200))
+  check('别名不能与对外显示的模型重名（409 already_exists）', aliasOverExposed.status === 409 && aliasOverExposed.json?.error === 'already_exists', JSON.stringify(aliasOverExposed.json).slice(0, 200))
   const aliasName = `claude-sonnet-4-5-${SUFFIX}`
   const createdRes = await api('POST', '/api/aliases', { alias: aliasName, target: 'mock-chat' })
   const aliasRec = createdRes.json?.aliases?.find((item) => item.alias === aliasName)
@@ -4146,8 +4047,7 @@ async function testBackup(mockUrl) {
       snapshot.data.gateway.logs.length > 0 &&
       Array.isArray(snapshot?.data?.modelGroups) &&
       snapshot.data.modelGroups.length > 0 &&
-      Array.isArray(snapshot?.data?.exposedModels) &&
-      snapshot.data.exposedModels.some((item) => item.name === 'mock-chat') &&
+      snapshot.data.providers.some((p) => p.models?.some((m) => m.id === 'mock-chat' && m.enabled === true) && p.models?.some((m) => m.id === 'mock-unexposed' && m.enabled === false)) &&
       Array.isArray(snapshot?.data?.tasks) &&
       Array.isArray(snapshot?.data?.channels) &&
       Array.isArray(snapshot?.data?.miniApps?.apps) &&
@@ -4173,8 +4073,7 @@ async function testBackup(mockUrl) {
       Boolean(restore.json?.restored) &&
       restore.json.restored.providers >= 1 &&
       restore.json.restored.channels >= 1 &&
-      restore.json.restored.exposedModels >= 1 &&
-      (await api('GET', '/api/exposed-models')).json?.models?.some((item) => item.name === 'mock-chat') &&
+      (await api('GET', '/api/gateway')).json?.models?.some((item) => item.id === 'mock-chat') &&
       !(routingAfter.json?.aliases || []).some((a) => a.alias === tempAlias) &&
       Boolean(b2.json?.lastRestoreAt),
     JSON.stringify({ restore: restore.json?.restored, aliases: routingAfter.json?.aliases?.map((a) => a.alias) }).slice(0, 360)
@@ -4662,18 +4561,33 @@ async function testCherryCloud(gatewayKey, cloud) {
     JSON.stringify({ pools, updatedAt: st1.json?.quotaUpdatedAt }).slice(0, 420)
   )
 
-  // Publish the four Cherry Cloud models as exposed models so clients can call them.
-  for (const id of ['deepseek-v4.1-flash-1214', 'glm-5.3-flash', 'qwen3.8-flash', 'deepseek-v4.1-flash(free)']) {
-    await expose(`cherryai-subscription:${id}`, id)
-  }
+  // Cherry Plus models default to enabled=true ("对外显示") and appear in the gateway immediately.
   const gw = await api('GET', '/api/gateway')
   const cloudModels = (gw.json?.models || []).filter((model) => model.providerId === 'cherryai-subscription')
   check(
-    'Cherry Plus 模型发布为对外模型后出现在网关模型列表',
+    'Cherry Plus 登录后已授权模型默认开启对外显示并出现在网关模型列表',
     cloudModels.length === 4 &&
-      cloudModels.some((model) => model.qualified === 'deepseek-v4.1-flash-1214' && model.id === 'deepseek-v4.1-flash-1214') &&
-      cloudModels.some((model) => model.id === 'deepseek-v4.1-flash(free)' && model.qualified === 'deepseek-v4.1-flash(free)'),
+      cloudModels.some((model) => model.id === 'deepseek-v4.1-flash-1214' && model.qualified === 'cherryai-subscription:deepseek-v4.1-flash-1214') &&
+      cloudModels.some((model) => model.id === 'deepseek-v4.1-flash(free)' && model.qualified === 'cherryai-subscription:deepseek-v4.1-flash(free)'),
     JSON.stringify(cloudModels.map((model) => model.qualified)).slice(0, 300)
+  )
+
+  // Toggle Cherry Plus model visibility off → hidden from gateway & direct calls, still testable via /models/test.
+  const hideCloudModel = await api('PATCH', '/api/providers/cherryai-subscription/models', { modelId: 'qwen3.8-flash', enabled: false })
+  const gwAfterHideCloud = (await api('GET', '/api/gateway')).json?.models || []
+  const hiddenCloudCall = await api('POST', '/v1/chat/completions', { model: 'qwen3.8-flash', messages: [{ role: 'user', content: 'hidden cloud' }] }, { Authorization: `Bearer ${gatewayKey}` })
+  const testHiddenCloud = await api('POST', '/api/providers/cherryai-subscription/models/test', { modelId: 'qwen3.8-flash' })
+  const showCloudModel = await api('PATCH', '/api/providers/cherryai-subscription/models', { modelId: 'qwen3.8-flash', enabled: true })
+  check(
+    'Cherry Plus 模型支持切换对外显示（关闭后隐藏且直调 404，但单模型闪电测速仍可用）',
+    hideCloudModel.status === 200 &&
+      !gwAfterHideCloud.some((m) => m.id === 'qwen3.8-flash') &&
+      hiddenCloudCall.status === 404 &&
+      testHiddenCloud.status === 200 &&
+      testHiddenCloud.json?.ok === true &&
+      testHiddenCloud.json?.latencyMs > 0 &&
+      showCloudModel.status === 200,
+    JSON.stringify({ hide: hideCloudModel.status, hiddenCall: hiddenCloudCall.status, test: testHiddenCloud.json, show: showCloudModel.status }).slice(0, 340)
   )
 
   const chat1 = await api('POST', '/v1/chat/completions', { model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: '你好 Cherry Plus' }] }, { Authorization: `Bearer ${gatewayKey}` })
@@ -5580,7 +5494,7 @@ async function main() {
     await testAdminAuth()
     await testCatalog()
     const providers = await testProviders(mockUrl)
-    await testExposedModels(providers)
+    await testModelDisplayAndTest(providers)
     const gatewayKeys = await testGateway(mockUrl, providers)
     await testAnthropicMessages(gatewayKeys.key)
     await testMcp()

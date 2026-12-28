@@ -26,6 +26,7 @@ import { getState, localDayKey, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
+import { listRealGatewayModels } from './realModels'
 import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import type { ModelConfig, ProviderConfig } from '../../shared/types'
 
@@ -36,6 +37,18 @@ import type { ModelConfig, ProviderConfig } from '../../shared/types'
 function validateAliasName(alias: string): void {
   if (!PUBLIC_MODEL_NAME_PATTERN.test(alias)) {
     throw new GatewayError(`别名${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
+  }
+}
+
+function assertAliasNameAvailable(alias: string, aliases: ModelAlias[], selfId?: string): void {
+  if (aliases.some((item) => item.id !== selfId && item.alias === alias)) {
+    throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
+  }
+  if (getState().modelGroups.some((group) => group.name === alias)) {
+    throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
+  }
+  if (listRealGatewayModels({ onlyPublic: true }).some((model) => model.id === alias)) {
+    throw new GatewayError(`名称「${alias}」已被对外显示的模型使用，请先关闭该模型的对外显示或换一个别名`, 409, 'already_exists')
   }
 }
 
@@ -80,8 +93,7 @@ export function createAlias(input: { alias?: unknown; target?: unknown }): Routi
   const target = String(input.target ?? '').trim()
   validateAliasName(alias)
   if (!target) throw new GatewayError('请填写别名指向的目标模型', 400, 'invalid_input')
-  if (aliases.some((item) => item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
-  if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
+  assertAliasNameAvailable(alias, aliases)
   const normalizedTarget = validateAliasTarget(aliases, target)
   const now = new Date().toISOString()
   aliases.push({ id: newId('alias'), alias, target: normalizedTarget, createdAt: now, updatedAt: now })
@@ -96,8 +108,7 @@ export function updateAlias(id: string, input: { alias?: unknown; target?: unkno
   if (input.alias !== undefined) {
     const alias = String(input.alias ?? '').trim()
     validateAliasName(alias)
-    if (aliases.some((item) => item.id !== id && item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
-    if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
+    assertAliasNameAvailable(alias, aliases, id)
     record.alias = alias
   }
   if (input.target !== undefined) {
