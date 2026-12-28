@@ -27,6 +27,8 @@ export function toPublicKeyInfo(key: GatewayKeyRecord): GatewayKeyInfo {
     mcpAccess: key.mcpAccess || 'all',
     mcpTools: Array.isArray(key.mcpTools) ? key.mcpTools : null,
     ...(key.limits && (key.limits.dailyRequests || key.limits.monthlyTokens) ? { limits: key.limits } : {}),
+    rotatedAt: key.rotatedAt || null,
+    copyable: Boolean(key.keyEnc),
     quotaUsage: (() => {
       const usage = getKeyUsage(key.id)
       return { day: usage.day, month: usage.month, dayRequests: usage.dayRequests, monthTokens: usage.monthTokens }

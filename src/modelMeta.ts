@@ -29,6 +29,12 @@ export const MODEL_CAPABILITY_OPTIONS = [
   'image-recognition',
   'video-recognition',
   'audio-recognition',
+  'audio-transcript',
+  'image-generation',
+  'video-generation',
+  'audio-generation',
+  'embedding',
+  'rerank',
   'computer-use',
   'file-search'
 ]

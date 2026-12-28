@@ -91,6 +91,7 @@ export function buildMemoryState(): MemoryAdminState {
     records,
     embeddingModel: knowledgeState.embeddingModel,
     embeddingModelAvailable: knowledgeState.embeddingModelAvailable,
+    embeddingModels: knowledgeState.embeddingModels,
     toolsExposed: memoryToolsAvailable()
   }
 }

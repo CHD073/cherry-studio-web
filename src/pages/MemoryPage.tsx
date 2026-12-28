@@ -18,6 +18,7 @@ import {
   PageState,
   SectionTitle,
   Select,
+  Spinner,
   Switch,
   Tabs,
   Textarea,
@@ -51,6 +52,7 @@ export function MemoryPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [toggling, setToggling] = useState(false)
+  const [changingModel, setChangingModel] = useState(false)
   const [namespaceFilter, setNamespaceFilter] = useState('all')
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -110,6 +112,40 @@ export function MemoryPage() {
       toast(errorMessage(error), 'error')
     } finally {
       setToggling(false)
+    }
+  }
+
+  const modelOptions = useMemo(() => {
+    const list = data?.embeddingModels || []
+    if (data?.embeddingModel && !list.some((option) => option.qualified === data.embeddingModel)) {
+      return [
+        {
+          id: data.embeddingModel,
+          qualified: data.embeddingModel,
+          name: `${data.embeddingModel}（当前不可用）`,
+          providerId: '',
+          providerName: '',
+          protocol: 'openai' as const
+        },
+        ...list
+      ]
+    }
+    return list
+  }, [data])
+
+  const changeEmbeddingModel = async (next: string) => {
+    if (!data || changingModel || next === data.embeddingModel) return
+    setChangingModel(true)
+    try {
+      await api.updateKnowledge({ embeddingModel: next })
+      const res = await api.getMemory()
+      setData(res)
+      setSearchResult(null)
+      toast('Embedding 模型已更新（与知识库共用）')
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setChangingModel(false)
     }
   }
 
@@ -240,13 +276,31 @@ export function MemoryPage() {
               </div>
 
               <div className="flex min-w-0 flex-1 items-center gap-2 lg:ml-4">
-                <span className="shrink-0 text-xs font-medium text-ink-3">共用 Embedding</span>
-                <code className="min-w-0 truncate rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-ink-2">
-                  {data.embeddingModel || '未配置（请前往知识库选择）'}
-                </code>
-                <Badge tone={data.embeddingModelAvailable ? 'ok' : 'warn'} className="shrink-0">
-                  {data.embeddingModelAvailable ? '可用' : '不可用'}
-                </Badge>
+                <span className="shrink-0 text-xs font-medium text-ink-3" title="与知识库共用同一个 Embedding 模型">
+                  共用 Embedding
+                </span>
+                <Select
+                  selectSize="sm"
+                  value={data.embeddingModel}
+                  onChange={(event) => void changeEmbeddingModel(event.target.value)}
+                  disabled={changingModel || (data.embeddingModels || []).length === 0}
+                  aria-label="选择记忆服务使用的 Embedding 模型"
+                  wrapperClassName="min-w-0 flex-1"
+                >
+                  {!data.embeddingModel && <option value="">未选择（自动检测）</option>}
+                  {modelOptions.map((option) => (
+                    <option key={option.qualified} value={option.qualified}>
+                      {option.name}（{option.providerName || '自定义'}）
+                    </option>
+                  ))}
+                </Select>
+                {changingModel ? (
+                  <Spinner className="h-4 w-4 shrink-0 text-brand" />
+                ) : (
+                  <Badge tone={data.embeddingModelAvailable ? 'ok' : 'warn'} className="shrink-0">
+                    {data.embeddingModelAvailable ? '可用' : '不可用'}
+                  </Badge>
+                )}
               </div>
 
               <div className="flex shrink-0 items-center justify-between gap-4 lg:ml-auto">

@@ -6,6 +6,7 @@ import {
   CircleSlash,
   Clock,
   Code2,
+  Copy,
   Gauge,
   History,
   KeyRound,
@@ -19,6 +20,7 @@ import {
   Zap
 } from 'lucide-react'
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, GatewayState } from '../../shared/types'
+import { classifyModelKind, MODEL_KIND_ENDPOINTS, MODEL_KIND_LABELS } from '../../shared/modelKind'
 import { api, errorMessage, getAdminToken } from '../api'
 import { capabilityLabel, modelMetaSummary } from '../modelMeta'
 import { cn, copyText, formatCacheHitRate, formatDuration, formatNumber, formatTime, formatTokens, relativeTime, truncate } from '../utils'
@@ -56,6 +58,15 @@ interface CreatedKey {
 
 function randomId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+/** Chat Playground only lists chat-capable models and model groups. */
+function isChatGatewayModel(model: GatewayModel): boolean {
+  return model.kind === 'group' || classifyModelKind(model) === 'chat'
+}
+
+function isNonChatModel(model: GatewayModel): boolean {
+  return model.kind !== 'group' && classifyModelKind(model) !== 'chat'
 }
 
 /** Playground uses raw fetch for streaming; it still needs the admin token when admin auth is enabled. */
@@ -105,11 +116,15 @@ export function GatewayPage({
   const [createError, setCreateError] = useState('')
 
   const [busyKeyId, setBusyKeyId] = useState<string | null>(null)
+  const [copyingKeyId, setCopyingKeyId] = useState<string | null>(null)
   const [renameTarget, setRenameTarget] = useState<GatewayKeyInfo | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<GatewayKeyInfo | null>(null)
   const [deletingKey, setDeletingKey] = useState(false)
+  const [rotateTarget, setRotateTarget] = useState<GatewayKeyInfo | null>(null)
+  const [rotatingKey, setRotatingKey] = useState(false)
+  const [rotatedKey, setRotatedKey] = useState<CreatedKey | null>(null)
   const [clearLogsOpen, setClearLogsOpen] = useState(false)
   const [clearingLogs, setClearingLogs] = useState(false)
 
@@ -148,9 +163,9 @@ export function GatewayPage({
     }
   }, [load])
 
-  // Keep the Playground model selection pointing at an available model.
+  // Keep the Playground model selection pointing at an available chat-capable model.
   useEffect(() => {
-    const models = gateway?.models || []
+    const models = (gateway?.models || []).filter(isChatGatewayModel)
     if (models.length === 0) {
       if (playgroundModel) setPlaygroundModel('')
       return
@@ -212,6 +227,40 @@ export function GatewayPage({
       await load(true)
     } finally {
       setBusyKeyId(null)
+    }
+  }
+
+  const handleCopyKey = async (key: GatewayKeyInfo) => {
+    if (copyingKeyId) return
+    setCopyingKeyId(key.id)
+    try {
+      const res = await api.getGatewayKeySecret(key.id)
+      const ok = await copyText(res.key)
+      if (ok) toast(`已复制密钥「${key.name}」`)
+      else toast('复制失败，请检查浏览器剪贴板权限', 'error')
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setCopyingKeyId(null)
+    }
+  }
+
+  const handleRotateKey = async () => {
+    if (!rotateTarget || rotatingKey) return
+    setRotatingKey(true)
+    try {
+      const res = await api.rotateGatewayKey(rotateTarget.id)
+      setGateway((prev) =>
+        prev ? { ...prev, keys: prev.keys.map((item) => (item.id === res.keyInfo.id ? res.keyInfo : item)) } : prev
+      )
+      setRotatedKey(res)
+      setRotateTarget(null)
+      toast(`密钥「${res.keyInfo.name}」已轮转，旧密钥立即失效`)
+      await load(true)
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setRotatingKey(false)
     }
   }
 
@@ -333,7 +382,7 @@ export function GatewayPage({
                 <SectionTitle
                   icon={<KeyRound className="h-4 w-4" />}
                   title="网关密钥"
-                  subtitle="调用 /v1/* 时放在 Authorization: Bearer <密钥> 请求头中。密钥明文只在创建时显示一次，服务端仅保存哈希。"
+                  subtitle="调用 /v1/* 时放在 Authorization: Bearer <密钥> 请求头中。密钥密文由服务端加密保存，可随时复制或轮转。"
                   actions={
                     <>
                       {onOpenKeys && (
@@ -386,10 +435,34 @@ export function GatewayPage({
                               <span>已调用 {formatNumber(key.requestCount)} 次</span>
                               <span className="opacity-50">·</span>
                               <span>{relativeTime(key.lastUsedAt)}</span>
+                              {key.rotatedAt && (
+                                <>
+                                  <span className="opacity-50">·</span>
+                                  <span>轮转于 {formatTime(key.rotatedAt)}</span>
+                                </>
+                              )}
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1 self-end sm:self-auto">
                             {busy && <Spinner className="mr-1 h-3.5 w-3.5" />}
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              icon={copyingKeyId === key.id ? <Spinner className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                              onClick={() => void handleCopyKey(key)}
+                              disabled={busy || copyingKeyId === key.id}
+                              title={key.copyable ? '复制密钥' : '旧密钥仅保存了哈希，请先轮转后再复制'}
+                              aria-label={`复制密钥 ${key.name}`}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              icon={<RefreshCw className="h-3.5 w-3.5" />}
+                              onClick={() => setRotateTarget(key)}
+                              disabled={busy}
+                              title="轮转密钥（生成新密钥，旧密钥立即失效）"
+                              aria-label={`轮转密钥 ${key.name}`}
+                            />
                             <Button
                               variant="ghost"
                               size="icon-sm"
@@ -424,7 +497,9 @@ export function GatewayPage({
 
                 <div className="mt-3.5 flex items-start gap-2 rounded-xl bg-surface-2 px-3 py-2.5 text-xs leading-relaxed text-ink-3">
                   <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />
-                  <span>密钥只保存 SHA-256 哈希，无法找回明文。如果遗失，请删除后重新创建。</span>
+                  <span>
+                    新密钥使用 AES-256-GCM 加密保存密文，可在本页随时复制或轮转；轮转后旧密钥立即失效。旧版本创建且未保存密文的密钥，轮转一次后即可复制。
+                  </span>
                 </div>
               </Card>
 
@@ -466,6 +541,19 @@ export function GatewayPage({
           />
 
           <CreatedKeyModal created={createdKey} onClose={closeCreateKey} />
+          <CreatedKeyModal created={rotatedKey} title="网关密钥已轮转" onClose={() => setRotatedKey(null)} />
+
+          <ConfirmModal
+            open={Boolean(rotateTarget)}
+            onClose={() => {
+              if (!rotatingKey) setRotateTarget(null)
+            }}
+            onConfirm={() => void handleRotateKey()}
+            loading={rotatingKey}
+            title={`轮转密钥「${rotateTarget?.name || ''}」？`}
+            message="将生成一个新密钥并替换当前密钥，旧密钥立即失效（使用它的客户端会收到 401）。名称、启停状态、配额、MCP 权限与调用统计会保留。"
+            confirmLabel="轮转密钥"
+          />
 
           <Modal
             open={Boolean(renameTarget)}
@@ -839,8 +927,35 @@ function ModelsCard({
   onOpenProviders: () => void
   onOpenModelGroups: () => void
 }) {
+  const { toast } = useToast()
   const [search, setSearch] = useState('')
+  const [testingId, setTestingId] = useState<string | null>(null)
+  const [confirmTest, setConfirmTest] = useState<GatewayModel | null>(null)
   const keyword = search.trim().toLowerCase()
+
+  const runNonChatTest = async (model: GatewayModel) => {
+    if (testingId || model.providerId === 'model-group') return
+    setTestingId(model.qualified)
+    try {
+      const res = await api.testProviderModel(model.providerId, { modelId: model.id })
+      if (res.ok) toast(res.message || '连接成功')
+      else toast(res.message || '连接失败', 'error')
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setTestingId(null)
+    }
+  }
+
+  const handleModelTest = (model: GatewayModel) => {
+    if (!isNonChatModel(model)) {
+      onUse(model)
+      return
+    }
+    if (classifyModelKind(model) === 'image') setConfirmTest(model)
+    else void runNonChatTest(model)
+  }
+
   const filtered = useMemo(() => {
     if (!keyword) return models
     return models.filter((model) =>
@@ -849,6 +964,7 @@ function ModelsCard({
   }, [models, keyword])
 
   return (
+    <>
     <Card>
       <SectionTitle
         icon={<Sparkles className="h-4 w-4" />}
@@ -907,6 +1023,11 @@ function ModelsCard({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="break-all font-mono text-xs font-semibold leading-5 text-ink">{model.id}</span>
                     {model.providerId === 'model-group' && <Badge tone="brand">模型组</Badge>}
+                    {isNonChatModel(model) && (
+                      <Badge tone="neutral" title={`连接测试会调用 ${MODEL_KIND_ENDPOINTS[classifyModelKind(model)]}`}>
+                        {MODEL_KIND_LABELS[classifyModelKind(model)]}
+                      </Badge>
+                    )}
                     {model.shared && (
                       <Badge tone="warn" title="其他供应商也暴露了同名模型，建议使用限定 ID 调用">
                         同名
@@ -920,8 +1041,14 @@ function ModelsCard({
                     </div>
                   )}
                 </div>
-                <Button variant="ghost" size="xs" onClick={() => onUse(model)} className="shrink-0 text-brand hover:bg-brand-soft">
-                  测试
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => handleModelTest(model)}
+                  disabled={testingId === model.qualified}
+                  className="shrink-0 text-brand hover:bg-brand-soft"
+                >
+                  {testingId === model.qualified ? <Spinner className="h-3.5 w-3.5" /> : '测试'}
                 </Button>
               </div>
               <div className="flex items-center justify-between gap-2 text-[11px] text-ink-3">
@@ -940,10 +1067,23 @@ function ModelsCard({
           <span>
             显示 {filtered.length} / {models.length} 个模型
           </span>
-          <span>点击「测试」可带入 Playground</span>
+          <span>对话模型「测试」带入 Playground；向量、重排、生图、语音模型直接探测对应接口</span>
         </div>
       )}
     </Card>
+    <ConfirmModal
+      open={Boolean(confirmTest)}
+      onClose={() => setConfirmTest(null)}
+      onConfirm={() => {
+        const target = confirmTest
+        setConfirmTest(null)
+        if (target) void runNonChatTest(target)
+      }}
+      title={`测试图像生成模型「${confirmTest?.name || confirmTest?.id || ''}」？`}
+      message="连接测试会真实调用上游生成 1 张最小测试图，可能产生费用。"
+      confirmLabel="开始测试"
+    />
+    </>
   )
 }
 
@@ -1007,7 +1147,7 @@ function extractUsage(value: any): UsageLike | null {
 }
 
 function PlaygroundPanel({
-  models,
+  models: allModels,
   modelValue,
   onModelChange,
   gatewayEnabled,
@@ -1023,6 +1163,9 @@ function PlaygroundPanel({
   onOpenModelGroups: () => void
   onFinished: () => void
 }) {
+  // Only chat-capable models / model groups can be used with /chat/completions.
+  const models = useMemo(() => allModels.filter(isChatGatewayModel), [allModels])
+  const hasNonChatModels = useMemo(() => allModels.some(isNonChatModel), [allModels])
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [mode, setMode] = useState<PlaygroundMode>('single')
   const [compareModels, setCompareModels] = useState<string[]>([])
@@ -1407,8 +1550,12 @@ function PlaygroundPanel({
           compact
           className="mt-4"
           icon={<Sparkles className="h-5 w-5" />}
-          title="还没有可以测试的模型"
-          description="请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组，然后回到这里发送消息。"
+          title={hasNonChatModels ? '当前没有可用于对话的模型' : '还没有可以测试的模型'}
+          description={
+            hasNonChatModels
+              ? '当前对外显示的模型均为非对话模型（向量嵌入、重排序、图像生成或语音）。请到「模型服务」点击闪电按钮测试，或使用对应的 /v1/embeddings、/v1/rerank、/v1/images/generations、/v1/audio/* 接口调用。'
+              : '请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组，然后回到这里发送消息。'
+          }
         >
           <Button variant="primary" size="sm" onClick={onOpenProviders}>
             前往模型服务
@@ -2035,7 +2182,7 @@ function CreateKeyModal({
       }}
       size="sm"
       title="创建网关密钥"
-      description="密钥用于调用 OpenAI 兼容接口。创建后请立即妥善保存，关闭弹窗后将无法再次查看明文。"
+      description="密钥用于调用 OpenAI 兼容、Anthropic 兼容与 MCP 接口。创建后可在密钥列表中随时复制或轮转。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <KeyRound className="h-4.5 w-4.5" />
@@ -2071,7 +2218,15 @@ function CreateKeyModal({
   )
 }
 
-function CreatedKeyModal({ created, onClose }: { created: CreatedKey | null; onClose: () => void }) {
+function CreatedKeyModal({
+  created,
+  title = '网关密钥已创建',
+  onClose
+}: {
+  created: CreatedKey | null
+  title?: string
+  onClose: () => void
+}) {
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     setCopied(false)
@@ -2088,10 +2243,10 @@ function CreatedKeyModal({ created, onClose }: { created: CreatedKey | null; onC
       open
       onClose={onClose}
       size="md"
-      title="网关密钥已创建"
+      title={title}
       description={
         <>
-          密钥「{created.keyInfo.name}」已生效。请立即复制并保存，<span className="font-semibold text-ink">关闭后将无法再次查看完整密钥</span>。
+          密钥「{created.keyInfo.name}」已生效。请复制并更新到使用该密钥的客户端；之后也可以在密钥列表中随时复制或轮转。
         </>
       }
       icon={
@@ -2108,7 +2263,7 @@ function CreatedKeyModal({ created, onClose }: { created: CreatedKey | null; onC
       <div className="space-y-3.5">
         <div className="rounded-xl border border-brand/25 bg-brand-soft/60 p-3.5">
           <div className="mb-1.5 flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-3">完整密钥（仅显示一次）</span>
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-3">完整密钥</span>
             <Badge tone="brand">{created.keyInfo.prefix}…</Badge>
           </div>
           <code className="block select-all break-all rounded-lg border border-line bg-surface px-3 py-2.5 font-mono text-[12.5px] leading-relaxed text-ink">{created.key}</code>
@@ -2120,7 +2275,7 @@ function CreatedKeyModal({ created, onClose }: { created: CreatedKey | null; onC
           <span className="text-xs text-ink-3">也可以直接选中上方文本复制。</span>
         </div>
         <Notice tone="warn">
-          请通过安全渠道保存或分享此密钥。服务端只保存它的 SHA-256 哈希，遗失后只能删除并重新创建。
+          请通过安全渠道保存或分享此密钥。服务端使用 AES-256-GCM 加密保存密钥密文，仅持有管理员令牌的管理界面可复制或轮转。
         </Notice>
       </div>
     </Modal>

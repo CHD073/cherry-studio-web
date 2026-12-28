@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Check,
   CircleAlert,
+  Copy,
   Gauge,
   KeyRound,
   Plug,
@@ -16,7 +17,7 @@ import {
 } from 'lucide-react'
 import type { GatewayKeyInfo, GatewayState, McpGatewayState, McpKeyAccess, McpServerView } from '../../shared/types'
 import { api, errorMessage } from '../api'
-import { cn, formatNumber, formatTime, formatTokens, relativeTime } from '../utils'
+import { cn, copyText, formatNumber, formatTime, formatTokens, relativeTime } from '../utils'
 import {
   Badge,
   Button,
@@ -77,6 +78,7 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
   const [loadError, setLoadError] = useState('')
   const [search, setSearch] = useState('')
   const [busyKeyId, setBusyKeyId] = useState('')
+  const [copyingKeyId, setCopyingKeyId] = useState('')
 
   // Create key modal state
   const [createOpen, setCreateOpen] = useState(false)
@@ -90,6 +92,9 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
   const [editingKeyId, setEditingKeyId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<GatewayKeyInfo | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [rotateTarget, setRotateTarget] = useState<GatewayKeyInfo | null>(null)
+  const [rotatingKey, setRotatingKey] = useState(false)
+  const [rotatedKey, setRotatedKey] = useState<CreatedKey | null>(null)
 
   const load = useCallback(async (silent = false) => {
     if (!silent) {
@@ -188,6 +193,37 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
       toast(errorMessage(error), 'error')
     } finally {
       setBusyKeyId('')
+    }
+  }
+
+  const handleCopyKey = async (key: GatewayKeyInfo) => {
+    if (copyingKeyId) return
+    setCopyingKeyId(key.id)
+    try {
+      const res = await api.getGatewayKeySecret(key.id)
+      const ok = await copyText(res.key)
+      if (ok) toast(`已复制密钥「${key.name}」`)
+      else toast('复制失败，请检查浏览器剪贴板权限', 'error')
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setCopyingKeyId('')
+    }
+  }
+
+  const handleRotateKey = async () => {
+    if (!rotateTarget || rotatingKey) return
+    setRotatingKey(true)
+    try {
+      const res = await api.rotateGatewayKey(rotateTarget.id)
+      applyUpdatedKey(res.keyInfo)
+      setRotatedKey(res)
+      setRotateTarget(null)
+      toast(`密钥「${res.keyInfo.name}」已轮转，旧密钥立即失效`)
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setRotatingKey(false)
     }
   }
 
@@ -349,6 +385,9 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
                             <span className="mx-1.5 text-ink-3">·</span>
                             <span className="text-ink-3">{relativeTime(key.lastUsedAt)}</span>
                           </span>
+                          {key.rotatedAt && (
+                            <span className="text-ink-3">轮转于 {formatTime(key.rotatedAt)}</span>
+                          )}
                           <span className="inline-flex items-center gap-1 text-ink-2">
                             <Gauge className="h-3.5 w-3.5 text-ink-3" />
                             <span className={cn(key.limits ? 'font-medium text-ink' : 'text-ink-3')}>{quotaSummary(key)}</span>
@@ -375,6 +414,24 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
                         >
                           配额与权限
                         </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          icon={copyingKeyId === key.id ? <Spinner className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          onClick={() => void handleCopyKey(key)}
+                          disabled={busy || copyingKeyId === key.id}
+                          title={key.copyable ? '复制密钥' : '旧密钥仅保存了哈希，请先轮转后再复制'}
+                          aria-label={`复制密钥 ${key.name}`}
+                        />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          icon={<RefreshCw className="h-3.5 w-3.5" />}
+                          onClick={() => setRotateTarget(key)}
+                          disabled={busy}
+                          title="轮转密钥（生成新密钥，旧密钥立即失效）"
+                          aria-label={`轮转密钥 ${key.name}`}
+                        />
                         <Switch
                           checked={key.enabled}
                           onChange={(next) => void handleToggleEnabled(key, next)}
@@ -405,7 +462,7 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
                 <code className="rounded bg-surface-3 px-1 font-mono text-[11.5px]">/mcp</code> 时，将密钥放在{' '}
                 <code className="rounded bg-surface-3 px-1 font-mono text-[11.5px]">Authorization: Bearer &lt;密钥&gt;</code> 请求头中。
               </li>
-              <li>服务端仅保存 SHA-256 哈希，明文只在创建时展示一次；如遗失请删除后重新创建。</li>
+              <li>密钥密文由服务端使用 AES-256-GCM 加密保存，可在列表或 API 网关页随时复制、轮转；旧版本只保存哈希的密钥需先轮转一次才能复制。</li>
               <li>每日请求次数按服务器本地日期重置，每月 Token 按本地月份重置；配额仅作用于 /v1 接口，超限返回 HTTP 429。</li>
             </ul>
           </Disclosure>
@@ -428,7 +485,7 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
         onClose={closeCreate}
         size="md"
         title="创建网关密钥"
-        description="创建后会立即生成以 csw- 开头的密钥，明文仅展示一次。"
+        description="创建后会立即生成以 csw- 开头的密钥，可在密钥列表中随时复制或轮转。"
         icon={
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
             <KeyRound className="h-4.5 w-4.5" />
@@ -479,7 +536,7 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
         onClose={closeCreate}
         size="md"
         title="密钥已生成"
-        description="请立即复制并妥善保存。关闭窗口后将无法再次查看完整明文。"
+        description="请复制并更新到使用该密钥的客户端；之后也可以在密钥列表中随时复制或轮转。"
         icon={
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-ok-soft text-ok">
             <Check className="h-4.5 w-4.5" />
@@ -498,11 +555,55 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
               <CopyButton text={createdKey.key} label="复制" size="sm" variant="secondary" />
             </div>
             <Notice tone="warn" icon={<CircleAlert className="h-4 w-4" />}>
-              名称：{createdKey.keyInfo.name}。服务端只保存哈希值，遗失需重新创建。
+              名称：{createdKey.keyInfo.name}。服务端使用 AES-256-GCM 加密保存密钥密文，仅管理员可复制或轮转。
             </Notice>
           </div>
         )}
       </Modal>
+
+      {/* Rotated key modal */}
+      <Modal
+        open={Boolean(rotatedKey)}
+        onClose={() => setRotatedKey(null)}
+        size="md"
+        title="密钥已轮转"
+        description="旧密钥已立即失效。请复制新密钥并更新到使用它的客户端。"
+        icon={
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-ok-soft text-ok">
+            <Check className="h-4.5 w-4.5" />
+          </span>
+        }
+        footer={
+          <Button variant="primary" size="sm" onClick={() => setRotatedKey(null)}>
+            我已保存
+          </Button>
+        }
+      >
+        {rotatedKey && (
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 rounded-xl border border-line bg-surface-2 px-3.5 py-3">
+              <code className="min-w-0 flex-1 break-all font-mono text-[13px] font-medium text-ink">{rotatedKey.key}</code>
+              <CopyButton text={rotatedKey.key} label="复制" size="sm" variant="secondary" />
+            </div>
+            <Notice tone="warn" icon={<CircleAlert className="h-4 w-4" />}>
+              名称：{rotatedKey.keyInfo.name}。名称、配额与权限保持不变，调用统计继续累计。
+            </Notice>
+          </div>
+        )}
+      </Modal>
+
+      {/* Rotate confirmation */}
+      <ConfirmModal
+        open={Boolean(rotateTarget)}
+        onClose={() => {
+          if (!rotatingKey) setRotateTarget(null)
+        }}
+        onConfirm={() => void handleRotateKey()}
+        loading={rotatingKey}
+        title={`轮转密钥「${rotateTarget?.name || ''}」？`}
+        message="将生成一个新密钥并替换当前密钥，旧密钥立即失效（使用它的客户端会收到 401）。名称、启停状态、配额、MCP 权限与调用统计会保留。"
+        confirmLabel="轮转密钥"
+      />
 
       {/* Delete confirmation */}
       <ConfirmModal

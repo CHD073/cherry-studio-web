@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import type { GatewayState, McpServerInput, ModelConfig, ModelManualField, ModelReasoning, OverviewState, ProviderConfig, ProviderPreset, Protocol } from '../shared/types'
 import { findCatalogModelMeta, getCatalogStats, getPreset, listPresets } from './catalog'
 import {
+  applyInferredModelMetadata,
   INPUT_MODALITIES,
   MANUAL_MODEL_FIELDS,
   MAX_MODEL_TOKENS,
@@ -21,7 +22,8 @@ import {
   sanitizeReasoning
 } from './modelMeta'
 import { resolveRequestOrigin } from './requestOrigin'
-import { adminAuthEnabled, DATA_DIR, generateGatewayKey, newId, sha256, verifyAdminToken } from './security'
+import { sanitizeModelProviderOverride, validateModelProviderOverride } from './providerOverride'
+import { adminAuthEnabled, DATA_DIR, decryptSecret, encryptSecret, generateGatewayKey, newId, sha256, verifyAdminToken } from './security'
 import {
   autoConnectEnabledMcpServers,
   callMcpTool,
@@ -250,6 +252,9 @@ function normalizeModels(input: unknown, source: ModelConfig['source'] = 'manual
     if (outputModalities) model.outputModalities = outputModalities
     const reasoning = sanitizeReasoning(item.reasoning)
     if (reasoning) model.reasoning = reasoning
+    const providerOverride = sanitizeModelProviderOverride(item.providerOverride)
+    if (providerOverride) model.providerOverride = providerOverride
+    applyInferredModelMetadata(model)
     models.push(model)
   }
   return models
@@ -513,11 +518,13 @@ app.post('/api/providers/:id/models/test', async (c) => {
       createdAt: cloud.lastSyncAt || new Date(0).toISOString(),
       updatedAt: cloud.lastSyncAt || new Date(0).toISOString()
     }
-    const result = await testModelConnection(virtualProvider, modelId)
+    const result = await testModelConnection(virtualProvider, modelId, { model: cloud.models.find((m) => m.id === modelId) })
     return c.json(result)
   }
   const provider = requireProvider(providerId)
-  const result = await testModelConnection(withDraftCredentials(provider, body), modelId)
+  const result = await testModelConnection(withDraftCredentials(provider, body), modelId, {
+    model: provider.models.find((m) => m.id === modelId)
+  })
   return c.json(result)
 })
 
@@ -649,6 +656,11 @@ function applyModelMetadataPatch(model: ModelConfig, body: Record<string, any>):
   }
   if (manual.size > 0) model.manualFields = MANUAL_MODEL_FIELDS.filter((field) => manual.has(field))
   else delete model.manualFields
+  if (body.providerOverride !== undefined) {
+    const override = validateModelProviderOverride(body.providerOverride)
+    if (override) model.providerOverride = override
+    else delete model.providerOverride
+  }
 }
 
 /** Reset a normal provider model's metadata to catalog defaults (clears manual overrides). */
@@ -660,19 +672,21 @@ function restoreAutoModelMetadata(model: ModelConfig, presetId: string | undefin
     if (field !== 'name') delete (model as Record<string, any>)[field]
   }
   delete model.manualFields
-  if (!auto) return
-  const capabilities = sanitizeCapabilities(auto.capabilities)
-  if (capabilities) model.capabilities = capabilities
-  const contextWindow = positiveInt(auto.contextWindow)
-  if (contextWindow) model.contextWindow = contextWindow
-  const maxOutputTokens = positiveInt(auto.maxOutputTokens)
-  if (maxOutputTokens) model.maxOutputTokens = maxOutputTokens
-  const inputModalities = sanitizeInputModalities(auto.inputModalities)
-  if (inputModalities) model.inputModalities = inputModalities
-  const outputModalities = sanitizeOutputModalities(auto.outputModalities)
-  if (outputModalities) model.outputModalities = outputModalities
-  const reasoning = sanitizeReasoning(auto.reasoning)
-  if (reasoning) model.reasoning = reasoning
+  if (auto) {
+    const capabilities = sanitizeCapabilities(auto.capabilities)
+    if (capabilities) model.capabilities = capabilities
+    const contextWindow = positiveInt(auto.contextWindow)
+    if (contextWindow) model.contextWindow = contextWindow
+    const maxOutputTokens = positiveInt(auto.maxOutputTokens)
+    if (maxOutputTokens) model.maxOutputTokens = maxOutputTokens
+    const inputModalities = sanitizeInputModalities(auto.inputModalities)
+    if (inputModalities) model.inputModalities = inputModalities
+    const outputModalities = sanitizeOutputModalities(auto.outputModalities)
+    if (outputModalities) model.outputModalities = outputModalities
+    const reasoning = sanitizeReasoning(auto.reasoning)
+    if (reasoning) model.reasoning = reasoning
+  }
+  applyInferredModelMetadata(model)
 }
 
 app.patch('/api/providers/:id/models', async (c) => {
@@ -848,6 +862,28 @@ app.patch('/api/gateway', async (c) => {
 
 app.get('/api/gateway/keys', (c) => c.json({ keys: getState().gateway.keys.map(publicKey) }))
 
+app.get('/api/gateway/keys/:id/secret', (c) => {
+  const record = getState().gateway.keys.find((k) => k.id === c.req.param('id'))
+  if (!record) throw new GatewayError('密钥不存在', 404, 'not_found')
+  const key = record.keyEnc ? decryptSecret(record.keyEnc) : ''
+  if (!key) {
+    throw new GatewayError('该密钥创建于旧版本，服务端只保存了哈希，无法复制明文；请先轮转密钥生成新密钥后再复制', 409, 'key_secret_unavailable')
+  }
+  return c.json({ key })
+})
+
+app.post('/api/gateway/keys/:id/rotate', (c) => {
+  const record = getState().gateway.keys.find((k) => k.id === c.req.param('id'))
+  if (!record) throw new GatewayError('密钥不存在', 404, 'not_found')
+  const key = generateGatewayKey()
+  record.prefix = key.slice(0, 10)
+  record.keyHash = sha256(key)
+  record.keyEnc = encryptSecret(key)
+  record.rotatedAt = new Date().toISOString()
+  persist()
+  return c.json({ key, keyInfo: publicKey(record) })
+})
+
 app.post('/api/gateway/keys', async (c) => {
   const body = await readJson(c)
   const state = getState()
@@ -858,8 +894,10 @@ app.post('/api/gateway/keys', async (c) => {
     name,
     prefix: key.slice(0, 10),
     keyHash: sha256(key),
+    keyEnc: encryptSecret(key),
     enabled: true,
     createdAt: new Date().toISOString(),
+    rotatedAt: null,
     lastUsedAt: null,
     requestCount: 0,
     mcpAccess: normalizeMcpAccess(body.mcpAccess, existingMcpServerIds()),

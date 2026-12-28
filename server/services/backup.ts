@@ -24,6 +24,7 @@ import type {
   WebToolsConfig
 } from '../../shared/types'
 import { storedModelMeta } from '../modelMeta'
+import { sanitizeModelProviderOverride } from '../providerOverride'
 import { getState, persist, type GatewayKeyRecord, type RuntimeState } from '../store'
 import { GatewayError } from '../errors'
 import { sanitizeModelGroups } from './modelGroups'
@@ -141,13 +142,17 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
       local: Boolean(item.local),
       models: arr<ModelConfig>(item.models)
         .filter((model) => model && typeof model.id === 'string')
-        .map((model) => ({
-          id: String(model.id),
-          name: String(model.name || model.id),
-          enabled: model.enabled !== false,
-          ...storedModelMeta(model),
-          ...(model.source ? { source: model.source } : {})
-        })),
+        .map((model) => {
+          const providerOverride = sanitizeModelProviderOverride(model.providerOverride)
+          return {
+            id: String(model.id),
+            name: String(model.name || model.id),
+            enabled: model.enabled !== false,
+            ...storedModelMeta(model),
+            ...(providerOverride ? { providerOverride } : {}),
+            ...(model.source ? { source: model.source } : {})
+          }
+        }),
       createdAt: item.createdAt || now,
       updatedAt: item.updatedAt || now
     }))
@@ -162,8 +167,10 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
         name: String(key.name || 'key'),
         prefix: String(key.prefix),
         keyHash: String(key.keyHash),
+        ...(typeof key.keyEnc === 'string' && key.keyEnc ? { keyEnc: key.keyEnc } : {}),
         enabled: key.enabled !== false,
         createdAt: key.createdAt || now,
+        rotatedAt: key.rotatedAt || null,
         lastUsedAt: key.lastUsedAt || null,
         requestCount: Number(key.requestCount) || 0,
         mcpAccess: key.mcpAccess === 'none' ? 'none' : Array.isArray(key.mcpAccess) ? key.mcpAccess.map(String) : 'all',

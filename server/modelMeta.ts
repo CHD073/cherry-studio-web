@@ -11,6 +11,7 @@ import type {
   ModelReasoningControl,
   OutputModality
 } from '../shared/types'
+import { classifyModelKind, inferredModelKindMetadata } from '../shared/modelKind'
 
 export const INPUT_MODALITIES: readonly InputModality[] = ['text', 'image', 'audio', 'video']
 export const OUTPUT_MODALITIES: readonly OutputModality[] = ['text', 'image', 'audio', 'video', 'vector']
@@ -155,6 +156,27 @@ export function storedModelMeta(raw: any): Partial<ModelConfig> {
   const manualFields = sanitizeManualFields(raw.manualFields)
   if (manualFields.length) out.manualFields = manualFields
   return out
+}
+
+/**
+ * Fill only missing capability / modality fields for models recognized as non-chat
+ * (embeddings, rerank, image generation, speech recognition / synthesis). Existing values are
+ * never overwritten, so manual edits and upstream/catalog metadata always win.
+ */
+export function applyInferredModelMetadata<T extends ModelConfig>(model: T): T {
+  const kind = classifyModelKind(model)
+  const inferred = inferredModelKindMetadata(kind)
+  if (kind === 'chat') return model
+  if ((!model.capabilities || model.capabilities.length === 0) && inferred.capabilities?.length) {
+    model.capabilities = [...inferred.capabilities]
+  }
+  if ((!model.inputModalities || model.inputModalities.length === 0) && inferred.inputModalities?.length) {
+    model.inputModalities = [...inferred.inputModalities]
+  }
+  if ((!model.outputModalities || model.outputModalities.length === 0) && inferred.outputModalities?.length) {
+    model.outputModalities = [...inferred.outputModalities]
+  }
+  return model
 }
 
 /** Display metadata subset shared by model configs, gateway models and admin options. */

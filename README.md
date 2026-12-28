@@ -2,7 +2,7 @@
 
 一个只保留十五个核心能力的 Cherry Studio 网页版独立应用：
 
-1. **模型服务**：管理各家模型供应商的 API Key、Base URL 与模型列表，支持单模型「对外显示」开关（关闭仅隐藏单模型网关入口，仍可用于模型组与连接测试）、单模型闪电连接测速（显示响应耗时），并支持通过网页 OAuth 登录 Cherry Cloud 使用 Cherry Plus 订阅模型与查看用量额度
+1. **模型服务**：管理各家模型供应商的 API Key、Base URL 与模型列表，支持单模型「对外显示」开关（关闭仅隐藏单模型网关入口，仍可用于模型组与连接测试）、自动识别对话 / 向量嵌入 / 重排序 / 图像生成 / 语音模型并按用途连接测速（显示响应耗时与探测接口）、逐模型「提供商重写」（覆盖协议、API Key、Base URL、API 路径、自定义 Headers 与 Body）、内置与自定义模型来源，并支持通过网页 OAuth 登录 Cherry Cloud 使用 Cherry Plus 订阅模型与查看用量额度
 2. **API 网关**：把「模型服务」中已开启「对外显示」的单模型与「模型组」统一封装成 OpenAI 兼容（Chat / Embeddings / Images / Speech / Transcriptions / Rerank / Responses）、Anthropic Messages 兼容（`/v1/messages`）、文档文本提取（`/v1/documents/extract`，含 PDF 文本层与 OCR）与模型列表接口，并支持模型别名、失败重试与回退；关闭「对外显示」的模型不会暴露给单模型接口
 3. **MCP 服务器**：连接、检查并调用 MCP 的工具、资源与 Prompt
 4. **MCP 聚合网关**：把已启用并连接的 MCP 服务器聚合为一个 Streamable HTTP 端点 `/mcp`，按网关密钥限定可访问的服务器与具体工具，并附带内置联网工具（`web_search` / `web_fetch`）、知识库工具（`knowledge_list` / `knowledge_search`）、记忆工具（`memory_*`）、技能工具（`skill_list` / `skill_get`）与提示词库 MCP Prompts
@@ -36,13 +36,26 @@
 - **单模型「对外显示」开关**：模型列表中的开关控制该模型是否直接对外暴露（**关闭不是停用，而是不对外显示**）：
   - 开启时出现在 `GET /v1/models`、Playground、模型别名 / 回退选择中，可直接作为单模型调用
   - 关闭时从 `GET /v1/models` 隐藏且不允许客户端直接按单模型调用（返回 404），但仍保持可用，可加入「模型组」参与调度与健康检查，也可随时进行单模型连接测试
-- **单模型连接测速**：模型列表（含普通供应商与 Cherry Plus）每行提供闪电图标测试按钮（`POST /api/providers/:id/models/test`），发送 `max_tokens=1` 轻量探测请求（支持当前表单未保存的 Base URL / API Key，且不受「对外显示」开关限制），测试成功后在按钮旁直接显示响应耗时（如 `320ms` / `1.2s`），失败则展示错误提示
+- **单模型连接测速**：模型列表（含普通供应商与 Cherry Plus）每行提供闪电图标测试按钮（`POST /api/providers/:id/models/test`），按模型推断用途选择对应探测接口并支持当前表单未保存的 Base URL / API Key，且不受「对外显示」开关限制：
+  - 对话模型 → `POST /chat/completions`（`max_tokens=1`）
+  - 向量嵌入 → `POST /embeddings`（`input: ["ping"]`）
+  - 重排序 → `POST /rerank`（`query: "ping"`、`documents: ["ping","pong"]`）
+  - 图像生成 → `POST /images/generations`（生成 1 张最小提示图，界面先确认可能计费）
+  - 语音识别 → `POST /audio/transcriptions`（服务端生成约 0.1 秒静音 WAV 探测）
+  - 语音合成 → `POST /audio/speech`（最小文本探测）
+  - 成功后在按钮旁直接显示响应耗时（如 `320ms` / `1.2s`），失败展示包含用途与接口的错误提示；Cherry Plus 模型固定按对话模型测速
+- **模型用途识别**（`shared/modelKind.ts`）：依据显式功能标签 / 输出模态与模型 ID / 名称规则（如 `bge-m3`、`rerank`、`kolors`、`sensevoice`、`embedding`、`whisper`、`cosyvoice` 等）推断用途；添加模型、从上游 `/models` 拉取、恢复自动值与「同步全部」时自动补齐缺失的用途元数据（如 embedding 模型输出 `vector`、图像生成输出 `image`、语音识别输入 `audio` 输出 `text`），不覆盖已有手动值。模型列表、网关模型卡片显示用途徽标，网关 Playground 只列对话模型与模型组，非对话模型「测试」直接调用对应接口探测
+- **提供商重写（逐模型）**：每个模型可单独配置 `providerOverride`（在「编辑模型信息 → 提供商重写」页签）：
+  - 字段：是否启用、协议（OpenAI 兼容 / Google Gemini / Anthropic Claude）、名称、API Key、API Base URL、API 路径、自定义 Headers（键值对，覆盖同名默认请求头）与自定义 Body（JSON 对象，深度合并到上游请求体，模型 ID 始终由解析结果决定）
+  - 留空字段继承父提供商；启用后对该模型的对话、Embeddings、图像、语音、Rerank、连接测试、模型组成员、重试回退及知识库 / 记忆内部调用统一生效；模型组按各成员自己的重写配置执行
+  - `API 路径` 覆盖该模型当前接口的请求路径（如 `/chat/completions`、`/embeddings`、`/images/generations`、`/rerank`、`/audio/speech`、`/audio/transcriptions`），Gemini 支持 `{model}` 与 `{action}` 占位符
+  - `PATCH /api/providers/:id/models` 接受 `providerOverride` 对象校验保存，传 `null` 清除；非法协议 / Base URL / 禁止的 Header / Header 换行 / 重复 Header / 非法 Body 返回 400；`providerOverride` 整体以 AES-256-GCM 加密写入 `db.json`，管理接口解密返回用于编辑，`/v1/models` 不暴露；恢复自动值、「同步全部」与 Cherry Plus 同步保留重写配置
 - 模型元数据（仅用于展示与编辑，不参与请求校验）：
-  - 字段：上下文窗口、最大输出 `maxOutputTokens`、输入能力 `inputModalities`（文本 / 图片 / 音频 / 视频）、输出能力 `outputModalities`（文本 / 图片 / 音频 / 视频 / 向量）、功能标签 `capabilities`（工具调用、推理、结构化输出、文件输入、图像理解、视频理解、音频理解等）、思考能力 `reasoning`（`supportedEfforts` 可选档位、`defaultEffort` 默认档位、`thinkingTokenLimits` 思考预算上下限；另保留目录的 `controls` / `wireDialect` 提示）
+  - 字段：上下文窗口、最大输出 `maxOutputTokens`、输入能力 `inputModalities`（文本 / 图片 / 音频 / 视频）、输出能力 `outputModalities`（文本 / 图片 / 音频 / 视频 / 向量）、功能标签 `capabilities`（工具调用、推理、结构化输出、文件输入、图像理解、视频理解、音频理解、音频转写、图像生成、视频生成、音频生成、向量嵌入、重排序等）、思考能力 `reasoning`（`supportedEfforts` 可选档位、`defaultEffort` 默认档位、`thinkingTokenLimits` 思考预算上下限；另保留目录的 `controls` / `wireDialect` 提示）
   - 自动获取：预置供应商目录从同源模型目录映射以上全部字段；从上游 `/models` 拉取时解析常见字段（OpenAI 兼容的 `context_length` / `context_window` / `max_output_tokens` / `architecture.input_modalities` / `architecture.output_modalities` / `supported_parameters` 等；Gemini 的 `inputTokenLimit` / `outputTokenLimit` / `thinking`），拿不到则留空；Cherry Plus 同步账号目录的 `context_window`、`max_output_tokens`、`capabilities` 及可选的 `input_modalities` / `output_modalities` / `reasoning`
   - 手动编辑：「模型服务」页每个模型行与 Cherry Plus 模型卡片的编辑按钮可修改显示名称、上下文窗口、最大输出、输入 / 输出能力、功能标签，以及「支持思考」开关、可选档位、默认档位与思考预算；只提交发生变化的字段。`PATCH /api/providers/:id/models` 接受同名字段（`null` 清空并取消手动标记）与 `restoreAuto: true`（恢复自动值；Cherry Plus 会重新同步）；`POST /api/providers/:id/models/sync-auto` 一键把该提供商全部模型恢复为自动值（优先预置目录，其次内置模型目录，目录外的模型清空手动元数据并把显示名称还原为模型 ID；对外显示状态不变）；`POST /api/providers/:id/models` 也保留传入的元数据，模型加载与备份导入同步保留
-  - Cherry Plus 手动覆盖：手动编辑过的字段记录在 `manualFields` 中仅用于界面提示；**每次同步模型**（登录、刷新额度 / 同步模型与额度、打开工作区自动刷新、恢复自动值）都会恢复为账号目录的自动值并清除手动标记（显示名称、上下文窗口、最大输出、功能标签、输入 / 输出模态、思考能力；目录未返回的字段恢复为空），仅保留模型的对外显示状态；手动修改只在下次同步前生效
-  - 展示位置：模型服务列表行、Cherry Plus 模型卡片与网关模型卡片统一显示「上下文 · 最大输出 · 输入 · 输出 · 思考」摘要与中文功能标签；`/api/gateway` 管理接口的模型条目同样带出这些字段
+  - Cherry Plus 手动覆盖：手动编辑过的字段记录在 `manualFields` 中仅用于界面提示；**每次同步模型**（登录、刷新额度 / 同步模型与额度、打开工作区自动刷新、恢复自动值）都会恢复为账号目录的自动值并清除手动标记（显示名称、上下文窗口、最大输出、功能标签、输入 / 输出模态、思考能力；目录未返回的字段恢复为空），仅保留模型的对外显示状态与提供商重写配置；手动修改只在下次同步前生效
+  - 展示位置：模型服务列表行、Cherry Plus 模型卡片与网关模型卡片统一显示「上下文 · 最大输出 · 输入 · 输出 · 思考」摘要、中文功能标签、模型用途徽标（向量嵌入 / 重排序 / 图像生成 / 语音识别 / 语音合成）与「重写」徽标；`/api/gateway` 管理接口的模型条目同样带出这些字段
   - 客户端模型列表（`GET /v1/models`，OpenAI 格式与带 `anthropic-version` 头的 Anthropic 格式）：对外显示的单模型直接返回模型服务里该模型的设定（`contextWindow`、`maxOutputTokens`、`inputModalities`、`outputModalities`、`reasoning`、`capabilities`），为空的字段不返回、不兜底；模型组不保存自身参数，每次请求实时取成员列表中第一个当前可用成员（跳过已停用成员、所属供应商已停用、健康检查不通过、熔断打开的成员；按优先级、同优先级按权重、再按添加顺序）的设定，全部成员不可用时只返回基础字段；不缓存、不落库、不请求上游 `/models`；管理端 `/api/gateway` 的模型组条目使用同一计算结果
 - 测试连接：使用当前表单中的地址与密钥探测上游，并返回发现的模型数量与耗时
 - 本地供应商（如 Ollama）允许不填 API Key
@@ -79,11 +92,11 @@
   - `POST /v1/messages/count_tokens`（本地估算，不调用上游）
   - 支持文本、多模态图片、`system`、多轮历史、`tools` / `tool_choice`、`tool_use` 与 `tool_result`、`stop_sequences`、`temperature` / `top_p` / `max_tokens`
   - 返回标准 Anthropic 响应结构：`type: message`、`content`（`text` / `tool_use`）、`stop_reason`（`end_turn` / `max_tokens` / `tool_use` / `refusal`）、`usage.input_tokens` / `output_tokens` 与 `x-api-key` / Bearer 鉴权；错误统一为 Anthropic `{ type: "error", error: { type, message } }` 结构
-- 网关密钥管理：创建（明文只显示一次，服务端仅存 SHA-256）、重命名、启用 / 停用、删除；可为每个密钥设置每日请求 / 每月 Token 配额（超限返回 429 `quota_exceeded`）与 MCP 工具级白名单
+- 网关密钥管理：创建、复制、轮转、重命名、启用 / 停用、删除；服务端保存 SHA-256 哈希并用 AES-256-GCM 加密保存密钥密文，可在「API 网关」与「密钥与权限」页随时复制明文（`GET /api/gateway/keys/:id/secret`，管理员令牌保护；旧版本仅保存哈希的密钥需先轮转一次）；轮转（`POST /api/gateway/keys/:id/rotate`）生成新密钥并立即让旧密钥失效，保留名称、启停、配额、MCP 权限与调用统计；可为每个密钥设置每日请求 / 每月 Token 配额（超限返回 429 `quota_exceeded`）与 MCP 工具级白名单
 - 管理 API 鉴权（可选）：设置 `CHERRY_WEB_ADMIN_TOKEN` 后，管理界面显示登录页，除健康检查与登录接口外的所有 `/api/*` 都需携带管理员令牌；`/v1/*` 与 `/mcp` 不受影响
 - 概览统计：总请求数、成功率、Token 消耗、可用模型数
 - 快速接入示例：cURL（OpenAI / Anthropic）与 JavaScript
-- 内置 **Playground**：单模型模式下可选择模型、设置系统提示词、流式 / 非流式对话、停止生成、显示耗时与 Token 用量；「多模型对比」模式可选择 2-4 个模型，把同一提示词（与系统提示词）并行发送并排查看各自回复、耗时、Token 与错误；每个请求都会记入日志与累计用量
+- 内置 **Playground**：仅列出对话模型与模型组（向量嵌入 / 重排序 / 图像生成 / 语音模型不会出现在对话选择器中，当前全为非对话模型时显示说明）；单模型模式下可选择模型、设置系统提示词、流式 / 非流式对话、停止生成、显示耗时与 Token 用量；「多模型对比」模式可选择 2-4 个模型，把同一提示词（与系统提示词）并行发送并排查看各自回复、耗时、Token 与错误；每个请求都会记入日志与累计用量
 - **请求日志**：记录时间、状态、模型 / 供应商、密钥来源、接口类型（OpenAI / Anthropic / Responses）、流式与否、别名与重试 / 回退标记、耗时、Token（含缓存命中 Token）与预览 / 错误，支持按状态筛选、搜索和清空（最多保留最近 500 条）；界面上的 Token 统一以 K / M / B 紧凑显示
 - 模型寻址：`model` 填写已开启「对外显示」的模型 ID（重名时可用 `providerId:modelId` 指定供应商）、模型组名或模型别名；同名时启用中的模型组优先，同名单模型被覆盖；关闭「对外显示」的模型不可直接调用。Embeddings / 图像 / 语音 / Rerank 等非对话接口同样要求对应模型已开启「对外显示」（模型组仅支持对话接口）
 
@@ -128,7 +141,7 @@
 
 ### 5. 知识库与 Embeddings
 
-- 全局 Embedding 模型：自动选择首个已启用且 ID / 名称含 `embed` 的模型（支持 OpenAI 兼容 `/embeddings` 与 Gemini 协议的供应商，排除 Anthropic 协议），也可手动选择；已有切片时禁止更换，需先清空文档
+- 全局 Embedding 模型：只列出可实际用于向量化的 Embedding 模型（已开启「对外显示」、OpenAI 兼容或 Gemini 协议、识别为向量嵌入用途；自动选择首个可用模型，如 `text-embedding-3-small`、`BAAI/bge-m3`、`gemini-embedding-*`），也可手动选择；`PATCH /api/knowledge` 会拒绝选择非 Embedding 模型；已有切片时禁止更换，需先清空文档
 - 知识库管理：新建 / 重命名 / 删除知识库（名称唯一），删除知识库会级联删除文档与切片
 - 文档入库：粘贴正文或读取文件（≤ 8 MB；`.docx` / `.xlsx` / `.pptx` / `.html` 由服务端提取正文，`.pdf` 提取文本层并在扫描件时自动 OCR，`.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` 通过 OCR 识别，`.txt` / `.md` / `.json` / `.csv` 等文本文件直接读取），按段落 / 句子边界滑动切分（默认 800 字符、重叠 150 字符），每批 32 片调用 Embedding 模型，单篇上限 120,000 字符；上游失败时不会落库
 - 检索：余弦相似度 Top K（1-10），可限定知识库；返回知识库名、文档标题、切片序号、相似度与正文
@@ -137,10 +150,10 @@
 ### 6. 记忆服务
 
 - 跨 Agent 长期记忆：每条记忆包含 `namespace`、正文（≤ 4,000 字符）、可选标签（≤ 10 个）与向量；可按 `namespace` 隔离不同 Agent / 项目
-- 与知识库共用同一个 Embedding 模型（在「知识库」页配置）；新增 / 更新记忆时生成向量，检索按余弦相似度返回 Top K
+- 与知识库共用同一个 Embedding 模型（可在「知识库」页或「记忆」页顶部选择器配置，两处均只列出筛选后的可用 Embedding 模型）；新增 / 更新记忆时生成向量，检索按余弦相似度返回 Top K
 - 支持原地更新（`memory_add` 传入 `id`，更新正文并重算向量、保留或修改命名空间与标签）、按 ID 删除、按命名空间清空
 - 总量上限 2,000 条；管理 API 与界面均不返回向量
-- 界面：独立「记忆」页，包含服务开关、Embedding 状态与统计、添加记忆、按命名空间筛选 / 删除 / 清空、检索测试面板
+- 界面：独立「记忆」页，包含服务开关、与知识库共用的 Embedding 模型选择器与状态、统计、添加记忆、按命名空间筛选 / 删除 / 清空、检索测试面板
 
 ### 7. 定时任务与 Webhook
 
@@ -265,6 +278,7 @@ cherry-studio-web/
 │  ├─ catalog.ts           # 预设供应商、模型 ID 规则与排序
 │  ├─ store.ts             # JSON 持久化
 │  ├─ security.ts          # AES-256-GCM 加解密、网关密钥生成、管理员令牌校验
+│  ├─ providerOverride.ts  # 逐模型提供商重写校验、加密字段与请求 Header / Body / 路径合并
 │  ├─ errors.ts            # GatewayError
 │  ├─ demo-mcp.mjs         # 离线演示 MCP 服务器
 │  ├─ services/
@@ -289,6 +303,7 @@ cherry-studio-web/
 │  │  ├─ backup.ts         # 备份与同步（快照导出 / 导入、WebDAV 上传与恢复）
 │  │  └─ docExtract.ts     # 文档文本提取（DOCX / XLSX / PPTX / HTML / PDF 文本层 + OCR）
 ├─ shared/types.ts         # 前后端共享类型
+├─ shared/modelKind.ts     # 模型用途识别（对话 / 向量 / 重排 / 图像生成 / 语音识别 / 语音合成）与默认接口
 ├─ src/                    # React 前端
 │  ├─ navigation.ts        # 侧边栏分组、页面、路由与图标元数据
 │  ├─ pages/               # 总览 / 用量统计 / 模型服务 / 模型组 / API 网关 / 密钥与权限 / 路由与单价 / MCP 与联网 / 知识库 / 长期记忆 / 提示词库 / Skills / 定时任务 / IM 频道 / Mini Apps / 审计日志 / 备份与同步
@@ -333,9 +348,9 @@ pnpm start
 
 1. 在「模型服务」点击 **添加提供商**，选择预设或「自定义提供商」，填写 API Key（本地 Ollama 可留空）与 Base URL，保存后可 **测试连接**、**从上游获取** 模型；在「模型列表」中点击模型行右侧的闪电图标可测试单模型连接并查看耗时，通过「对外」开关控制是否直接出现在 `/v1/models`（关闭仅不对外显示，仍可加入模型组）。如需使用 Cherry Plus 订阅模型，可在同页左侧列表点击 **Cherry Plus** 完成网页授权，授权后的模型默认开启对外显示
 2. 在「模型组」点击 **新建模型组** 创建高可用组（如 `chat-pro`），将多个供应商的模型（包括关闭了「对外显示」的内部模型）组合在一起，配置优先级 / 权重 / 轮询、超时与重试、熔断及可选的主动健康检查
-3. 在「密钥与权限」或「API 网关」点击 **创建密钥**，复制只显示一次的明文密钥；在「API 网关」的 **Playground** 里选择已对外显示的模型或模型组即可直接对话，或切到 **多模型对比** 并排比较 2-4 个模型，也可以在 **快速接入** 中复制 cURL / JS 示例
+3. 在「密钥与权限」或「API 网关」点击 **创建密钥**，复制新密钥（之后也可在列表随时复制或轮转）；在「API 网关」的 **Playground** 里选择已对外显示的对话模型或模型组即可直接对话（非对话模型会出现在可用模型列表中，点击「测试」直接探测对应接口），或切到 **多模型对比** 并排比较 2-4 个模型，也可以在 **快速接入** 中复制 cURL / JS 示例
 4. 在「MCP 与联网」点击 **一键添加演示服务器**，连接成功后打开 **详情与调用**，试用 `roll_dice` 工具、读取 `demo://about` 资源、获取 `code_review` Prompt；在「聚合网关」标签复制 `/mcp` 端点，把 Claude Code 或通用 `mcpServers` JSON 粘贴到本地 Agent 即可统一调用
-5. 在「知识库」新建知识库并粘贴文本或点击「读取文档 / 图片」入库（需先在「模型服务」中保留一个开启对外显示的 Embedding 模型，ID 或名称含 `embed` 会自动识别；支持 Word / Excel / PPT / HTML / PDF / 图片 OCR / 文本文件），在「检索测试」验证召回；Agent 连接 `/mcp` 后即可调用 `knowledge_list` / `knowledge_search` 做语义检索
+5. 在「知识库」新建知识库并粘贴文本或点击「读取文档 / 图片」入库（需先在「模型服务」中保留一个开启对外显示的 Embedding 模型，如 `text-embedding-3-small` 或 `BAAI/bge-m3`，列表只显示识别为向量嵌入的模型；支持 Word / Excel / PPT / HTML / PDF / 图片 OCR / 文本文件），在「检索测试」验证召回；Agent 连接 `/mcp` 后即可调用 `knowledge_list` / `knowledge_search` 做语义检索
 6. 在「长期记忆」页查看 Embedding 模型状态并手动添加几条记忆，在「检索测试」验证召回；Agent 连接 `/mcp` 后即可通过 `memory_add` / `memory_search` / `memory_list` / `memory_delete` 读写长期记忆
 7. 在「定时任务」新建一个任务（如每天 9 点、提示词带 `{{date}}`），点击播放按钮立即运行验证模型输出与 Webhook 投递；需要外部触发时开启入站 Webhook 并复制 `/hooks/<token>` 地址；填写钉钉 / 企业微信 / 飞书群机器人地址时选择对应的出站格式
 8. 在「提示词库」新建带 `{{变量}}` 的模板并保持启用；Agent 连接 `/mcp` 后可在 `prompts/list` 看到 `promptlib__*`，并用 `prompts/get` 传入变量取值
@@ -637,7 +652,7 @@ curl http://127.0.0.1:8787/v1/embeddings `
 
 在「知识库」页：
 
-- 所有知识库共用一个 Embedding 模型：默认自动选择首个已启用且 ID / 名称含 `embed` 的模型（排除 Anthropic 协议供应商），也可手动选择；只有切片总数为 0 时允许更换，之后需先删除全部文档
+- 所有知识库共用一个 Embedding 模型：只列出可实际生成向量的模型（已对外显示、OpenAI 兼容或 Gemini 协议、识别为向量嵌入用途的模型；自动选择首个可用模型，也可手动选择）；「记忆」页提供同一份筛选列表与选择器；只有切片总数为 0 时允许更换，之后需先删除全部文档
 - 新建知识库（名称唯一）→ 选中知识库 → 粘贴正文或点击「读取文档 / 图片」载入文档（≤ 8 MB：`.docx` / `.xlsx` / `.pptx` / `.html` 提取正文，`.pdf` 提取文本层或自动 OCR，`.png` / `.jpg` / `.webp` / `.bmp` OCR，文本类文件直接读取）→ 点击「添加到知识库」
 - 入库流程：规范化换行 → 按段落 / 句子边界滑动切分（默认每片 800 字符、重叠 150 字符）→ 每批 32 片调用 Embedding 模型 → 切片与向量写入 `data/db.json`；单篇上限 120,000 字符；上游失败不会落库
 - 管理 API：`GET /api/knowledge`、`PATCH /api/knowledge`（`enabled`、`embeddingModel`）、`POST /api/knowledge/bases`、`PATCH|DELETE /api/knowledge/bases/:id`、`POST /api/knowledge/bases/:id/documents`、`DELETE /api/knowledge/documents/:id`、`POST /api/knowledge/search`（`{ query, baseId?, topK? }`）
@@ -822,7 +837,7 @@ pnpm typecheck   # TypeScript 类型检查
 pnpm smoke       # 端到端冒烟测试
 ```
 
-`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 501 项检查（管理鉴权、供应商、模型拉取、连接测试、单模型连接测速 `POST /api/providers/:id/models/test`（覆盖 OpenAI / Anthropic / Gemini / Cherry Plus、草稿凭据校验以及关闭「对外显示」的模型仍可测速）、反向代理 origin 识别（默认使用请求地址；受信代理的 X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port 生效、逗号列表取首值、默认端口不追加、只有 Proto 时保留 Host、非法值回退；API 网关与 MCP 聚合网关地址一致）、模型元数据（预置目录映射 / 上游 /models 解析（上下文、最大输出、输入输出能力、功能标签）/ Gemini 思考标记 / 手动添加保留元数据 / PATCH 编辑与手动字段标记 / 非法值拒绝 / 恢复自动值 / `sync-auto` 同步全部：目录值恢复、未知模型清空元数据并还原名称、对外显示状态不变）、未传 max_tokens 时自动填入模型最大输出（OpenAI 兼容、Anthropic、Gemini、Cherry Plus、Responses、Playground、模型组、重试与回退按命中成员分别取值；客户端传入时原样使用；无元数据时 OpenAI 不补、Anthropic / Responses 回退 4096）、`GET /v1/models` 返回模型参数（OpenAI 与 Anthropic 格式的对外显示单模型带出模型服务设定、空字段不返回；模型组取当前可用成员参数、首选成员停用后改用下一可用成员、无可用成员时仅基础字段；管理端 `/api/gateway` 组条目一致）、模型「对外显示」开关与名称空间（开关切换实时控制 `/v1/models` 与 `/api/gateway` / 关闭「对外显示」的模型直调返回 404 且 `providerId:modelId` 无法绕过，但仍可作为模型组成员调度与测速 / 开启「对外显示」的模型支持普通 ID 与 `providerId:modelId` 调用 / 模型组与对外显示单模型同名时启用组优先并覆盖单模型，停用或删除后单模型恢复 / 列表只列普通名称且不含 `group:` / 旧 `group:<组名>` 静默兼容 / 别名与对外显示模型、模型组互斥并支持中文与单个空格 / 备份导入迁移旧 `group:` 配置）、网关密钥、流式与非流式对话、缓存命中 / 缓存写入 / 推理 Token 与流式延迟（ttftMs / thinkMs）解析、用量统计（`/api/usage` 累计与 `days` 窗口 / 上一周期 offset / 服务商与模型筛选 / 累计模式筛选不重复计数 / median·mean 口径 / 性能聚合与按模型拆分 / 构成与分布字段 / 总览用量概览）、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 登录后默认对外显示 / 单模型对外显示切换与闪电测速 / 额度池解析（订阅月与每日窗口）/ 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销并清空额度快照 / 模型元数据同步 / 同步模型后恢复自动值并清除手动覆盖 / 恢复自动值重新同步）、模型组与自动故障转移（CRUD 校验 / `realModels` 包含内部模型 / 跨供应商优先级切换 / 重试 / 超时 / 429 / 400 不切换 / 权重随机 / 等权与加权轮询及开关 / 熔断打开跳过与半开恢复 / 手动重置 / 主动与手动健康检查 / 全成员不可用 503 / 监控统计与日志尝试明细 / 备份中包含模型组）等），结束后自动清理，不触碰真实的 `data/`。
+`pnpm smoke` 默认会在随机端口启动一个使用临时数据目录的独立后端，配合内置的 OpenAI / Anthropic / Gemini / Telegram / WebDAV / Cherry Cloud mock 服务完成 529 项检查（管理鉴权、供应商、模型拉取、连接测试、单模型连接测速 `POST /api/providers/:id/models/test`（覆盖 OpenAI / Anthropic / Gemini / Cherry Plus、草稿凭据校验以及关闭「对外显示」的模型仍可测速）、反向代理 origin 识别（默认使用请求地址；受信代理的 X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port 生效、逗号列表取首值、默认端口不追加、只有 Proto 时保留 Host、非法值回退；API 网关与 MCP 聚合网关地址一致）、模型元数据（预置目录映射 / 上游 /models 解析（上下文、最大输出、输入输出能力、功能标签）/ Gemini 思考标记 / 手动添加保留元数据 / PATCH 编辑与手动字段标记 / 非法值拒绝 / 恢复自动值 / `sync-auto` 同步全部：目录值恢复、未知模型清空元数据并还原名称、对外显示状态不变）、未传 max_tokens 时自动填入模型最大输出（OpenAI 兼容、Anthropic、Gemini、Cherry Plus、Responses、Playground、模型组、重试与回退按命中成员分别取值；客户端传入时原样使用；无元数据时 OpenAI 不补、Anthropic / Responses 回退 4096）、`GET /v1/models` 返回模型参数（OpenAI 与 Anthropic 格式的对外显示单模型带出模型服务设定、空字段不返回；模型组取当前可用成员参数、首选成员停用后改用下一可用成员、无可用成员时仅基础字段；管理端 `/api/gateway` 组条目一致）、模型「对外显示」开关与名称空间（开关切换实时控制 `/v1/models` 与 `/api/gateway` / 关闭「对外显示」的模型直调返回 404 且 `providerId:modelId` 无法绕过，但仍可作为模型组成员调度与测速 / 开启「对外显示」的模型支持普通 ID 与 `providerId:modelId` 调用 / 模型组与对外显示单模型同名时启用组优先并覆盖单模型，停用或删除后单模型恢复 / 列表只列普通名称且不含 `group:` / 旧 `group:<组名>` 静默兼容 / 别名与对外显示模型、模型组互斥并支持中文与单个空格 / 备份导入迁移旧 `group:` 配置）、网关密钥、流式与非流式对话、缓存命中 / 缓存写入 / 推理 Token 与流式延迟（ttftMs / thinkMs）解析、用量统计（`/api/usage` 累计与 `days` 窗口 / 上一周期 offset / 服务商与模型筛选 / 累计模式筛选不重复计数 / median·mean 口径 / 性能聚合与按模型拆分 / 构成与分布字段 / 总览用量概览）、Anthropic Messages 兼容接口的鉴权 / 流式事件 / 工具调用 / count_tokens / 日志、MCP 模板 / 工具 / 资源 / Prompt / 导入、MCP 聚合网关的鉴权 / 自动连接 / 命名空间 / 调用 / 按服务器授权 / 日志统计、内置联网工具的配置校验 / 测试搜索 / web_search 与 web_fetch 调用 / 重定向 / 二进制与协议拒绝 / 启停，/v1/embeddings 与知识库全流程，长期记忆的跨命名空间 / 限定命名空间检索、原地更新、列表、删除、管理端添加与检索、启停后工具暴露变化、日志与命名空间清空，定时任务的字段校验 / cron 解析与 nextRunAt 重算 / 手动执行与模板渲染 / 出站 Webhook 成功与失败投递 / 入站 Webhook 触发与令牌校验 / 后台调度器自动执行 / 日志清空与删除，以及图像生成、语音合成、multipart 语音转写、Rerank 归一化与排序、DOCX / XLSX / PPTX / HTML 文档提取、PDF 文本层与损坏 PDF 拒绝、图片 OCR（英文与多语言）与扫描版 PDF 自动 OCR、提示词库 CRUD 与变量渲染 / MCP Prompts 暴露 / 启停 / 删除、出站 Webhook 的 dingtalk / feishu / json 格式、Responses API 非流式 / 流式 / 工具调用 / 日志、Skills 仓库 CRUD 与 MCP / HTTP 分发、MCP 工具白名单与越权拒绝、模型别名 / 重试 / 回退、密钥配额 429、用量与费用看板、总览与审计日志、IM 频道（Webhook 会话上下文 / 停用校验 / Telegram 轮询收发 / 网关日志）、Mini Apps（CRUD / CSP 沙箱响应头 / 启停与公开访问）以及备份恢复（导出 / WebDAV 上传下载 / 快照导入 / 网关日志还原）、Cherry Plus 网页 OAuth 登录（客户端 HMAC / PKCE / Ed25519 设备签名 / 本地回调 / 手动粘贴回调 / 模型权益过滤 / 登录后默认对外显示 / 单模型对外显示切换与闪电测速 / 额度池解析（订阅月与每日窗口）/ 401 刷新重放 / 409 幂等重放 / 429 配额错误 / 停用与退出撤销并清空额度快照 / 模型元数据同步 / 同步模型后恢复自动值并清除手动覆盖 / 恢复自动值重新同步）、模型组与自动故障转移（CRUD 校验 / `realModels` 包含内部模型 / 跨供应商优先级切换 / 重试 / 超时 / 429 / 400 不切换 / 权重随机 / 等权与加权轮询及开关 / 熔断打开跳过与半开恢复 / 手动重置 / 主动与手动健康检查 / 全成员不可用 503 / 监控统计与日志尝试明细 / 备份中包含模型组）、非对话模型兼容（自动用途元数据 / 按用途探测 Embeddings、Rerank、图像生成、语音转写与对话接口 / 上游 `/models` 自动推断）、知识库与记忆 Embedding 模型筛选（拒绝非向量模型、两页共用筛选列表）、逐模型提供商重写（协议切换 / Base URL / 路径 / API Key / Headers / Body 实际生效、非法重写拒绝、恢复自动值与同步全部保留、`/v1/models` 不泄露）以及网关密钥复制与轮转（加密密文、复制明文、旧密钥失效、保留配置、无明文落盘）等），结束后自动清理，不触碰真实的 `data/`。
 
 如需测试正在运行的实例：
 
@@ -839,11 +854,11 @@ pnpm smoke
 ## 安全说明与已知限制
 
 - **管理鉴权**：未设置 `CHERRY_WEB_ADMIN_TOKEN` 时管理界面与管理 API 没有登录鉴权（视为本机可信环境），默认只监听 `127.0.0.1`。准备监听 `0.0.0.0` 或开放远程访问时，请设置足够强的 `CHERRY_WEB_ADMIN_TOKEN` 启用管理登录与 `/api/*` 令牌校验，并在前面加 HTTPS 反向代理或 VPN；`/v1/*` 与 `/mcp` 始终使用各自的网关密钥鉴权并开启 CORS。注意管理员令牌与网关密钥均以明文随请求头传输，不要在不可信网络直接暴露纯 HTTP 端口。
-- **凭据加密**：供应商 API Key、MCP 环境变量与请求头、Cherry Cloud 设备私钥 / refreshToken / accessToken 使用 AES-256-GCM 加密后写入 `db.json`；密钥来自 `CHERRY_WEB_SECRET` 或自动生成的 `data/.secret.key`。请妥善保管数据目录；`/api/providers` 等管理接口会向本机界面回传密钥用于编辑，但 MCP 详情只显示掩码。
+- **凭据加密**：供应商 API Key、逐模型提供商重写配置（含重写 API Key / Headers / Body）、MCP 环境变量与请求头、Cherry Cloud 设备私钥 / refreshToken / accessToken 使用 AES-256-GCM 加密后写入 `db.json`；密钥来自 `CHERRY_WEB_SECRET` 或自动生成的 `data/.secret.key`。请妥善保管数据目录；`/api/providers` 等管理接口会向本机界面回传密钥用于编辑，但 MCP 详情只显示掩码。
 - **模型对外显示与访问控制**：`GET /v1/models`、`/api/gateway` 模型列表与 `/v1/*` 单模型解析只认可已启用供应商下开启了「对外显示」的模型，以及已启用的模型组；关闭「对外显示」的模型不能通过 `/v1/*` 直接调用（含 `providerId:modelId` 引用，均返回 404），但仍保持激活状态，可作为「模型组」成员调度，也可通过管理端 `POST /api/providers/:id/models/test` 测试连通性与耗时（受 `CHERRY_WEB_ADMIN_TOKEN` 保护）。模型组与单模型可以同名（启用中的模型组优先并覆盖同名单模型，停用或删除后单模型恢复），别名与对外显示模型、模型组互斥；旧 `group:` 请求仅作静默兼容且不出现在任何列表与界面中。
 - **模型组与健康检查**：模型组配置与监控统计 / 最近事件写入 `data/db.json`；熔断、半开探测与健康状态仅保存在内存，服务重启后重置。开启主动健康检查会对每个成员周期性发起 `max_tokens=1` 的对话请求（消耗少量 Token/额度，且不写入 `/v1` 请求日志与用量，仅记入模型组事件）；熔断与健康检查只在单实例内生效，多实例部署时各实例独立统计。流式请求一旦开始输出便无法故障转移。`priority` / `weighted` / `round_robin` 的成员统计与日志中会记录每次成员尝试的错误摘要，可能包含上游错误信息。
 - **Cherry Plus 登录与额度**：`GET /api/cherry-cloud` 只返回脱敏状态、账号显示名、套餐、模型目录与额度池快照（`quotaPools`：额度池名称、计量类型、币种、窗口的限额 / 已用 / 剩余单位与周期时间；不含任何 Token），绝不返回私钥、refreshToken 或 accessToken；额度快照保存在服务端 `db.json` 作为运行时状态，不写入备份，退出登录时清空，其数值与刷新时机以 Cherry Cloud 账号接口为准（免费独立模型的每日次数池不在该接口中）。管理端登录/回调/刷新/退出接口受 `CHERRY_WEB_ADMIN_TOKEN` 保护，审计日志不记录请求体（回调地址中的 `handoff_code` 不会落盘）。设备私钥与 refreshToken 等同于账号登录凭据：获取 `data/db.json` 与 `.secret.key` 即可离线刷新会话，请限制数据目录权限。退出登录会清除本地会话并尽力调用 Cherry Cloud 撤销当前会话；如怀疑泄露，请在 Cherry Cloud 账号中撤销设备会话。远程部署时手动粘贴的回调 URL 含一次性 `handoff_code`，请勿分享或保留在浏览器历史之外的不可信位置。
-- **网关密钥**：仅在创建时返回一次明文，服务端只保存 SHA-256 哈希，遗失后只能删除重建。清空 `/v1` 网关日志会清零各密钥的模型调用计数；清空 MCP 日志会清零 MCP 调用计数。
+- **网关密钥**：新密钥同时保存 SHA-256 哈希与 AES-256-GCM 加密密文（`keyEnc`），持有管理员令牌的管理界面可通过 `GET /api/gateway/keys/:id/secret` 复制明文，或通过 `POST /api/gateway/keys/:id/rotate` 轮转（旧密钥立即失效，保留名称、配额、MCP 权限与调用统计）；`GET /api/gateway` 与 `/api/gateway/keys` 只返回前缀与状态，不返回明文或密文。旧版本创建且只有哈希的密钥无法找回明文，需先轮转一次。清空 `/v1` 网关日志会清零各密钥的模型调用计数；清空 MCP 日志会清零 MCP 调用计数。
 - **MCP 聚合网关授权**：所有既有网关密钥在升级后默认 `mcpAccess = all`，即可以经 `/mcp` 访问全部已启用的 MCP 服务器；如给不同 Agent 发放不同密钥，请在「MCP 服务器」页顶部卡片按密钥收紧为「指定服务器」或「禁止访问」。聚合网关只暴露已启用且已连接的服务器，停用服务器或停用密钥立即生效。
 - **MCP 聚合网关行为**：`/mcp` 为无状态模式（每个请求独立处理，不保留会话），工具调用会原样转发上游的 `content` / `isError` / `structuredContent`，不转发上游的进度通知与采样请求；资源 URI 会被改写为 `cherry-mcp://` 形式，工具 / Prompt / 资源名称按服务器前缀加命名空间；调用日志只保存目标、状态、耗时、错误与最多 300 字符的结果预览，不保存完整参数。
 - **知识库数据**：文档正文、切片文本与向量以明文写入 `data/db.json`（向量不加密）；Embedding 请求通过已配置的供应商发给上游。知识库工具对具备 MCP 访问权限的密钥开放、可跨知识库检索，多团队共享实例时请按需停用知识库服务或收紧密钥授权。

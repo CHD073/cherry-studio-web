@@ -18,6 +18,7 @@ import {
   Zap
 } from 'lucide-react'
 import type { FetchModelsResult, ModelConfig, ProviderConfig, ProviderPreset, Protocol, TestResult } from '../../../shared/types'
+import { classifyModelKind, MODEL_KIND_ENDPOINTS, MODEL_KIND_LABELS } from '../../../shared/modelKind'
 import { api, errorMessage } from '../../api'
 import { capabilityLabel, modelMetaSummary } from '../../modelMeta'
 import { ModelMetaModal } from './ModelMetaModal'
@@ -80,6 +81,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [fetchOpen, setFetchOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [editModel, setEditModel] = useState<ModelConfig | null>(null)
+  const [pendingImageTest, setPendingImageTest] = useState<ModelConfig | null>(null)
 
   useEffect(() => {
     setTestingModels({})
@@ -156,7 +158,9 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       })
       setModelTests((prev) => ({ ...prev, [modelId]: result }))
       if (!result.ok) {
-        toast(`模型 ${modelId} 连接失败：${result.message}`, 'error')
+        toast(`模型 ${modelId}：${result.message}`, 'error')
+      } else if (result.kind && result.kind !== 'chat') {
+        toast(result.message)
       }
     } catch (error) {
       const message = errorMessage(error)
@@ -561,6 +565,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
               const isTesting = Boolean(testingModels[model.id])
               const test = modelTests[model.id]
               const metaSummary = modelMetaSummary(model)
+              const kind = classifyModelKind(model)
               return (
                 <li
                   key={model.id}
@@ -578,6 +583,19 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       )}
                       {model.source === 'manual' && <Badge tone="neutral">手动</Badge>}
                       {model.source === 'fetched' && <Badge tone="info">上游获取</Badge>}
+                      {kind !== 'chat' && (
+                        <Badge tone="neutral" title={`连接测试接口：${MODEL_KIND_ENDPOINTS[kind]}`}>
+                          {MODEL_KIND_LABELS[kind]}
+                        </Badge>
+                      )}
+                      {model.providerOverride?.enabled && (
+                        <Badge
+                          tone="brand"
+                          title={`已启用提供商重写${model.providerOverride.protocol ? ` · ${protocolLabel(model.providerOverride.protocol)}` : ''}${model.providerOverride.baseUrl ? ` · ${model.providerOverride.baseUrl}` : ''}`}
+                        >
+                          重写
+                        </Badge>
+                      )}
                     </div>
                     {model.name && model.name !== model.id && (
                       <div className="mt-0.5 truncate text-xs text-ink-2" title={model.name}>
@@ -605,7 +623,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       test.ok ? (
                         <span
                           className="inline-flex items-center rounded-md bg-ok-soft px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-ok"
-                          title={`连接成功 · 耗时 ${formatDuration(test.latencyMs)}`}
+                          title={`${test.message || `连接成功 · 耗时 ${formatDuration(test.latencyMs)}`} · 点击重测`}
                         >
                           {formatDuration(test.latencyMs)}
                         </span>
@@ -633,16 +651,17 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                           />
                         )
                       }
-                      onClick={() => void handleTestModel(model.id)}
+                      onClick={() => {
+                        if (kind === 'image') setPendingImageTest(model)
+                        else void handleTestModel(model.id)
+                      }}
                       disabled={busy || isTesting}
                       title={
                         isTesting
                           ? '正在测试模型连接…'
-                          : test?.ok
-                            ? `上次测试成功（${formatDuration(test.latencyMs)}），点击重测`
-                            : test
-                              ? `上次测试失败：${test.message}（点击重测）`
-                              : '测试模型连接'
+                          : test
+                            ? `${test.message || (test.ok ? '连接成功' : '连接失败')}（点击重测）`
+                            : `测试模型连接（${MODEL_KIND_LABELS[kind]} · ${MODEL_KIND_ENDPOINTS[kind]}）`
                       }
                       aria-label={`测试模型 ${model.id} 连接`}
                     />
@@ -737,12 +756,26 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       <ModelMetaModal
         providerId={provider.id}
         model={editModel}
+        parentProvider={provider}
         onClose={() => setEditModel(null)}
         onSaved={(result, message) => {
           if (result.provider) onUpdated(result.provider)
           setEditModel(null)
           toast(message)
         }}
+      />
+
+      <ConfirmModal
+        open={Boolean(pendingImageTest)}
+        onClose={() => setPendingImageTest(null)}
+        onConfirm={() => {
+          const target = pendingImageTest
+          setPendingImageTest(null)
+          if (target) void handleTestModel(target.id)
+        }}
+        title={`测试图像生成模型「${pendingImageTest?.name || pendingImageTest?.id || ''}」？`}
+        message="连接测试会真实调用上游生成 1 张最小测试图，可能产生费用。"
+        confirmLabel="开始测试"
       />
 
       <ConfirmModal
@@ -1100,6 +1133,8 @@ function AddModelModal({
     }
   }
 
+  const previewKind = modelId.trim() ? classifyModelKind({ id: modelId.trim() }) : null
+
   return (
     <Modal
       open={open}
@@ -1110,7 +1145,7 @@ function AddModelModal({
       title="手动添加模型"
       description={
         <>
-          填写上游服务实际接受的模型 ID。创建后默认开启对外显示，可在列表中点击编辑图标填写显示名称、最大输出、思考档位与输入 / 输出能力。
+          填写上游服务实际接受的模型 ID。创建后默认开启对外显示，可在列表中点击编辑图标填写显示名称、最大输出、思考档位与输入 / 输出能力。对话、向量嵌入、重排序、图像生成与语音模型均可添加，系统会按 ID 与能力标签自动识别用途。
         </>
       }
       icon={
@@ -1142,6 +1177,16 @@ function AddModelModal({
               if (event.key === 'Enter') void submit()
             }}
           />
+          {previewKind && (
+            <div className="mt-1.5 text-[11.5px] text-ink-3">
+              识别为：<span className="font-medium text-ink-2">{MODEL_KIND_LABELS[previewKind]}</span>
+              {previewKind !== 'chat' && (
+                <>
+                  {' '}· 连接测试接口 <code className="rounded bg-surface-3 px-1 font-mono text-[11px]">{MODEL_KIND_ENDPOINTS[previewKind]}</code>
+                </>
+              )}
+            </div>
+          )}
         </Field>
         <Field label="显示名称" hint="仅用于在界面中展示，留空则与模型 ID 相同。">
           <Input

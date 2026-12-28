@@ -14,6 +14,7 @@ import type {
   KnowledgeSearchHit,
   KnowledgeSearchResult
 } from '../../shared/types'
+import { classifyModelKind } from '../../shared/modelKind'
 import { newId } from '../security'
 import { getState, persist } from '../store'
 import { listGatewayModels, resolveGatewayModel } from './gateway'
@@ -32,6 +33,13 @@ const MAX_TOP_K = 10
 function embeddingOptions(): EmbeddingModelOption[] {
   const providers = new Map(getState().providers.map((provider) => [provider.id, provider]))
   return listGatewayModels()
+    .filter((model) => model.providerId !== 'model-group' && model.kind !== 'group')
+    .filter((model) => {
+      const protocol = providers.get(model.providerId)?.protocol || (model.providerId === 'cherryai-subscription' ? 'cherry-cloud' : 'openai')
+      if (protocol !== 'openai' && protocol !== 'gemini') return false
+      // Only models that can actually serve an embeddings request are selectable.
+      return classifyModelKind(model) === 'embedding'
+    })
     .map((model) => ({
       id: model.id,
       qualified: model.qualified,
@@ -40,19 +48,27 @@ function embeddingOptions(): EmbeddingModelOption[] {
       providerName: model.providerName,
       protocol: providers.get(model.providerId)?.protocol || (model.providerId === 'cherryai-subscription' ? ('cherry-cloud' as const) : ('openai' as const))
     }))
-    .filter((option) => option.providerId !== 'model-group' && option.protocol !== 'anthropic' && option.protocol !== 'cherry-cloud')
 }
 
 function autoDetectEmbeddingModel(options: EmbeddingModelOption[]): string {
-  const match = options.find((option) => /embed/i.test(option.id) || /embed/i.test(option.name))
-  return match?.qualified || ''
+  // The option list is already filtered to usable embedding models.
+  return options[0]?.qualified || ''
 }
 
-/** Explicit setting, or first enabled model whose ID/name contains "embed". */
+/** Explicit setting, or the first usable embedding model when unset / stale with no indexed chunks. */
 export function effectiveEmbeddingModel(): string {
-  const explicit = (getState().knowledge.embeddingModel || '').trim()
-  if (explicit) return explicit
-  return autoDetectEmbeddingModel(embeddingOptions())
+  const knowledge = getState().knowledge
+  const explicit = (knowledge.embeddingModel || '').trim()
+  const options = embeddingOptions()
+  if (explicit) {
+    const usable = options.some((option) => option.qualified === explicit || option.id === explicit)
+    if (usable) return explicit
+    // A stored selection that is no longer a usable embedding model (e.g. it was a rerank/chat
+    // model before filtering) must not block knowledge/memory when nothing has been indexed yet.
+    if (knowledge.chunks.length === 0) return autoDetectEmbeddingModel(options)
+    return explicit
+  }
+  return autoDetectEmbeddingModel(options)
 }
 
 function resolveEmbeddingModel(modelRef: string): ReturnType<typeof resolveGatewayModel> {
@@ -192,13 +208,25 @@ export function updateKnowledgeSettings(input: { enabled?: unknown; embeddingMod
   if (input.enabled !== undefined) knowledge.enabled = Boolean(input.enabled)
   if (input.embeddingModel !== undefined) {
     if (typeof input.embeddingModel !== 'string') throw new GatewayError('embeddingModel 必须是字符串', 400, 'invalid_input')
-    const wanted = input.embeddingModel.trim()
+    const wantedRaw = input.embeddingModel.trim()
+    let wanted = wantedRaw
     const current = effectiveEmbeddingModel()
-    if (wanted !== current) {
+    if (wantedRaw !== current) {
       if (knowledge.chunks.length > 0) {
         throw new GatewayError('知识库中已有文档切片：更换 Embedding 模型前请先删除全部文档，避免新旧向量不可比', 409, 'embedding_model_locked')
       }
-      if (wanted) resolveEmbeddingModel(wanted)
+      if (wantedRaw) {
+        const options = embeddingOptions()
+        const option = options.find((item) => item.qualified === wantedRaw) || options.find((item) => item.id === wantedRaw)
+        if (!option) {
+          throw new GatewayError(
+            '所选模型不能用于 Embeddings：仅支持已对外显示、OpenAI 兼容或 Gemini 协议的向量嵌入模型',
+            400,
+            'embedding_model_unavailable'
+          )
+        }
+        wanted = option.qualified
+      }
     }
     knowledge.embeddingModel = wanted
   }

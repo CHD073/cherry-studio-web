@@ -29,6 +29,7 @@ import type {
   McpTemplate,
   McpToolCallResult,
   ModelConfig,
+  ModelProviderOverride,
   ProviderConfig,
   ProviderPreset,
   TestResult,
@@ -148,7 +149,7 @@ export const api = {
     request<{ provider: ProviderConfig; added: number }>('POST', `/api/providers/${encodeURIComponent(id)}/models`, { models, source }),
   updateModel: (
     id: string,
-    payload: { modelId: string; enabled?: boolean; name?: string; restoreAuto?: boolean } & ModelMetadataInput
+    payload: { modelId: string; enabled?: boolean; name?: string; restoreAuto?: boolean; providerOverride?: ModelProviderOverride | null } & ModelMetadataInput
   ) =>
     request<{ provider: ProviderConfig | null; model?: ModelConfig | null }>('PATCH', `/api/providers/${encodeURIComponent(id)}/models`, payload),
   deleteModel: (id: string, modelId: string) =>
@@ -179,6 +180,10 @@ export const api = {
       name,
       ...(mcpAccess !== undefined ? { mcpAccess } : {})
     }),
+  getGatewayKeySecret: (id: string) =>
+    request<{ key: string }>('GET', `/api/gateway/keys/${encodeURIComponent(id)}/secret`),
+  rotateGatewayKey: (id: string) =>
+    request<{ key: string; keyInfo: GatewayState['keys'][number] }>('POST', `/api/gateway/keys/${encodeURIComponent(id)}/rotate`, {}),
   updateGatewayKey: (
     id: string,
     payload: {

@@ -1,3 +1,5 @@
+import type { ModelKind } from './modelKind'
+
 export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'cherry-cloud'
 
 /** Virtual provider id of the signed-in Cherry Plus account. */
@@ -78,6 +80,21 @@ export interface ProviderPreset {
   suggestedModels: SuggestedModel[]
 }
 
+/** Per-model provider override: inherit blank fields from the parent provider. */
+export interface ModelProviderOverride {
+  enabled: boolean
+  /** Override wire protocol; omit to inherit the parent provider's protocol. */
+  protocol?: Exclude<Protocol, 'cherry-cloud'>
+  /** Optional display name used in error hints; does not change the provider grouping. */
+  name?: string
+  apiKey?: string
+  baseUrl?: string
+  /** Override endpoint path (e.g. /chat/completions, /embeddings); blank uses the protocol default. */
+  apiPath?: string
+  headers?: Record<string, string>
+  body?: Record<string, unknown>
+}
+
 export interface ModelConfig {
   id: string
   name: string
@@ -90,6 +107,8 @@ export interface ModelConfig {
   reasoning?: ModelReasoning
   /** Metadata fields manually edited by the admin (used to keep overrides across Cherry Cloud sync). */
   manualFields?: ModelManualField[]
+  /** Optional per-model provider rewrite (protocol / credentials / base URL / path / headers / body). */
+  providerOverride?: ModelProviderOverride
   source?: 'preset' | 'manual' | 'fetched'
 }
 
@@ -138,6 +157,10 @@ export interface GatewayKeyInfo {
   prefix: string
   enabled: boolean
   createdAt: string
+  /** Last secret rotation time, when the key has been rotated. */
+  rotatedAt?: string | null
+  /** True when the server holds an encrypted copy of the secret and can copy it on demand. */
+  copyable?: boolean
   lastUsedAt?: string | null
   requestCount: number
   /** MCP gateway scope: which servers this key may access through `/mcp`. */
@@ -548,6 +571,8 @@ export interface MemoryAdminState {
   /** Shares the knowledge base embedding model. */
   embeddingModel: string
   embeddingModelAvailable: boolean
+  /** Filtered list of models that can actually serve embedding requests. */
+  embeddingModels?: EmbeddingModelOption[]
   toolsExposed: boolean
 }
 
@@ -1204,6 +1229,8 @@ export interface TestResult {
   modelId?: string
   modelCount?: number
   endpoint?: string
+  /** Inferred model kind used to pick the connectivity probe. */
+  kind?: ModelKind
 }
 
 export interface ApiErrorBody {

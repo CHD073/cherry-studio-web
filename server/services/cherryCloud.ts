@@ -712,10 +712,11 @@ export async function syncCherryCloudModels(): Promise<ModelConfig[]> {
         ...(inputModalities ? { inputModalities } : {}),
         ...(outputModalities ? { outputModalities } : {}),
         ...(reasoning ? { reasoning } : {}),
+        ...(previous?.providerOverride ? { providerOverride: previous.providerOverride } : {}),
         source: 'fetched'
       }
       // Every sync restores the catalog's automatic values (manual edits only last until the next sync).
-      // The enabled flag is the only per-model state kept from the previous record.
+      // The enabled flag and per-model provider override are the per-model states kept across sync.
       models.push(auto)
     }
     const planSource = activeEntitlements.find((item) => item.is_free === false) || activeEntitlements[0]

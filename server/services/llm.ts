@@ -7,8 +7,23 @@ import {
   sanitizeOutputModalities,
   sanitizeReasoning
 } from '../modelMeta'
+import {
+  appendOverrideFormFields,
+  applyModelProviderOverride,
+  getProviderOverride,
+  mergeOverrideBody,
+  mergeOverrideHeaders,
+  resolveOverrideUrl
+} from '../providerOverride'
+import {
+  classifyModelKind,
+  inferredModelKindMetadata,
+  MODEL_KIND_ENDPOINTS,
+  MODEL_KIND_LABELS,
+  type ModelKind
+} from '../../shared/modelKind'
 import { cherryCloudChatFetch } from './cherryCloud'
-import type { FetchModelsResult, Protocol, ProviderConfig, TestResult } from '../../shared/types'
+import type { FetchModelsResult, ModelConfig, Protocol, ProviderConfig, TestResult } from '../../shared/types'
 
 export { GatewayError }
 
@@ -265,7 +280,7 @@ function truncatePreview(text: string, max = 500): string {
 function openaiHeaders(provider: ProviderConfig): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`
-  return headers
+  return mergeOverrideHeaders(headers, provider)
 }
 
 function tapOpenAISSE(upstream: ReadableStream<Uint8Array>, tracker: Tracker): ReadableStream<Uint8Array> {
@@ -335,11 +350,12 @@ function tapOpenAISSE(upstream: ReadableStream<Uint8Array>, tracker: Tracker): R
 async function callOpenAI(provider: ProviderConfig, modelId: string, body: any, signal?: AbortSignal): Promise<AdapterResult> {
   const stream = Boolean(body.stream)
   const startedAt = Date.now()
-  const payload: any = { ...body, model: modelId }
+  const payload: any = mergeOverrideBody({ ...body, model: modelId }, provider)
   if (stream) {
-    payload.stream_options = { ...(body.stream_options || {}), include_usage: true }
+    payload.stream_options = { ...(payload.stream_options || body.stream_options || {}), include_usage: true }
   }
-  const res = await fetch(openaiEndpoint(provider.baseUrl, '/chat/completions'), {
+  const url = resolveOverrideUrl(openaiEndpoint(provider.baseUrl, '/chat/completions'), provider, { modelId, action: 'chat' })
+  const res = await fetch(url, {
     method: 'POST',
     headers: openaiHeaders(provider),
     body: JSON.stringify(payload),
@@ -362,11 +378,14 @@ async function callOpenAI(provider: ProviderConfig, modelId: string, body: any, 
 async function callCherryCloud(provider: ProviderConfig, modelId: string, body: any, signal?: AbortSignal): Promise<AdapterResult> {
   const stream = Boolean(body.stream)
   const startedAt = Date.now()
-  const payload: any = { ...body, model: modelId }
-  if (stream) payload.stream_options = { ...(body.stream_options || {}), include_usage: true }
+  const payload: any = mergeOverrideBody({ ...body, model: modelId }, provider)
+  if (stream) payload.stream_options = { ...(payload.stream_options || body.stream_options || {}), include_usage: true }
   const res = await cherryCloudChatFetch('/v1/chat/completions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
+    headers: mergeOverrideHeaders(
+      { 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
+      provider
+    ),
     body: JSON.stringify(payload),
     signal
   })
@@ -393,11 +412,14 @@ async function callCherryCloud(provider: ProviderConfig, modelId: string, body: 
 // ---------------------------------------------------------------------------
 
 function anthropicHeaders(provider: ProviderConfig): Record<string, string> {
-  return {
-    'Content-Type': 'application/json',
-    'x-api-key': provider.apiKey,
-    'anthropic-version': '2023-06-01'
-  }
+  return mergeOverrideHeaders(
+    {
+      'Content-Type': 'application/json',
+      'x-api-key': provider.apiKey,
+      'anthropic-version': '2023-06-01'
+    },
+    provider
+  )
 }
 
 function mapAnthropicStop(reason: string | undefined | null, hasToolCalls = false): string {
@@ -776,9 +798,10 @@ function anthropicStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requested
 }
 
 async function callAnthropic(provider: ProviderConfig, modelId: string, body: any, signal?: AbortSignal): Promise<AdapterResult> {
-  const payload = toAnthropicRequest(body, modelId)
+  const payload = mergeOverrideBody(toAnthropicRequest(body, modelId), provider)
   const startedAt = Date.now()
-  const res = await fetch(anthropicEndpoint(provider.baseUrl, 'messages'), {
+  const url = resolveOverrideUrl(anthropicEndpoint(provider.baseUrl, 'messages'), provider, { modelId, action: 'messages' })
+  const res = await fetch(url, {
     method: 'POST',
     headers: anthropicHeaders(provider),
     body: JSON.stringify(payload),
@@ -803,7 +826,7 @@ async function callAnthropic(provider: ProviderConfig, modelId: string, body: an
 // ---------------------------------------------------------------------------
 
 function geminiHeaders(provider: ProviderConfig): Record<string, string> {
-  return { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey }
+  return mergeOverrideHeaders({ 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey }, provider)
 }
 
 function sanitizeGeminiSchema(schema: any): any {
@@ -1172,8 +1195,10 @@ function geminiStreamToOpenAI(upstream: ReadableStream<Uint8Array>, requestedMod
 async function callGemini(provider: ProviderConfig, modelId: string, body: any, signal?: AbortSignal): Promise<AdapterResult> {
   const stream = Boolean(body.stream)
   const startedAt = Date.now()
-  const payload = toGeminiRequest(body)
-  const res = await fetch(geminiEndpoint(provider.baseUrl, modelId, stream ? 'streamGenerateContent' : 'generateContent'), {
+  const payload = mergeOverrideBody(toGeminiRequest(body), provider)
+  const action = stream ? 'streamGenerateContent' : 'generateContent'
+  const url = resolveOverrideUrl(geminiEndpoint(provider.baseUrl, modelId, action), provider, { modelId, action })
+  const res = await fetch(url, {
     method: 'POST',
     headers: geminiHeaders(provider),
     body: JSON.stringify(payload),
@@ -1204,6 +1229,7 @@ export async function createChatCompletion(
   options: AdapterOptions = {}
 ): Promise<AdapterResult> {
   try {
+    provider = applyModelProviderOverride(provider, modelId)
     if (provider.protocol === 'cherry-cloud') return await callCherryCloud(provider, modelId, body, options.signal)
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
@@ -1250,6 +1276,7 @@ export async function createEmbeddings(
   options: AdapterOptions = {}
 ): Promise<EmbeddingsResult> {
   try {
+    provider = applyModelProviderOverride(provider, modelId)
     if (provider.protocol === 'cherry-cloud') {
       throw new GatewayError('Cherry Plus 不支持 Embeddings，请为 Embedding 模型使用 OpenAI 兼容或 Gemini 协议的供应商', 400, 'embeddings_unsupported')
     }
@@ -1261,13 +1288,19 @@ export async function createEmbeddings(
     if (provider.protocol === 'gemini') {
       const root = geminiRoot(provider.baseUrl)
       const bareModel = modelId.replace(/^models\//, '')
-      const url = `${root}/v1beta/models/${bareModel}:batchEmbedContents`
+      const defaultUrl = `${root}/v1beta/models/${bareModel}:batchEmbedContents`
+      const url = resolveOverrideUrl(defaultUrl, provider, { modelId, action: 'batchEmbedContents' })
       const res = await fetch(url, {
         method: 'POST',
         headers: geminiHeaders(provider),
-        body: JSON.stringify({
-          requests: inputs.map((text) => ({ model: `models/${bareModel}`, content: { parts: [{ text }] } }))
-        }),
+        body: JSON.stringify(
+          mergeOverrideBody(
+            {
+              requests: inputs.map((text) => ({ model: `models/${bareModel}`, content: { parts: [{ text }] } }))
+            },
+            provider
+          )
+        ),
         signal: options.signal
       })
       if (!res.ok) return { ok: false, status: res.status, error: await responseError(res) }
@@ -1288,10 +1321,11 @@ export async function createEmbeddings(
     // OpenAI-compatible: {base}/embeddings
     let base = trimBase(provider.baseUrl)
     if (base.endsWith('/chat/completions')) base = base.slice(0, -'/chat/completions'.length)
-    const res = await fetch(`${base}/embeddings`, {
+    const url = resolveOverrideUrl(`${base}/embeddings`, provider, { modelId, action: 'embeddings' })
+    const res = await fetch(url, {
       method: 'POST',
       headers: openaiHeaders(provider),
-      body: JSON.stringify({ model: modelId, input: inputs }),
+      body: JSON.stringify(mergeOverrideBody({ model: modelId, input: inputs }, provider)),
       signal: options.signal
     })
     if (!res.ok) return { ok: false, status: res.status, error: await responseError(res) }
@@ -1344,15 +1378,18 @@ export async function callOpenAIJson(
   options: AdapterOptions = {}
 ): Promise<OpenAIPassthroughResult> {
   try {
+    provider = applyModelProviderOverride(provider, modelId)
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
     if (provider.protocol !== 'openai') {
       throw new GatewayError('该接口目前仅支持 OpenAI 兼容协议的供应商', 400, 'unsupported_protocol')
     }
-    const res = await fetch(`${openaiApiBase(provider.baseUrl)}${path}`, {
+    const defaultUrl = `${openaiApiBase(provider.baseUrl)}${path}`
+    const url = resolveOverrideUrl(defaultUrl, provider, { modelId, action: path === '/rerank' ? 'rerank' : 'images' })
+    const res = await fetch(url, {
       method: 'POST',
       headers: openaiHeaders(provider),
-      body: JSON.stringify({ ...body, model: modelId }),
+      body: JSON.stringify(mergeOverrideBody({ ...body, model: modelId }, provider)),
       signal: options.signal
     })
     if (!res.ok) return { ok: false, status: res.status, error: await responseError(res) }
@@ -1382,15 +1419,17 @@ export async function callOpenAISpeech(
   options: AdapterOptions = {}
 ): Promise<AudioPassthroughResult> {
   try {
+    provider = applyModelProviderOverride(provider, modelId)
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
     if (provider.protocol !== 'openai') {
       throw new GatewayError('语音接口目前仅支持 OpenAI 兼容协议的供应商', 400, 'unsupported_protocol')
     }
-    const res = await fetch(`${openaiApiBase(provider.baseUrl)}/audio/speech`, {
+    const url = resolveOverrideUrl(`${openaiApiBase(provider.baseUrl)}/audio/speech`, provider, { modelId, action: 'speech' })
+    const res = await fetch(url, {
       method: 'POST',
       headers: openaiHeaders(provider),
-      body: JSON.stringify({ ...body, model: modelId }),
+      body: JSON.stringify(mergeOverrideBody({ ...body, model: modelId }, provider)),
       signal: options.signal
     })
     if (!res.ok) return { ok: false, status: res.status, error: await responseError(res) }
@@ -1422,6 +1461,7 @@ export async function callOpenAITranscription(
   options: AdapterOptions = {}
 ): Promise<TranscriptionResult> {
   try {
+    provider = applyModelProviderOverride(provider, modelId)
     requireKey(provider)
     if (!provider.baseUrl) throw new GatewayError(`提供商「${provider.name}」尚未配置 API 地址`, 500, 'provider_not_configured')
     if (provider.protocol !== 'openai') {
@@ -1434,9 +1474,17 @@ export async function callOpenAITranscription(
       const value = fields[key]
       if (typeof value === 'string' && value.trim()) form.append(key, value.trim())
     }
-    const res = await fetch(`${openaiApiBase(provider.baseUrl)}/audio/transcriptions`, {
+    appendOverrideFormFields(form, provider)
+    const url = resolveOverrideUrl(`${openaiApiBase(provider.baseUrl)}/audio/transcriptions`, provider, {
+      modelId,
+      action: 'transcription'
+    })
+    const res = await fetch(url, {
       method: 'POST',
-      headers: provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : undefined,
+      headers: mergeOverrideHeaders(
+        provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {},
+        provider
+      ),
       body: form,
       signal: options.signal
     })
@@ -1458,6 +1506,17 @@ export async function callOpenAITranscription(
 // ---------------------------------------------------------------------------
 
 type FetchedModel = FetchModelsResult['models'][number]
+
+/** Fill missing capability / modality metadata for recognized non-chat models in `/models` results. */
+function withInferredFetchedMeta(model: FetchedModel): FetchedModel {
+  const kind = classifyModelKind(model)
+  const inferred = inferredModelKindMetadata(kind)
+  if (kind === 'chat') return model
+  if (!model.capabilities?.length && inferred.capabilities?.length) model.capabilities = [...inferred.capabilities]
+  if (!model.inputModalities?.length && inferred.inputModalities?.length) model.inputModalities = [...inferred.inputModalities]
+  if (!model.outputModalities?.length && inferred.outputModalities?.length) model.outputModalities = [...inferred.outputModalities]
+  return model
+}
 
 function firstPositive(source: any, paths: string[]): number | undefined {
   for (const path of paths) {
@@ -1540,7 +1599,13 @@ export async function fetchProviderModels(provider: ProviderConfig): Promise<Fet
         if (!res.ok) throw new GatewayError(await responseError(res), res.status === 401 || res.status === 403 ? 401 : 502, 'upstream_error')
         const json: any = await res.json()
         for (const item of json?.data || []) {
-          models.push({ id: item.id, name: item.display_name || item.id, created: item.created_at ? Date.parse(item.created_at) : undefined })
+          models.push(
+            withInferredFetchedMeta({
+              id: item.id,
+              name: item.display_name || item.id,
+              created: item.created_at ? Date.parse(item.created_at) : undefined
+            })
+          )
         }
         if (!json?.has_more || !json?.last_id) break
         afterId = json.last_id
@@ -1564,7 +1629,7 @@ export async function fetchProviderModels(provider: ProviderConfig): Promise<Fet
           if (methods.length && !methods.includes('generateContent')) continue
           const id = String(item.name || '').replace(/^models\//, '')
           if (!id) continue
-          models.push({ id, name: item.displayName || id, ...geminiFetchedMeta(item) })
+          models.push(withInferredFetchedMeta({ id, name: item.displayName || id, ...geminiFetchedMeta(item) }))
         }
         if (!json?.nextPageToken) break
         pageToken = json.nextPageToken
@@ -1583,13 +1648,15 @@ export async function fetchProviderModels(provider: ProviderConfig): Promise<Fet
       const id = typeof item === 'string' ? item : item?.id || item?.name || item?.model
       if (!id || seen.has(String(id))) continue
       seen.add(String(id))
-      models.push({
-        id: String(id),
-        name: typeof item === 'object' ? item?.name || item?.display_name || undefined : undefined,
-        ownedBy: item?.owned_by,
-        created: item?.created,
-        ...openAIFetchedMeta(item)
-      })
+      models.push(
+        withInferredFetchedMeta({
+          id: String(id),
+          name: typeof item === 'object' ? item?.name || item?.display_name || undefined : undefined,
+          ownedBy: item?.owned_by,
+          created: item?.created,
+          ...openAIFetchedMeta(item)
+        })
+      )
     }
     return { models, total: models.length, triedEndpoint: endpoint }
   } catch (error: any) {
@@ -1625,44 +1692,157 @@ export async function testProviderConnection(provider: ProviderConfig): Promise<
     }
   }
 
-  // Some OpenAI-compatible services do not expose /models. Fall back to a tiny chat completion.
-  const probeModel = provider.models.find((m) => m.enabled)?.id || provider.models[0]?.id
+  // Some OpenAI-compatible services do not expose /models. Fall back to a tiny probe
+  // (prefer a chat model; non-chat models use their own endpoint probe).
+  const enabledModels = provider.models.filter((m) => m.enabled)
+  const probeModelConfig =
+    [...enabledModels, ...provider.models].find((m) => classifyModelKind(m) === 'chat') || enabledModels[0] || provider.models[0]
+  const probeModel = probeModelConfig?.id
   if (!probeModel) {
     return { ok: false, message: firstError || '模型列表接口不可用，且没有可用于验证的模型', latencyMs: Date.now() - started }
   }
-  const probe = await createChatCompletion(provider, probeModel, {
-    model: probeModel,
-    messages: [{ role: 'user', content: 'ping' }],
-    max_tokens: 1,
-    stream: false
-  })
+  const probe = await testModelConnection(provider, probeModel, { model: probeModelConfig, timeoutMs: 20_000 })
   const latencyMs = Date.now() - started
   if (probe.ok) {
     return { ok: true, message: `连接成功（已通过模型 ${probeModel} 验证，该服务不支持模型列表接口）`, latencyMs }
   }
-  return { ok: false, message: probe.error || firstError, latencyMs }
+  return { ok: false, message: probe.message || firstError, latencyMs }
+}
+
+function tinyProbeWav(): ArrayBuffer {
+  const sampleRate = 8000
+  const samples = 800 // 0.1s mono 16-bit PCM silence
+  const buffer = new ArrayBuffer(44 + samples * 2)
+  const view = new DataView(buffer)
+  const ascii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
+  }
+  ascii(0, 'RIFF')
+  view.setUint32(4, 36 + samples * 2, true)
+  ascii(8, 'WAVE')
+  ascii(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  ascii(36, 'data')
+  view.setUint32(40, samples * 2, true)
+  return buffer
+}
+
+async function probeModelByKind(
+  provider: ProviderConfig,
+  modelId: string,
+  kind: ModelKind,
+  signal: AbortSignal
+): Promise<{ ok: boolean; error?: string }> {
+  switch (kind) {
+    case 'embedding': {
+      const result = await createEmbeddings(provider, modelId, ['ping'], { signal })
+      return { ok: result.ok, error: result.error || '上游未返回 Embedding 结果' }
+    }
+    case 'rerank': {
+      const result = await callOpenAIJson(
+        provider,
+        modelId,
+        '/rerank',
+        { query: 'ping', documents: ['ping', 'pong'], top_n: 1 },
+        { signal }
+      )
+      if (!result.ok) return { ok: false, error: result.error || '上游 Rerank 请求失败' }
+      const results = Array.isArray(result.json?.results)
+        ? result.json.results
+        : Array.isArray(result.json?.data)
+          ? result.json.data
+          : null
+      return results ? { ok: true } : { ok: false, error: '上游未返回 Rerank 结果' }
+    }
+    case 'image': {
+      const result = await callOpenAIJson(
+        provider,
+        modelId,
+        '/images/generations',
+        { prompt: 'a single small red dot on a white background', n: 1 },
+        { signal }
+      )
+      if (!result.ok) return { ok: false, error: result.error || '上游图像生成请求失败' }
+      const images = Array.isArray(result.json?.data)
+        ? result.json.data
+        : Array.isArray(result.json?.images)
+          ? result.json.images
+          : null
+      return images && images.length > 0 ? { ok: true } : { ok: false, error: '上游未返回图像结果' }
+    }
+    case 'transcription': {
+      const file = new File([tinyProbeWav()], 'probe.wav', { type: 'audio/wav' })
+      const result = await callOpenAITranscription(provider, modelId, file, {}, { signal })
+      return { ok: result.ok, error: result.error || '上游未返回转写结果' }
+    }
+    case 'speech': {
+      const voices = [
+        ...(provider.presetId === 'silicon' || /siliconflow/i.test(provider.baseUrl) ? [`${modelId}:alex`, 'alex'] : []),
+        'alloy'
+      ]
+      let lastError = ''
+      for (const voice of voices) {
+        if (signal.aborted) break
+        const result = await callOpenAISpeech(provider, modelId, { input: '你好', voice }, { signal })
+        if (result.ok && (result.audio?.length || 0) > 0) return { ok: true }
+        lastError = result.error || '上游未返回音频'
+      }
+      return { ok: false, error: lastError || '上游语音合成请求失败' }
+    }
+    default: {
+      const result = await createChatCompletion(
+        provider,
+        modelId,
+        {
+          model: modelId,
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 1,
+          stream: false
+        },
+        { signal }
+      )
+      return { ok: result.ok, error: result.error || '连接失败' }
+    }
+  }
+}
+
+export interface TestModelConnectionOptions {
+  /** Stored model config used for kind inference / provider override lookup. */
+  model?: ModelConfig
+  timeoutMs?: number
 }
 
 /**
- * Lightweight connectivity test for a specific model: sends a minimal `max_tokens: 1`
- * chat completion request and measures round-trip latency. Works for all protocols
- * (OpenAI-compatible, Anthropic, Gemini, and Cherry Plus) regardless of the model's
- * public display toggle.
+ * Lightweight connectivity test for a specific model. The probe matches the model's inferred
+ * kind: chat completion (default), embeddings, rerank, image generation, audio transcription, or
+ * speech synthesis. Works for all protocols regardless of the model's public display toggle.
  */
 export async function testModelConnection(
   provider: ProviderConfig,
   modelId: string,
-  timeoutMs = 20_000
+  options: TestModelConnectionOptions = {}
 ): Promise<TestResult> {
   const started = Date.now()
   const cleanId = modelId.trim()
   if (!cleanId) return { ok: false, message: '缺少模型 ID', latencyMs: 0 }
-  if (provider.protocol !== 'cherry-cloud') {
-    if (!provider.apiKey && !provider.local) {
-      return { ok: false, message: '请先填写 API 密钥', latencyMs: 0, modelId: cleanId }
+  const model = options.model ?? (provider.models || []).find((item) => item.id === cleanId)
+  const kind = classifyModelKind(model ?? { id: cleanId })
+  const label = MODEL_KIND_LABELS[kind]
+  const endpoint = model?.providerOverride?.enabled && model.providerOverride.apiPath ? model.providerOverride.apiPath : MODEL_KIND_ENDPOINTS[kind]
+  const effectiveProvider = applyModelProviderOverride(provider, cleanId)
+  const timeoutMs = options.timeoutMs ?? (kind === 'chat' ? 20_000 : 30_000)
+  if (effectiveProvider.protocol !== 'cherry-cloud') {
+    if (!effectiveProvider.apiKey && !effectiveProvider.local) {
+      return { ok: false, message: '请先填写 API 密钥', latencyMs: 0, modelId: cleanId, kind, endpoint }
     }
-    if (!provider.baseUrl) {
-      return { ok: false, message: '请先填写 API 地址', latencyMs: 0, modelId: cleanId }
+    if (!effectiveProvider.baseUrl) {
+      return { ok: false, message: '请先填写 API 地址', latencyMs: 0, modelId: cleanId, kind, endpoint }
     }
   }
   const controller = new AbortController()
@@ -1672,35 +1852,31 @@ export async function testModelConnection(
     controller.abort()
   }, timeoutMs)
   timer.unref?.()
+  const formatFailure = (error: string) => `连接失败（${label} · ${endpoint}）：${error}`
   try {
-    const probe = await createChatCompletion(
-      provider,
-      cleanId,
-      {
-        model: cleanId,
-        messages: [{ role: 'user', content: 'hi' }],
-        max_tokens: 1,
-        stream: false
-      },
-      { signal: controller.signal }
-    )
+    const probe = await probeModelByKind(effectiveProvider, cleanId, kind, controller.signal)
     const latencyMs = Math.max(1, Date.now() - started)
     if (probe.ok) {
-      return { ok: true, message: '连接成功', latencyMs, modelId: cleanId }
+      const note = kind === 'image' ? ' · 已生成 1 张测试图' : ''
+      return { ok: true, message: `连接成功（${label} · ${endpoint}${note}）`, latencyMs, modelId: cleanId, kind, endpoint }
     }
     return {
       ok: false,
-      message: timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : probe.error || '连接失败',
+      message: formatFailure(timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : probe.error || '连接失败'),
       latencyMs,
-      modelId: cleanId
+      modelId: cleanId,
+      kind,
+      endpoint
     }
   } catch (error: any) {
     const latencyMs = Math.max(1, Date.now() - started)
     return {
       ok: false,
-      message: timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : error?.message || String(error),
+      message: formatFailure(timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : error?.message || String(error)),
       latencyMs,
-      modelId: cleanId
+      modelId: cleanId,
+      kind,
+      endpoint
     }
   } finally {
     clearTimeout(timer)

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { storedModelMeta } from './modelMeta'
+import { sanitizeModelProviderOverride } from './providerOverride'
 import type {
   AuditLogEntry,
   BackupState,
@@ -23,6 +24,7 @@ import type {
   ModelAlias,
   ModelConfig,
   ModelGroup,
+  ModelProviderOverride,
   ModelGroupMonitorState,
   PromptTemplate,
   Protocol,
@@ -44,8 +46,11 @@ export interface GatewayKeyRecord {
   name: string
   prefix: string
   keyHash: string
+  /** AES-256-GCM encrypted plaintext key (absent for legacy hashes-only records). */
+  keyEnc?: string
   enabled: boolean
   createdAt: string
+  rotatedAt?: string | null
   lastUsedAt?: string | null
   requestCount: number
   /** MCP gateway scope; legacy records without it are treated as `all`. */
@@ -368,10 +373,35 @@ function normalizeStoredMcpAccess(value: unknown): McpKeyAccess {
   return 'all'
 }
 
+function stripModelOverrideForStorage(models: ModelConfig[]): any[] {
+  return (models || []).map(({ providerOverride, ...rest }) => ({
+    ...rest,
+    ...(providerOverride ? { providerOverrideEnc: encryptSecret(JSON.stringify(providerOverride)) } : {})
+  }))
+}
+
+function readStoredModelOverride(raw: any): ModelProviderOverride | undefined {
+  if (raw?.providerOverride && typeof raw.providerOverride === 'object') {
+    return sanitizeModelProviderOverride(raw.providerOverride)
+  }
+  if (typeof raw?.providerOverrideEnc === 'string' && raw.providerOverrideEnc) {
+    try {
+      return sanitizeModelProviderOverride(JSON.parse(decryptSecret(raw.providerOverrideEnc)))
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 function toStored(): StoredState {
   return {
     version: 1,
-    providers: state.providers.map(({ apiKey, ...rest }) => ({ ...rest, apiKeyEnc: encryptSecret(apiKey || '') })),
+    providers: state.providers.map(({ apiKey, ...rest }) => ({
+      ...rest,
+      models: stripModelOverrideForStorage(rest.models),
+      apiKeyEnc: encryptSecret(apiKey || '')
+    })),
     gateway: { enabled: state.gateway.enabled, keys: state.gateway.keys },
     logs: state.logs,
     mcpServers: state.mcpServers.map(({ env, headers, ...rest }) => ({
@@ -429,7 +459,7 @@ function toStored(): StoredState {
         : null
       return {
         enabled: cloud.enabled,
-        models: cloud.models,
+        models: stripModelOverrideForStorage(cloud.models),
         lastSyncAt: cloud.lastSyncAt,
         lastError: cloud.lastError,
         plan: cloud.plan,
@@ -497,15 +527,17 @@ function parseProvider(raw: any): ProviderConfig | null {
     models: Array.isArray(raw.models)
       ? raw.models
           .filter((m: any) => m && typeof m.id === 'string' && m.id.trim())
-          .map(
-            (m: any): ModelConfig => ({
+          .map((m: any): ModelConfig => {
+            const providerOverride = readStoredModelOverride(m)
+            return {
               id: m.id,
               name: typeof m.name === 'string' && m.name.trim() ? m.name : m.id,
               enabled: m.enabled !== false,
               ...storedModelMeta(m),
+              ...(providerOverride ? { providerOverride } : {}),
               source: m.source
-            })
-          )
+            }
+          })
       : [],
     createdAt: raw.createdAt || new Date().toISOString(),
     updatedAt: raw.updatedAt || new Date().toISOString()
@@ -758,7 +790,9 @@ export function loadState(): RuntimeState {
                 }
               : undefined,
           mcpRequestCount: typeof key.mcpRequestCount === 'number' ? key.mcpRequestCount : 0,
-          mcpLastUsedAt: key.mcpLastUsedAt || null
+          mcpLastUsedAt: key.mcpLastUsedAt || null,
+          ...(typeof key.keyEnc === 'string' && key.keyEnc ? { keyEnc: key.keyEnc } : {}),
+          rotatedAt: key.rotatedAt || null
         }))
       : []
     state.logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, MAX_LOGS) : []
@@ -996,13 +1030,17 @@ export function loadState(): RuntimeState {
     const cloudModels = Array.isArray(storedCloud?.models)
       ? storedCloud!.models
           .filter((model) => model && typeof model.id === 'string')
-          .map((model): ModelConfig => ({
-            id: String(model.id),
-            name: String(model.name || model.id),
-            enabled: model.enabled !== false,
-            ...storedModelMeta(model),
-            source: 'fetched'
-          }))
+          .map((model): ModelConfig => {
+            const providerOverride = readStoredModelOverride(model)
+            return {
+              id: String(model.id),
+              name: String(model.name || model.id),
+              enabled: model.enabled !== false,
+              ...storedModelMeta(model),
+              ...(providerOverride ? { providerOverride } : {}),
+              source: 'fetched'
+            }
+          })
       : []
     const storedPlan = storedCloud?.plan
     state.cherryCloud = {

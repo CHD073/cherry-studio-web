@@ -238,6 +238,49 @@ function mockUpstream() {
       res.end(JSON.stringify(payload))
     }
 
+    // ---- Per-model provider override mock endpoints ----
+    if (url.pathname === '/override-root/custom/chat' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer override-key') return json(401, { error: { message: 'invalid override key' } })
+      if (req.headers['x-override-test'] !== 'chat-ok') return json(400, { error: { message: 'missing override header' } })
+      if (body.enable_thinking !== true || body.nested?.x !== 1 || body.nested?.y !== 'z') {
+        return json(400, { error: { message: 'missing custom body parameters' } })
+      }
+      if (body.model !== 'override-chat') return json(400, { error: { message: `unexpected model ${body.model}` } })
+      return json(200, {
+        id: 'chatcmpl-override',
+        object: 'chat.completion',
+        created: 1700000000,
+        model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'override chat ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 }
+      })
+    }
+    if (url.pathname === '/override-root/embeddings' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer override-key') return json(401, { error: { message: 'invalid override key' } })
+      if (req.headers['x-override-test'] !== 'embed-ok') return json(400, { error: { message: 'missing override header' } })
+      if (body.custom_dim !== 256) return json(400, { error: { message: 'missing custom embedding body' } })
+      const inputs = Array.isArray(body.input) ? body.input : [body.input]
+      return json(200, {
+        object: 'list',
+        data: inputs.map((text, index) => ({ object: 'embedding', index, embedding: mockEmbedding(String(text || '')) })),
+        model: body.model,
+        usage: { prompt_tokens: 2, total_tokens: 2 }
+      })
+    }
+    if (url.pathname === '/catalog-v2/models' && req.method === 'GET') {
+      if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
+      return json(200, {
+        object: 'list',
+        data: [
+          { id: 'BAAI/bge-m3' },
+          { id: 'BAAI/bge-reranker-v2-m3' },
+          { id: 'Kwai-Kolors/Kolors' },
+          { id: 'FunAudioLLM/SenseVoiceSmall' },
+          { id: 'plain-chat' }
+        ]
+      })
+    }
+
     // ---- OpenAI-compatible ----
     if (url.pathname === '/v1/models' && req.method === 'GET') {
       if (req.headers['anthropic-version'] || req.headers['x-api-key']) {
@@ -410,7 +453,7 @@ function mockUpstream() {
     }
     if (url.pathname === '/v1/audio/transcriptions' && req.method === 'POST') {
       if (req.headers.authorization !== 'Bearer test-key') return json(401, { error: { message: 'invalid api key' } })
-      if (!raw.includes('name="file"') || !raw.includes('name="model"') || !raw.includes('whisper-mock')) {
+      if (!raw.includes('name="file"') || !raw.includes('name="model"') || !(raw.includes('whisper-mock') || raw.includes('FunAudioLLM/SenseVoiceSmall'))) {
         return json(400, { error: { message: 'multipart fields missing' } })
       }
       return json(200, { text: 'Mock 转写结果' })
@@ -490,7 +533,13 @@ function mockUpstream() {
     // ---- Anthropic ----
     if (url.pathname === '/v1/messages' && req.method === 'POST') {
       if (req.headers['x-api-key'] !== 'test-key') return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })
-      mockAnthropicCalls.push({ path: '/v1/messages', model: body.model, maxTokens: body.max_tokens })
+      mockAnthropicCalls.push({
+        path: '/v1/messages',
+        model: body.model,
+        maxTokens: body.max_tokens,
+        overrideHeader: req.headers['x-override-test'],
+        overrideMetadata: body.metadata
+      })
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
@@ -4022,6 +4071,375 @@ async function testMiniApps() {
   check('未带管理员令牌创建 Mini App 返回 401', noAdmin.status === 401 && noAdmin.json?.error === 'admin_auth_required')
 }
 
+async function testNewFeatures(key, mockUrl) {
+  section('非对话模型兼容 / 模型用途筛选 / 逐模型提供商重写 / 密钥复制与轮转')
+  const auth = { Authorization: `Bearer ${key}` }
+
+  // --- Provider with non-chat models: auto metadata + kind-aware connection tests ---
+  const pRes = await api('POST', '/api/providers', {
+    name: `Smoke Extras ${SUFFIX}`,
+    protocol: 'openai',
+    baseUrl: `${mockUrl}/v1`,
+    apiKey: 'test-key',
+    models: [
+      { id: 'mock-chat-2', name: 'Chat 2' },
+      { id: 'BAAI/bge-m3' },
+      { id: 'Pro/BAAI/bge-m3' },
+      { id: 'BAAI/bge-reranker-v2-m3' },
+      { id: 'Kwai-Kolors/Kolors' },
+      { id: 'FunAudioLLM/SenseVoiceSmall' }
+    ]
+  })
+  const pid = pRes.json?.provider?.id
+  if (pid) created.providers.push(pid)
+  const models0 = pRes.json?.provider?.models || []
+  const find0 = (id) => models0.find((m) => m.id === id)
+  check(
+    '添加非对话模型时按 ID 自动补齐用途元数据（embedding / rerank / image / transcription）',
+    pRes.status === 201 &&
+      find0('BAAI/bge-m3')?.capabilities?.includes('embedding') &&
+      find0('BAAI/bge-m3')?.outputModalities?.includes('vector') &&
+      find0('BAAI/bge-reranker-v2-m3')?.capabilities?.includes('rerank') &&
+      find0('Kwai-Kolors/Kolors')?.capabilities?.includes('image-generation') &&
+      find0('Kwai-Kolors/Kolors')?.outputModalities?.includes('image') &&
+      find0('FunAudioLLM/SenseVoiceSmall')?.capabilities?.includes('audio-transcript') &&
+      find0('FunAudioLLM/SenseVoiceSmall')?.inputModalities?.includes('audio') &&
+      find0('FunAudioLLM/SenseVoiceSmall')?.outputModalities?.includes('text') &&
+      !find0('mock-chat-2')?.capabilities,
+    JSON.stringify(models0.map((m) => [m.id, m.capabilities, m.outputModalities])).slice(0, 600)
+  )
+
+  const kindTests = [
+    ['BAAI/bge-m3', 'embedding', '/embeddings', '向量嵌入'],
+    ['BAAI/bge-reranker-v2-m3', 'rerank', '/rerank', '重排序'],
+    ['Kwai-Kolors/Kolors', 'image', '/images/generations', '图像生成'],
+    ['FunAudioLLM/SenseVoiceSmall', 'transcription', '/audio/transcriptions', '语音识别'],
+    ['mock-chat-2', 'chat', '/chat/completions', '对话']
+  ]
+  for (const [id, kind, endpoint, label] of kindTests) {
+    const r = await api('POST', `/api/providers/${pid}/models/test`, { modelId: id })
+    check(
+      `连接测试按模型用途选择接口：${id} → ${endpoint}`,
+      r.status === 200 &&
+        r.json?.ok === true &&
+        r.json?.kind === kind &&
+        r.json?.endpoint === endpoint &&
+        (r.json?.message || '').includes(label) &&
+        (kind !== 'image' || (r.json?.message || '').includes('已生成 1 张测试图')),
+      JSON.stringify(r.json).slice(0, 360)
+    )
+  }
+
+  // --- Fetch-models auto metadata for opaque OpenAI-compatible model lists ---
+  const catRes = await api('POST', '/api/providers', {
+    name: `Smoke CatalogV2 ${SUFFIX}`,
+    protocol: 'openai',
+    baseUrl: `${mockUrl}/catalog-v2`,
+    apiKey: 'test-key',
+    models: []
+  })
+  const catId = catRes.json?.provider?.id
+  if (catId) created.providers.push(catId)
+  const fetched = await api('POST', `/api/providers/${catId}/fetch-models`, {})
+  const fList = fetched.json?.models || []
+  const fFind = (id) => fList.find((m) => m.id === id)
+  check(
+    '从上游 /models 拉取无元数据模型时自动推断用途元数据',
+    fetched.status === 200 &&
+      fList.length === 5 &&
+      fFind('BAAI/bge-m3')?.capabilities?.includes('embedding') &&
+      fFind('BAAI/bge-m3')?.outputModalities?.includes('vector') &&
+      fFind('BAAI/bge-reranker-v2-m3')?.capabilities?.includes('rerank') &&
+      fFind('Kwai-Kolors/Kolors')?.outputModalities?.includes('image') &&
+      fFind('FunAudioLLM/SenseVoiceSmall')?.inputModalities?.includes('audio') &&
+      fFind('plain-chat')?.capabilities === undefined &&
+      fFind('plain-chat')?.outputModalities === undefined,
+    JSON.stringify(fList.map((m) => [m.id, m.capabilities, m.outputModalities])).slice(0, 600)
+  )
+
+  // --- Knowledge / memory embedding model list filtering ---
+  const kState = await api('GET', '/api/knowledge')
+  const kOpts = kState.json?.embeddingModels || []
+  const kIds = kOpts.map((m) => m.id)
+  const mState = await api('GET', '/api/memory')
+  const mIds = (mState.json?.embeddingModels || []).map((m) => m.id)
+  check(
+    '知识库 Embedding 模型列表只保留可用向量模型（排除对话 / 重排 / 生图 / 语音模型）',
+    kState.status === 200 &&
+      kIds.includes('BAAI/bge-m3') &&
+      kIds.includes('Pro/BAAI/bge-m3') &&
+      kIds.includes('mock-embed') &&
+      !kIds.includes('BAAI/bge-reranker-v2-m3') &&
+      !kIds.includes('Kwai-Kolors/Kolors') &&
+      !kIds.includes('FunAudioLLM/SenseVoiceSmall') &&
+      !kIds.includes('mock-chat-2') &&
+      !kIds.includes('mock-chat') &&
+      kOpts.every((m) => m.protocol === 'openai' || m.protocol === 'gemini'),
+    JSON.stringify(kIds).slice(0, 360)
+  )
+  check(
+    '记忆页共用同一份过滤后的 Embedding 模型列表',
+    mState.status === 200 && mIds.includes('BAAI/bge-m3') && !mIds.includes('BAAI/bge-reranker-v2-m3') && !mIds.includes('mock-chat-2'),
+    JSON.stringify(mIds).slice(0, 360)
+  )
+  const badSelect = await api('PATCH', '/api/knowledge', { embeddingModel: `${pid}:BAAI/bge-reranker-v2-m3` })
+  check(
+    'PATCH /api/knowledge 拒绝选择非 Embedding 模型',
+    badSelect.status === 400 && badSelect.json?.error === 'embedding_model_unavailable',
+    JSON.stringify(badSelect.json).slice(0, 240)
+  )
+  const prevEmbedding = kState.json?.embeddingModel || ''
+  const wantedEmbedding = `${pid}:BAAI/bge-m3`
+  const goodSelect = await api('PATCH', '/api/knowledge', { embeddingModel: wantedEmbedding })
+  const memAfter = await api('GET', '/api/memory')
+  await api('PATCH', '/api/knowledge', { embeddingModel: prevEmbedding })
+  check(
+    '选择可用 Embedding 模型后知识库与记忆页同步生效',
+    goodSelect.status === 200 &&
+      goodSelect.json?.embeddingModel === wantedEmbedding &&
+      goodSelect.json?.embeddingModelAvailable === true &&
+      memAfter.json?.embeddingModel === wantedEmbedding &&
+      memAfter.json?.embeddingModelAvailable === true,
+    JSON.stringify({ sel: goodSelect.json?.embeddingModel, avail: goodSelect.json?.embeddingModelAvailable, mem: memAfter.json?.embeddingModel }).slice(0, 300)
+  )
+
+  // --- Per-model provider override ---
+  const addOverrides = await api('POST', `/api/providers/${pid}/models`, {
+    models: [{ id: 'override-chat' }, { id: 'override-anthropic' }, { id: 'override-embed' }],
+    source: 'manual'
+  })
+  check(
+    '为测试添加模型：override-chat / override-anthropic / override-embed（override-embed 自动识别为 embedding）',
+    addOverrides.status === 200 &&
+      addOverrides.json?.provider?.models?.find((m) => m.id === 'override-embed')?.capabilities?.includes('embedding'),
+    JSON.stringify(addOverrides.json?.provider?.models?.find((m) => m.id === 'override-embed')).slice(0, 200)
+  )
+  const savedChatOverride = await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-chat',
+    providerOverride: {
+      enabled: true,
+      protocol: 'openai',
+      apiKey: 'override-key',
+      baseUrl: `${mockUrl}/override-root`,
+      apiPath: '/custom/chat',
+      headers: { 'X-Override-Test': 'chat-ok' },
+      body: { enable_thinking: true, nested: { x: 1, y: 'z' } }
+    }
+  })
+  const chatOverrideModel = savedChatOverride.json?.provider?.models?.find((m) => m.id === 'override-chat')
+  check(
+    'PATCH 模型保存提供商重写（协议 / API Key / Base URL / 路径 / Headers / Body）',
+    savedChatOverride.status === 200 &&
+      chatOverrideModel?.providerOverride?.enabled === true &&
+      chatOverrideModel?.providerOverride?.protocol === 'openai' &&
+      chatOverrideModel?.providerOverride?.apiKey === 'override-key' &&
+      chatOverrideModel?.providerOverride?.baseUrl === `${mockUrl}/override-root` &&
+      chatOverrideModel?.providerOverride?.apiPath === '/custom/chat' &&
+      chatOverrideModel?.providerOverride?.headers?.['X-Override-Test'] === 'chat-ok' &&
+      chatOverrideModel?.providerOverride?.body?.enable_thinking === true,
+    JSON.stringify(chatOverrideModel?.providerOverride).slice(0, 420)
+  )
+  const overrideChatCall = await api(
+    'POST',
+    '/v1/chat/completions',
+    { model: `${pid}:override-chat`, messages: [{ role: 'user', content: 'hi' }] },
+    auth
+  )
+  check(
+    '模型重写生效：对话请求使用重写后的 Base URL / 路径 / API Key / Headers 与自定义 Body',
+    overrideChatCall.status === 200 && overrideChatCall.json?.choices?.[0]?.message?.content === 'override chat ok',
+    JSON.stringify(overrideChatCall.json).slice(0, 260)
+  )
+  const overrideChatTest = await api('POST', `/api/providers/${pid}/models/test`, { modelId: 'override-chat' })
+  check(
+    '模型连接测试同样使用提供商重写并显示重写路径',
+    overrideChatTest.status === 200 &&
+      overrideChatTest.json?.ok === true &&
+      overrideChatTest.json?.endpoint === '/custom/chat' &&
+      String(overrideChatTest.json?.message || '').includes('/custom/chat'),
+    JSON.stringify(overrideChatTest.json).slice(0, 260)
+  )
+
+  // Protocol override: OpenAI parent model rewritten to Anthropic upstream.
+  await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-anthropic',
+    providerOverride: {
+      enabled: true,
+      protocol: 'anthropic',
+      apiKey: 'test-key',
+      baseUrl: mockUrl,
+      apiPath: '/v1/messages',
+      headers: { 'X-Override-Test': 'anthropic-ok' },
+      body: { metadata: { source: 'override' } }
+    }
+  })
+  const anthCall = await api(
+    'POST',
+    '/v1/chat/completions',
+    { model: `${pid}:override-anthropic`, messages: [{ role: 'user', content: '你好' }] },
+    auth
+  )
+  const anthMockCall = [...mockAnthropicCalls].reverse().find((c) => c.model === 'override-anthropic')
+  check(
+    '模型重写可切换协议：OpenAI 父提供商下的模型改走 Anthropic /v1/messages，并带入自定义 Header / Body',
+    anthCall.status === 200 &&
+      String(anthCall.json?.choices?.[0]?.message?.content || '').includes('Claude 回复') &&
+      anthMockCall?.overrideHeader === 'anthropic-ok' &&
+      anthMockCall?.overrideMetadata?.source === 'override',
+    JSON.stringify({ status: anthCall.status, content: anthCall.json?.choices?.[0]?.message?.content, mock: anthMockCall }).slice(0, 360)
+  )
+
+  // Non-chat model override (embedding path / headers / body).
+  await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-embed',
+    providerOverride: {
+      enabled: true,
+      apiKey: 'override-key',
+      baseUrl: `${mockUrl}/override-root`,
+      apiPath: '/embeddings',
+      headers: { 'X-Override-Test': 'embed-ok' },
+      body: { custom_dim: 256 }
+    }
+  })
+  const overrideEmbedCall = await api('POST', '/v1/embeddings', { model: `${pid}:override-embed`, input: ['hello'] }, auth)
+  const overrideEmbedTest = await api('POST', `/api/providers/${pid}/models/test`, { modelId: 'override-embed' })
+  check(
+    '非对话模型同样应用提供商重写（Embeddings 请求与连接测试）',
+    overrideEmbedCall.status === 200 &&
+      overrideEmbedCall.json?.data?.[0]?.embedding?.length === 128 &&
+      overrideEmbedTest.status === 200 &&
+      overrideEmbedTest.json?.ok === true &&
+      overrideEmbedTest.json?.kind === 'embedding',
+    JSON.stringify({ call: overrideEmbedCall.status, test: overrideEmbedTest.json }).slice(0, 300)
+  )
+
+  // Invalid overrides are rejected.
+  const badProtocol = await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-chat',
+    providerOverride: { enabled: true, protocol: 'cherry-cloud' }
+  })
+  const badBaseUrl = await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-chat',
+    providerOverride: { enabled: true, baseUrl: 'ftp://bad' }
+  })
+  const badHeaderName = await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-chat',
+    providerOverride: { enabled: true, headers: { Host: 'evil' } }
+  })
+  const badHeaderValue = await api('PATCH', `/api/providers/${pid}/models`, {
+    modelId: 'override-chat',
+    providerOverride: { enabled: true, headers: { 'X-Test': 'a\r\nb' } }
+  })
+  check(
+    'PATCH 模型拒绝非法提供商重写（协议 / Base URL / 禁止或非法 Header）',
+    [badProtocol, badBaseUrl, badHeaderName, badHeaderValue].every((r) => r.status === 400 && r.json?.error === 'invalid_input'),
+    JSON.stringify([badProtocol, badBaseUrl, badHeaderName, badHeaderValue].map((r) => [r.status, r.json?.message])).slice(0, 400)
+  )
+
+  // Preserve override across restoreAuto / sync-auto; clear with null.
+  const restoreChat = await api('PATCH', `/api/providers/${pid}/models`, { modelId: 'override-chat', restoreAuto: true })
+  const syncAll = await api('POST', `/api/providers/${pid}/models/sync-auto`, {})
+  const afterSyncModels = syncAll.json?.provider?.models || []
+  check(
+    '恢复自动值与「同步全部」保留提供商重写，同时重新推断非对话模型元数据',
+    restoreChat.status === 200 &&
+      restoreChat.json?.provider?.models?.find((m) => m.id === 'override-chat')?.providerOverride?.enabled === true &&
+      afterSyncModels.find((m) => m.id === 'override-chat')?.providerOverride?.apiKey === 'override-key' &&
+      afterSyncModels.find((m) => m.id === 'override-anthropic')?.providerOverride?.protocol === 'anthropic' &&
+      afterSyncModels.find((m) => m.id === 'BAAI/bge-m3')?.capabilities?.includes('embedding') &&
+      afterSyncModels.find((m) => m.id === 'Kwai-Kolors/Kolors')?.capabilities?.includes('image-generation'),
+    JSON.stringify({ restore: restoreChat.status, chat: afterSyncModels.find((m) => m.id === 'override-chat')?.providerOverride }).slice(0, 360)
+  )
+  const clearOverride = await api('PATCH', `/api/providers/${pid}/models`, { modelId: 'override-embed', providerOverride: null })
+  check(
+    'providerOverride=null 可清除提供商重写',
+    clearOverride.status === 200 && clearOverride.json?.provider?.models?.find((m) => m.id === 'override-embed')?.providerOverride === undefined,
+    JSON.stringify(clearOverride.json?.provider?.models?.find((m) => m.id === 'override-embed')).slice(0, 220)
+  )
+
+  // /v1/models must not expose override secrets.
+  const gwModels = await api('GET', '/v1/models', undefined, auth)
+  const overrideEntries = (gwModels.json?.data || []).filter((m) => ['override-chat', 'override-anthropic', 'override-embed'].includes(m.id))
+  const publicText = JSON.stringify(overrideEntries)
+  check(
+    '/v1/models 不泄露提供商重写中的 API Key / Base URL / Headers / Body',
+    gwModels.status === 200 &&
+      overrideEntries.length === 3 &&
+      !publicText.includes('override-key') &&
+      !publicText.includes('override-root') &&
+      !publicText.includes('x-override-test') &&
+      !publicText.includes('enable_thinking') &&
+      !publicText.includes('providerOverride'),
+    publicText.slice(0, 360)
+  )
+
+  // --- Gateway key copy & rotate ---
+  const rotateName = `smoke-rotate-${SUFFIX}`
+  const kCreate = await api('POST', '/api/gateway/keys', { name: rotateName })
+  const k1 = kCreate.json?.key
+  const kInfo1 = kCreate.json?.keyInfo
+  if (kInfo1?.id) created.keys.push(kInfo1.id)
+  check(
+    '创建密钥返回明文且标记 copyable=true / rotatedAt=null',
+    kCreate.status === 201 && /^csw-/.test(k1 || '') && kInfo1?.copyable === true && kInfo1?.rotatedAt === null,
+    JSON.stringify(kInfo1).slice(0, 240)
+  )
+  const secret1 = await api('GET', `/api/gateway/keys/${kInfo1.id}/secret`)
+  check('GET /api/gateway/keys/:id/secret 返回可复制明文', secret1.status === 200 && secret1.json?.key === k1, JSON.stringify(secret1.json).slice(0, 120))
+  const secretNoAuth = await api('GET', `/api/gateway/keys/${kInfo1.id}/secret`, undefined, {}, { noAdmin: true })
+  check('未带管理员令牌不能读取密钥明文（401）', secretNoAuth.status === 401)
+  const gwBeforeRotate = await api('GET', '/api/gateway')
+  const kInfoPublic = (gwBeforeRotate.json?.keys || []).find((k) => k.id === kInfo1.id)
+  check(
+    'GET /api/gateway 密钥列表不包含明文 / 密文 / 哈希',
+    kInfoPublic &&
+      !('key' in kInfoPublic) &&
+      !('keyEnc' in kInfoPublic) &&
+      !('keyHash' in kInfoPublic) &&
+      kInfoPublic.copyable === true,
+    JSON.stringify(kInfoPublic).slice(0, 260)
+  )
+  await api('PATCH', `/api/gateway/keys/${kInfo1.id}`, { limits: { dailyRequests: 7 }, mcpAccess: 'none' })
+  const rotated = await api('POST', `/api/gateway/keys/${kInfo1.id}/rotate`, {})
+  const k2 = rotated.json?.key
+  const kInfo2 = rotated.json?.keyInfo
+  check(
+    'POST /api/gateway/keys/:id/rotate 生成新密钥并保留名称 / 配额 / 权限 / 统计字段',
+    rotated.status === 200 &&
+      /^csw-/.test(k2 || '') &&
+      k2 !== k1 &&
+      kInfo2?.id === kInfo1.id &&
+      kInfo2?.name === rotateName &&
+      kInfo2?.prefix === k2.slice(0, 10) &&
+      kInfo2?.limits?.dailyRequests === 7 &&
+      kInfo2?.mcpAccess === 'none' &&
+      kInfo2?.copyable === true &&
+      Boolean(kInfo2?.rotatedAt) &&
+      kInfo2?.requestCount === kInfo1.requestCount,
+    JSON.stringify(kInfo2).slice(0, 360)
+  )
+  const oldKeyUse = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${k1}` })
+  const newKeyUse = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${k2}` })
+  const secret2 = await api('GET', `/api/gateway/keys/${kInfo1.id}/secret`)
+  check(
+    '轮转后旧密钥立即失效（401）、新密钥可用且可复制',
+    oldKeyUse.status === 401 && oldKeyUse.json?.error?.code === 'invalid_api_key' && newKeyUse.status === 200 && secret2.json?.key === k2,
+    JSON.stringify({ old: oldKeyUse.status, new: newKeyUse.status }).slice(0, 160)
+  )
+  const backupExp = await api('GET', '/api/backup/export')
+  const storedKey = (backupExp.json?.data?.gateway?.keys || []).find((k) => k.id === kInfo1.id)
+  check(
+    '密钥落盘仅保存哈希与加密密文（备份快照中无明文 key）',
+    storedKey &&
+      storedKey.keyHash !== k2 &&
+      typeof storedKey.keyEnc === 'string' &&
+      storedKey.keyEnc.startsWith('v1.') &&
+      storedKey.keyEnc !== k2 &&
+      !('key' in storedKey),
+    JSON.stringify({ hash: storedKey?.keyHash?.slice(0, 8), enc: storedKey?.keyEnc?.slice(0, 8) })
+  )
+}
+
 async function testBackup(mockUrl) {
   section('备份 / 恢复与 WebDAV')
   const b0 = await api('GET', '/api/backup')
@@ -5515,6 +5933,7 @@ async function main() {
     await testMiniApps()
     await testModelGroups(gatewayKeys.key, mockUrl, groupMode)
     await testBackup(mockUrl)
+    await testNewFeatures(gatewayKeys.key, mockUrl)
     if (cloudMock) await testCherryCloud(gatewayKeys.key, cloudMock)
   } catch (error) {
     failed++
