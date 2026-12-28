@@ -803,6 +803,7 @@ docker compose up -d --build
 - `docker-compose.yml` 添加了 `host.docker.internal:host-gateway`，方便容器访问宿主机上的服务（如本地 WebDAV / 代理）；Linux 上由 Docker 自动映射到宿主机网关
 - MCP 的 `stdio` 模板在容器内只能直接运行镜像里已有的命令（`node` / `npx`）；依赖 `uvx` / Python 的服务器需要自行扩展镜像或改用远程 HTTP / SSE MCP
 - 停止并删除容器（保留 `./data`）：`docker compose down`；连同数据一起清理需手动删除 `./data` 或使用命名卷并 `docker compose down -v`
+- 更新部署推荐使用 `bash scripts/deploy.sh`：构建前记录当前容器使用的镜像 ID，执行 `docker compose build` 与 `docker compose up -d`，等待新容器健康检查通过（默认最长 90 秒，可用 `CSW_HEALTH_TIMEOUT` 调整）后再删除旧镜像 ID；只清理本项目上一个镜像，不影响宿主机上的其它容器与镜像；若新容器不健康则保留旧镜像并退出，便于回滚
 
 ---
 
