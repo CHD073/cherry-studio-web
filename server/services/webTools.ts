@@ -32,10 +32,13 @@ export interface WebFetchOutcome {
   truncated: boolean
 }
 
-export const WEB_SEARCH_PROVIDERS: WebSearchProvider[] = ['tavily', 'exa', 'bocha', 'brave', 'searxng']
+export const WEB_SEARCH_PROVIDERS: WebSearchProvider[] = ['tavily', 'tavily-proxy', 'exa', 'bocha', 'brave', 'searxng']
+
+const TAVILY_PROXY_DEFAULT_MCP = 'https://tavily.xlan.xyz/mcp'
 
 const PROVIDER_DEFAULTS: Record<WebSearchProvider, { baseUrl: string; requiresKey: boolean }> = {
   tavily: { baseUrl: 'https://api.tavily.com', requiresKey: true },
+  'tavily-proxy': { baseUrl: TAVILY_PROXY_DEFAULT_MCP, requiresKey: true },
   exa: { baseUrl: 'https://api.exa.ai', requiresKey: true },
   bocha: { baseUrl: 'https://api.bochaai.com/v1', requiresKey: true },
   brave: { baseUrl: 'https://api.search.brave.com/res/v1', requiresKey: true },
@@ -45,14 +48,17 @@ const PROVIDER_DEFAULTS: Record<WebSearchProvider, { baseUrl: string; requiresKe
 export function normalizeWebSearchProvider(value: unknown): WebSearchProvider {
   const provider = String(value ?? '').trim().toLowerCase()
   if (provider === 'bochaai' || provider === 'bocha-ai') return 'bocha'
+  if (provider === 'tavily-proxy' || provider === 'tavily-mcp' || provider === 'tavily_mcp' || provider === 'tavilyproxy') return 'tavily-proxy'
   if ((WEB_SEARCH_PROVIDERS as string[]).includes(provider)) return provider as WebSearchProvider
-  throw new GatewayError('不支持的搜索服务提供商，可选：tavily、exa、bocha、brave、searxng', 400, 'invalid_input')
+  throw new GatewayError('不支持的搜索服务提供商，可选：tavily、tavily-proxy、exa、bocha、brave、searxng', 400, 'invalid_input')
 }
 
 function providerLabel(provider: WebSearchProvider): string {
   switch (provider) {
     case 'tavily':
-        return 'Tavily'
+      return 'Tavily'
+    case 'tavily-proxy':
+      return 'Tavily Proxy（MCP）'
     case 'exa':
       return 'Exa'
     case 'bocha':
@@ -65,7 +71,7 @@ function providerLabel(provider: WebSearchProvider): string {
 }
 
 function resolveSearchBase(provider: WebSearchProvider, baseUrl: string): string {
-  const base = String(baseUrl || PROVIDER_DEFAULTS[provider].baseUrl || '')
+  let base = String(baseUrl || PROVIDER_DEFAULTS[provider].baseUrl || '')
     .trim()
     .replace(/\/+$/, '')
   if (!base) {
@@ -74,6 +80,18 @@ function resolveSearchBase(provider: WebSearchProvider, baseUrl: string): string
       400,
       'web_search_not_configured'
     )
+  }
+  if (provider === 'tavily-proxy') {
+    // Forgive the common misconfiguration `https://host` (or `https://host/`) by targeting `/mcp`.
+    try {
+      const url = new URL(base)
+      if (url.pathname === '/' || url.pathname === '') {
+        url.pathname = '/mcp'
+        base = url.toString()
+      }
+    } catch {
+      // Keep the raw value so the request layer reports a readable invalid-URL error.
+    }
   }
   return base
 }
@@ -205,6 +223,214 @@ async function searchTavily(base: string, apiKey: string, query: string, count: 
   )
 }
 
+// ---------------------------------------------------------------------------
+// Tavily Proxy (Streamable HTTP MCP)
+// ---------------------------------------------------------------------------
+
+/** Parse a JSON-RPC response delivered as an SSE stream (`event: message` / `data: ...`) or plain JSON. */
+function parseMcpResponseMessages(text: string, contentType = ''): any[] {
+  const trimmed = String(text || '').trim()
+  if (!trimmed) return []
+  if (contentType.includes('text/event-stream') || /^(?:event|data):/m.test(trimmed)) {
+    const messages: any[] = []
+    let dataLines: string[] = []
+    const flush = () => {
+      if (dataLines.length === 0) return
+      const payload = dataLines.join('\n').trim()
+      dataLines = []
+      if (!payload || payload === '[DONE]') return
+      try {
+        messages.push(JSON.parse(payload))
+      } catch {
+        // ignore non-JSON event data
+      }
+    }
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+      else if (!line.trim()) flush()
+    }
+    flush()
+    return messages
+  }
+  try {
+    const parsed = JSON.parse(trimmed)
+    return Array.isArray(parsed) ? parsed : [parsed]
+  } catch {
+    return []
+  }
+}
+
+function mcpJsonRpcError(error: any): string {
+  if (!error) return ''
+  if (typeof error === 'string') return error
+  if (typeof error?.message === 'string') return error.message
+  try {
+    return JSON.stringify(error).slice(0, 300)
+  } catch {
+    return '未知错误'
+  }
+}
+
+async function mcpPost(
+  endpoint: string,
+  token: string,
+  payload: Record<string, unknown>,
+  sessionId: string,
+  signal: AbortSignal
+): Promise<{ messages: any[]; sessionId: string; status: number }> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream'
+  }
+  if (sessionId) {
+    headers['Mcp-Session-Id'] = sessionId
+    headers['MCP-Protocol-Version'] = '2025-03-26'
+  }
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal
+  })
+  const nextSessionId = res.headers.get('mcp-session-id') || sessionId || ''
+  const text = await res.text().catch(() => '')
+  if (!res.ok) {
+    let detail = ''
+    try {
+      const parsed = text ? JSON.parse(text) : null
+      detail = parsed?.error?.message || parsed?.message || (typeof parsed?.error === 'string' ? parsed.error : '')
+    } catch {
+      // not JSON
+    }
+    if (!detail) detail = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240)
+    throw new GatewayError(
+      `Tavily Proxy MCP 返回 HTTP ${res.status}${detail ? `：${detail}` : ''}`,
+      res.status === 429 ? 429 : 502,
+      'web_search_failed'
+    )
+  }
+  return {
+    messages: parseMcpResponseMessages(text, res.headers.get('content-type') || ''),
+    sessionId: nextSessionId,
+    status: res.status
+  }
+}
+
+/** Run a search through the Tavily Proxy Streamable HTTP MCP server (`tavily-search` tool). */
+async function searchTavilyProxyMcp(
+  endpoint: string,
+  apiKey: string,
+  query: string,
+  count: number,
+  signal: AbortSignal
+): Promise<WebSearchResultItem[]> {
+  const token = String(apiKey || '').replace(/^Bearer\s+/i, '').trim()
+  let sessionId = ''
+  try {
+    const init = await mcpPost(
+      endpoint,
+      token,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'cherry-studio-web', version: '0.1.0' }
+        }
+      },
+      '',
+      signal
+    )
+    sessionId = init.sessionId
+    const initMessage = init.messages.find((message) => message && message.id === 1)
+    if (initMessage?.error) {
+      throw new GatewayError(`Tavily Proxy MCP 初始化失败：${mcpJsonRpcError(initMessage.error)}`, 502, 'web_search_failed')
+    }
+    if (!initMessage?.result) {
+      throw new GatewayError('Tavily Proxy MCP 初始化失败：未返回 initialize 结果', 502, 'web_search_failed')
+    }
+
+    await mcpPost(endpoint, token, { jsonrpc: '2.0', method: 'notifications/initialized' }, sessionId, signal)
+
+    const call = await mcpPost(
+      endpoint,
+      token,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'tavily-search',
+          arguments: {
+            query,
+            max_results: count,
+            search_depth: 'basic',
+            include_answer: false
+          }
+        }
+      },
+      sessionId,
+      signal
+    )
+    const callMessage = call.messages.find((message) => message && message.id === 2)
+    if (callMessage?.error) {
+      throw new GatewayError(`Tavily Proxy MCP 搜索失败：${mcpJsonRpcError(callMessage.error)}`, 502, 'web_search_failed')
+    }
+    const result = callMessage?.result
+    if (!result || typeof result !== 'object') {
+      throw new GatewayError('Tavily Proxy MCP 搜索失败：未返回工具结果', 502, 'web_search_failed')
+    }
+    if (result.isError) {
+      const detail = Array.isArray(result.content)
+        ? result.content
+            .map((item: any) => (typeof item?.text === 'string' ? item.text : ''))
+            .filter(Boolean)
+            .join('\n')
+            .trim()
+        : ''
+      throw new GatewayError(`Tavily Proxy MCP 搜索失败：${detail || '上游返回错误'}`, 502, 'web_search_failed')
+    }
+    let payload: any = result.structuredContent
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.results)) {
+      const text = Array.isArray(result.content)
+        ? result.content
+            .map((item: any) => (typeof item?.text === 'string' ? item.text : ''))
+            .filter(Boolean)
+            .join('\n')
+            .trim()
+        : ''
+      if (text) {
+        try {
+          payload = JSON.parse(text)
+        } catch {
+          payload = null
+        }
+      }
+    }
+    if (!payload || !Array.isArray(payload.results)) {
+      throw new GatewayError('Tavily Proxy MCP 返回了无法解析的搜索结果', 502, 'web_search_failed')
+    }
+    return payload.results.map((item: any) =>
+      toResult(item?.title, item?.url, item?.content ?? item?.snippet ?? item?.raw_content)
+    )
+  } finally {
+    if (sessionId) {
+      await fetch(endpoint, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Mcp-Session-Id': sessionId,
+          'MCP-Protocol-Version': '2025-03-26'
+        },
+        signal: AbortSignal.timeout(3000)
+      }).catch(() => undefined)
+    }
+  }
+}
+
 async function searchExa(base: string, apiKey: string, query: string, count: number, signal: AbortSignal): Promise<WebSearchResultItem[]> {
   const res = await fetch(`${base}/search`, {
     method: 'POST',
@@ -272,10 +498,11 @@ export async function runWebSearch(
   }
   const base = resolveSearchBase(provider, search.baseUrl || '')
   const count = Math.max(1, Math.min(10, Math.floor(Number(maxResults) || 5)))
-  const requestSignal = withTimeout(signal, 20000)
+  const requestSignal = withTimeout(signal, provider === 'tavily-proxy' ? 30000 : 20000)
   let results: WebSearchResultItem[]
   try {
-    if (provider === 'tavily') results = await searchTavily(base, apiKey, query, count, requestSignal)
+    if (provider === 'tavily-proxy') results = await searchTavilyProxyMcp(base, apiKey, query, count, requestSignal)
+    else if (provider === 'tavily') results = await searchTavily(base, apiKey, query, count, requestSignal)
     else if (provider === 'exa') results = await searchExa(base, apiKey, query, count, requestSignal)
     else if (provider === 'bocha') results = await searchBocha(base, apiKey, query, count, requestSignal)
     else if (provider === 'brave') results = await searchBrave(base, apiKey, query, count, requestSignal)

@@ -1185,7 +1185,7 @@ export interface PromptLibraryState {
   prompts: PromptTemplate[]
 }
 
-export type WebSearchProvider = 'tavily' | 'exa' | 'bocha' | 'brave' | 'searxng'
+export type WebSearchProvider = 'tavily' | 'tavily-proxy' | 'exa' | 'bocha' | 'brave' | 'searxng'
 
 export interface WebToolsConfig {
   enabled: boolean

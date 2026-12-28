@@ -491,6 +491,69 @@ function mockUpstream() {
     }
 
     // ---- Built-in web tools mock (Tavily-compatible search + fetch pages) ----
+    if (url.pathname === '/mcp' || url.pathname === '/tavily-proxy/mcp') {
+      if (req.headers.authorization !== 'Bearer proxy-key') return json(401, { error: { message: 'invalid proxy token' } })
+      if (req.method === 'DELETE') {
+        res.writeHead(204)
+        return res.end()
+      }
+      if (req.method === 'POST') {
+        if (body?.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'smoke-mcp-session' })
+          res.write(
+            `event: message\ndata: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                protocolVersion: '2025-03-26',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'mock-tavily-proxy-mcp', version: '0.1.0' }
+              }
+            })}\n\n`
+          )
+          return res.end()
+        }
+        if (body?.method === 'notifications/initialized') {
+          res.writeHead(202)
+          return res.end()
+        }
+        if (body?.method === 'tools/call') {
+          if (req.headers['mcp-session-id'] !== 'smoke-mcp-session') return json(400, { error: { message: 'missing mcp session' } })
+          if (body?.params?.name !== 'tavily-search') {
+            return json(200, {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { isError: true, content: [{ type: 'text', text: 'unexpected tool' }] }
+            })
+          }
+          const q = String(body?.params?.arguments?.query || '')
+          if (q === 'mcp-fail') {
+            return json(200, {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { isError: true, content: [{ type: 'text', text: 'mock proxy search failure' }] }
+            })
+          }
+          const payload = {
+            query: q,
+            results: [
+              { title: `Tavily Proxy 结果 1：${q}`, url: 'https://example.com/proxy-a', content: '代理摘要 A' },
+              { title: 'Tavily Proxy 结果 2', url: 'https://example.com/proxy-b', content: '代理摘要 B' }
+            ]
+          }
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(
+            `event: message\ndata: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+            })}\n\n`
+          )
+          return res.end()
+        }
+        return json(400, { error: { message: 'unknown mcp method' } })
+      }
+    }
     if (url.pathname === '/tavily/search' && req.method === 'POST') {
       if (req.headers.authorization !== 'Bearer test-search-key') return json(401, { error: { message: 'invalid search api key' } })
       const q = String(body.query || '')
@@ -1890,6 +1953,63 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
     JSON.stringify(searchBoom.json).slice(0, 300)
   )
 
+  // ---- Tavily Proxy (Streamable HTTP MCP) ----
+  const wtProxySaved = await api('PATCH', '/api/web-tools', {
+    search: { provider: 'tavily-proxy', apiKey: 'proxy-key', baseUrl: mockUrl }
+  })
+  check(
+    'PATCH /api/web-tools 保存 Tavily Proxy（MCP）搜索配置',
+    wtProxySaved.status === 200 &&
+      wtProxySaved.json?.search?.provider === 'tavily-proxy' &&
+      wtProxySaved.json?.search?.apiKey === 'proxy-key' &&
+      wtProxySaved.json?.search?.baseUrl === mockUrl,
+    JSON.stringify(wtProxySaved.json).slice(0, 240)
+  )
+  const wtProxyTest = await api('POST', '/api/web-tools/test', { search: { provider: 'tavily-proxy', apiKey: 'Bearer proxy-key', baseUrl: mockUrl } })
+  check(
+    'Tavily Proxy MCP 搜索：自动补 /mcp、去掉 Bearer 前缀并完成 initialize → tools/call → DELETE',
+    wtProxyTest.status === 200 &&
+      wtProxyTest.json?.ok === true &&
+      wtProxyTest.json?.resultCount === 2 &&
+      wtProxyTest.json?.sample?.[0]?.url === 'https://example.com/proxy-a' &&
+      /Tavily Proxy（MCP）/.test(wtProxyTest.json?.message || ''),
+    JSON.stringify(wtProxyTest.json).slice(0, 340)
+  )
+  const wtProxyBad = await api('POST', '/api/web-tools/test', {
+    search: { provider: 'tavily-proxy', apiKey: 'wrong-token', baseUrl: `${mockUrl}/tavily-proxy/mcp` }
+  })
+  check(
+    'Tavily Proxy MCP 鉴权失败返回 ok=false 与含 HTTP 401 的可读信息',
+    wtProxyBad.status === 200 && wtProxyBad.json?.ok === false && /401/.test(wtProxyBad.json?.message || ''),
+    JSON.stringify(wtProxyBad.json).slice(0, 260)
+  )
+  const wtProxyToolError = await api('POST', '/api/web-tools/test', {
+    query: 'mcp-fail',
+    search: { provider: 'tavily-proxy', apiKey: 'proxy-key', baseUrl: `${mockUrl}/mcp` }
+  })
+  check(
+    'Tavily Proxy MCP 工具 isError 透传为可读失败信息',
+    wtProxyToolError.status === 200 &&
+      wtProxyToolError.json?.ok === false &&
+      /mock proxy search failure/.test(wtProxyToolError.json?.message || ''),
+    JSON.stringify(wtProxyToolError.json).slice(0, 260)
+  )
+  const proxySearchOk = await mcpRequest(gwKey, 'tools/call', { name: 'web_search', arguments: { query: 'proxy query', max_results: 2 } })
+  check(
+    'web_search 通过 Tavily Proxy MCP 调用成功（文本列表 + structuredContent）',
+    proxySearchOk.status === 200 &&
+      !proxySearchOk.json?.result?.isError &&
+      proxySearchOk.json?.result?.content?.[0]?.text?.includes('Tavily Proxy 结果 1：proxy query') &&
+      proxySearchOk.json?.result?.content?.[0]?.text?.includes('https://example.com/proxy-a') &&
+      proxySearchOk.json?.result?.structuredContent?.provider === 'tavily-proxy' &&
+      proxySearchOk.json?.result?.structuredContent?.results?.length === 2 &&
+      proxySearchOk.json?.result?.structuredContent?.results?.[0]?.snippet === '代理摘要 A',
+    JSON.stringify(proxySearchOk.json).slice(0, 460)
+  )
+  await api('PATCH', '/api/web-tools', {
+    search: { provider: 'tavily', apiKey: 'test-search-key', baseUrl: `${mockUrl}/tavily` }
+  })
+
   const fetchPage = await mcpRequest(gwKey, 'tools/call', { name: 'web_fetch', arguments: { url: `${mockUrl}/fetch/page` } })
   const pageText = fetchPage.json?.result?.content?.[0]?.text || ''
   check(
@@ -1961,7 +2081,7 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   const keyStats = gwLogs.json?.keys?.find((k) => k.id === gwKeyInfo.id)
   check(
     'MCP 调用计入密钥的 mcpRequestCount 与最近使用时间',
-    ownLogs.length === 15 && keyStats?.mcpRequestCount === 15 && Boolean(keyStats?.mcpLastUsedAt),
+    ownLogs.length === 16 && keyStats?.mcpRequestCount === 16 && Boolean(keyStats?.mcpLastUsedAt),
     JSON.stringify({ logs: ownLogs.length, key: keyStats })
   )
 

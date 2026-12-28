@@ -31,6 +31,14 @@ const PROVIDER_META: Record<
     needsKey: true,
     needsBase: false
   },
+  'tavily-proxy': {
+    label: 'Tavily Proxy（MCP）',
+    keyPlaceholder: 'Bearer Token（无需写 Bearer 前缀）',
+    basePlaceholder: 'https://tavily.xlan.xyz/mcp',
+    hint: '填写 Streamable HTTP MCP 地址，留空使用默认 https://tavily.xlan.xyz/mcp；web_search 调用其中的 tavily-search 工具。',
+    needsKey: true,
+    needsBase: false
+  },
   exa: {
     label: 'Exa',
     keyPlaceholder: 'Exa API Key',
@@ -153,6 +161,10 @@ export function WebToolsCard({ onChanged }: { onChanged?: () => void }) {
   }
 
   const canTest = meta.needsKey ? Boolean(apiKey.trim()) : Boolean(baseUrl.trim())
+  const savedSearchHint =
+    config?.search.provider === 'tavily-proxy'
+      ? '通过 Tavily Proxy MCP 的 tavily-search 检索网页'
+      : '通过上方搜索服务检索网页'
 
   return (
     <div className="space-y-5">
@@ -294,7 +306,7 @@ export function WebToolsCard({ onChanged }: { onChanged?: () => void }) {
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2.5">
                     <div>
                       <code className="font-mono text-xs font-semibold text-ink">web_search</code>
-                      <p className="mt-0.5 text-xs text-ink-3">通过上方搜索服务检索网页</p>
+                      <p className="mt-0.5 text-xs text-ink-3">{savedSearchHint}</p>
                     </div>
                     <Badge tone={savedSearchUsable ? 'ok' : 'warn'}>{savedSearchUsable ? '就绪' : '待配置'}</Badge>
                   </div>

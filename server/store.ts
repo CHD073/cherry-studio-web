@@ -801,7 +801,7 @@ export function loadState(): RuntimeState {
     state.mcpGateway.logs = Array.isArray(parsed.mcpGateway?.logs) ? parsed.mcpGateway!.logs.slice(0, MAX_MCP_LOGS) : []
     state.webTools.enabled = parsed.webTools?.enabled !== false
     const storedSearch = parsed.webTools?.search
-    const storedProvider = (['tavily', 'exa', 'bocha', 'brave', 'searxng'] as string[]).includes(String(storedSearch?.provider))
+    const storedProvider = (['tavily', 'tavily-proxy', 'exa', 'bocha', 'brave', 'searxng'] as string[]).includes(String(storedSearch?.provider))
       ? (storedSearch!.provider as WebSearchProvider)
       : 'tavily'
     state.webTools.search = {
