@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   CircleAlert,
@@ -157,6 +158,10 @@ export function MiniAppsPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('apps', () => {
+    void load(true)
+  })
 
   const toggleGlobal = async (next: boolean) => {
     setToggling(true)

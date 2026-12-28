@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { CircleAlert, MessageSquareText, Pencil, Plus, RefreshCw, Search, Trash2, Variable } from 'lucide-react'
 import type { PromptLibraryState, PromptTemplate } from '../../shared/types'
@@ -92,6 +93,10 @@ export function PromptsPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('prompts', () => {
+    void load(true)
+  })
 
   const exposed = useMemo(() => exposedPromptNames(data?.prompts || []), [data])
   const withVariables = useMemo(() => (data?.prompts || []).filter((prompt) => prompt.variables.length > 0).length, [data])

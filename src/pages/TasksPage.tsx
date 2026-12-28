@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   CalendarClock,
@@ -111,6 +112,10 @@ export function TasksPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('tasks', () => {
+    void load(true)
+  })
 
   const enabledCount = useMemo(() => (data?.tasks || []).filter((task) => task.enabled).length, [data])
   const successCount = useMemo(() => (data?.tasks || []).filter((task) => task.lastStatus === 'success').length, [data])

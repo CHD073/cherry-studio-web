@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono, type Context } from 'hono'
+import { compress } from 'hono/compress'
 import { cors } from 'hono/cors'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -175,6 +176,25 @@ const DIST_DIR = resolve(PROJECT_ROOT, 'dist')
 const IS_PRODUCTION = process.env.NODE_ENV === 'production'
 
 const app = new Hono()
+
+// Compress JSON / HTML / JS / CSS responses (SSE and binary content types are skipped by hono/compress).
+app.use('*', compress())
+
+// Static asset caching: Vite-hashed files under /assets can be cached forever; index.html must revalidate.
+app.use('*', async (c, next) => {
+  await next()
+  const path = c.req.path
+  const cacheControl =
+    path.startsWith('/assets/') && c.res.status === 200
+      ? 'public, max-age=31536000, immutable'
+      : path === '/' || path === '/index.html'
+        ? 'no-cache'
+        : ''
+  if (!cacheControl) return
+  const headers = new Headers(c.res.headers)
+  headers.set('Cache-Control', cacheControl)
+  c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers })
+})
 
 app.onError((error, c) => {
   if (error instanceof GatewayError) {
@@ -772,7 +792,12 @@ function existingMcpServerIds(): Set<string> {
   return new Set(getState().mcpServers.map((server) => server.id))
 }
 
-function buildGatewayState(origin: string): GatewayState {
+function includeLogsQuery(c: Context): boolean {
+  const raw = String(c.req.query('includeLogs') ?? '').trim().toLowerCase()
+  return raw === '1' || raw === 'true'
+}
+
+function buildGatewayState(origin: string, includeLogs = false): GatewayState {
   const state = getState()
   const logs = state.logs
   const successLogs = logs.filter((log) => log.status === 'success')
@@ -780,13 +805,15 @@ function buildGatewayState(origin: string): GatewayState {
     enabled: state.gateway.enabled,
     endpoint: `${origin}/v1`,
     keys: state.gateway.keys.map(publicKey),
-    logs,
+    // Logs can be ~150 KB; only include them when explicitly requested (/api/gateway/logs is preferred).
+    logs: includeLogs ? logs : [],
     models: listGatewayModels(),
     stats: {
       totalRequests: logs.length,
       successRequests: successLogs.length,
       totalTokens: logs.reduce((sum, log) => sum + (log.totalTokens || 0), 0),
-      totalCachedTokens: logs.reduce((sum, log) => sum + (log.cachedTokens || 0), 0)
+      totalCachedTokens: logs.reduce((sum, log) => sum + (log.cachedTokens || 0), 0),
+      totalPromptTokens: logs.reduce((sum, log) => sum + (log.promptTokens || 0), 0)
     }
   }
 }
@@ -857,13 +884,13 @@ function buildOverviewState(): OverviewState {
   }
 }
 
-app.get('/api/gateway', (c) => c.json(buildGatewayState(originOf(c))))
+app.get('/api/gateway', (c) => c.json(buildGatewayState(originOf(c), includeLogsQuery(c))))
 
 app.patch('/api/gateway', async (c) => {
   const body = await readJson(c)
   if (body.enabled !== undefined) getState().gateway.enabled = Boolean(body.enabled)
   persist()
-  return c.json(buildGatewayState(originOf(c)))
+  return c.json(buildGatewayState(originOf(c), includeLogsQuery(c)))
 })
 
 app.get('/api/gateway/keys', (c) => c.json({ keys: getState().gateway.keys.map(publicKey) }))
@@ -1351,14 +1378,16 @@ app.all('/mcp/', handleMcpGateway)
 
 // MCP aggregated gateway (admin API)
 
-app.get('/api/mcp/gateway', (c) => c.json(buildMcpGatewayState(originOf(c))))
+app.get('/api/mcp/gateway', (c) => c.json(buildMcpGatewayState(originOf(c), includeLogsQuery(c))))
 
 app.patch('/api/mcp/gateway', async (c) => {
   const body = await readJson(c)
   if (body.enabled !== undefined) getState().mcpGateway.enabled = Boolean(body.enabled)
   persist()
-  return c.json(buildMcpGatewayState(originOf(c)))
+  return c.json(buildMcpGatewayState(originOf(c), includeLogsQuery(c)))
 })
+
+app.get('/api/mcp/gateway/logs', (c) => c.json({ logs: getState().mcpGateway.logs }))
 
 app.delete('/api/mcp/gateway/logs', (c) => {
   clearMcpGatewayLogs()

@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { CircleAlert, Layers, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react'
 import type { SkillRecord, SkillsState } from '../../shared/types'
@@ -55,6 +56,10 @@ export function SkillsPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('skills', () => {
+    void load(true)
+  })
 
   const filteredSkills = useMemo(() => {
     const keyword = search.trim().toLowerCase()

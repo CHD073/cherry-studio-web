@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   Bot,
@@ -49,7 +50,7 @@ function statusText(channel: ChannelRecord): string {
  * IM channels page: two-way Telegram bot channels and generic webhook channels
  * with clean StatCards, streamlined channel cards, and sticky-footer modals.
  */
-export function ChannelsPage() {
+export function ChannelsPage({ active = true }: { active?: boolean }) {
   const { toast } = useToast()
   const [data, setData] = useState<ChannelsState | null>(null)
   const [models, setModels] = useState<GatewayModel[]>([])
@@ -82,11 +83,16 @@ export function ChannelsPage() {
     void load()
   }, [load])
 
+  useRefreshOnRouteActive('channels', () => {
+    void load(true)
+  })
+
   useEffect(() => {
+    if (!active) return
     if (!data?.channels.some((channel) => channel.type === 'telegram' && channel.enabled)) return
     const timer = window.setInterval(() => void load(true), 5000)
     return () => window.clearInterval(timer)
-  }, [data, load])
+  }, [active, data, load])
 
   const openCreate = () => {
     setEditing(null)

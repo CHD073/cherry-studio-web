@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Check,
@@ -120,6 +121,10 @@ export function KeysPage({ onOpenGateway, onOpenMcp }: { onOpenGateway: () => vo
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('keys', () => {
+    void load(true)
+  })
 
   const keys = gateway?.keys || []
 

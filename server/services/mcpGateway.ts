@@ -1305,7 +1305,7 @@ export async function handleMcpGatewayRequest(request: Request, origin = ''): Pr
 // Admin state
 // ---------------------------------------------------------------------------
 
-export function buildMcpGatewayState(origin: string): McpGatewayState {
+export function buildMcpGatewayState(origin: string, includeLogs = false): McpGatewayState {
   const state = getState()
   const slugs = computeServerSlugs(state.mcpServers)
   const servers: McpGatewayServerInfo[] = listMcpServers().map((view) => ({
@@ -1328,7 +1328,7 @@ export function buildMcpGatewayState(origin: string): McpGatewayState {
     keys: state.gateway.keys.map(toPublicKeyInfo),
     servers,
     builtinTools,
-    logs,
+    logs: includeLogs ? logs : [],
     stats: {
       totalRequests: logs.length,
       successRequests: logs.filter((log) => log.status === 'success').length,

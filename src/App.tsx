@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   CornerDownLeft,
   KeyRound,
@@ -499,6 +499,7 @@ function QuickJumpModal({
 
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute())
+  const [visited, setVisited] = useState<Set<Route>>(() => new Set([parseRoute()]))
   const [theme, setTheme] = useState<Theme>(() => readTheme())
   const [collapsed, setCollapsed] = useState<boolean>(() => readSidebarCollapsed())
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -540,6 +541,23 @@ export default function App() {
     window.addEventListener('hashchange', handleHash)
     return () => window.removeEventListener('hashchange', handleHash)
   }, [])
+
+  const previousRouteRef = useRef<Route | null>(null)
+
+  // Keep visited pages mounted (hidden with CSS) so switching back is instant and does not
+  // re-fetch the same data or flash a full-page loading spinner.
+  useEffect(() => {
+    setVisited((prev) => {
+      if (prev.has(route)) return prev
+      const next = new Set(prev)
+      next.add(route)
+      return next
+    })
+    if (previousRouteRef.current && previousRouteRef.current !== route) {
+      window.dispatchEvent(new CustomEvent('csw-route-active', { detail: { route } }))
+    }
+    previousRouteRef.current = route
+  }, [route])
 
   // Keep page document.title synced with current route.
   useEffect(() => {
@@ -704,29 +722,43 @@ export default function App() {
       {/* Main workspace */}
       <div className={cn('transition-[padding] duration-200', collapsed ? 'lg:pl-[68px]' : 'lg:pl-[244px]')}>
         <main className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-7">
-          {route === 'overview' && <OverviewPage onNavigate={navigate} />}
-          {route === 'usage' && <UsagePage onOpenPricing={() => { window.location.hash = '#/routing?tab=pricing' }} />}
-          {route === 'providers' && <ProvidersPage onOpenGateway={() => navigate('gateway')} />}
-          {route === 'groups' && <ModelGroupsPage />}
-          {route === 'gateway' && (
-            <GatewayPage
-              onOpenProviders={() => navigate('providers')}
-              onOpenModelGroups={() => navigate('groups')}
-              onOpenKeys={() => navigate('keys')}
-            />
-          )}
-          {route === 'keys' && <KeysPage onOpenGateway={() => navigate('gateway')} onOpenMcp={() => navigate('mcp')} />}
-          {route === 'routing' && <RoutingPage onOpenUsage={() => navigate('usage')} />}
-          {route === 'mcp' && <McpPage onOpenGateway={() => navigate('keys')} />}
-          {route === 'knowledge' && <KnowledgePage />}
-          {route === 'memory' && <MemoryPage />}
-          {route === 'prompts' && <PromptsPage />}
-          {route === 'skills' && <SkillsPage />}
-          {route === 'tasks' && <TasksPage />}
-          {route === 'channels' && <ChannelsPage />}
-          {route === 'apps' && <MiniAppsPage />}
-          {route === 'audit' && <AuditPage />}
-          {route === 'backup' && <BackupPage />}
+          {(() => {
+            const page = (name: Route, node: ReactNode) =>
+              visited.has(name) ? (
+                <div key={name} className={route === name ? '' : 'hidden'}>
+                  {node}
+                </div>
+              ) : null
+            return (
+              <>
+                {page('overview', <OverviewPage onNavigate={navigate} />)}
+                {page('usage', <UsagePage onOpenPricing={() => { window.location.hash = '#/routing?tab=pricing' }} />)}
+                {page('providers', <ProvidersPage onOpenGateway={() => navigate('gateway')} />)}
+                {page('groups', <ModelGroupsPage active={route === 'groups'} />)}
+                {page(
+                  'gateway',
+                  <GatewayPage
+                    active={route === 'gateway'}
+                    onOpenProviders={() => navigate('providers')}
+                    onOpenModelGroups={() => navigate('groups')}
+                    onOpenKeys={() => navigate('keys')}
+                  />
+                )}
+                {page('keys', <KeysPage onOpenGateway={() => navigate('gateway')} onOpenMcp={() => navigate('mcp')} />)}
+                {page('routing', <RoutingPage onOpenUsage={() => navigate('usage')} />)}
+                {page('mcp', <McpPage onOpenGateway={() => navigate('keys')} />)}
+                {page('knowledge', <KnowledgePage />)}
+                {page('memory', <MemoryPage />)}
+                {page('prompts', <PromptsPage />)}
+                {page('skills', <SkillsPage />)}
+                {page('tasks', <TasksPage />)}
+                {page('channels', <ChannelsPage active={route === 'channels'} />)}
+                {page('apps', <MiniAppsPage />)}
+                {page('audit', <AuditPage />)}
+                {page('backup', <BackupPage />)}
+              </>
+            )
+          })()}
         </main>
       </div>
 

@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
@@ -95,14 +96,17 @@ async function playgroundChatError(res: Response): Promise<string> {
 export function GatewayPage({
   onOpenProviders,
   onOpenModelGroups,
-  onOpenKeys
+  onOpenKeys,
+  active = true
 }: {
   onOpenProviders: () => void
   onOpenModelGroups: () => void
   onOpenKeys?: () => void
+  active?: boolean
 }) {
   const { toast } = useToast()
   const [gateway, setGateway] = useState<GatewayState | null>(null)
+  const [logs, setLogs] = useState<GatewayLog[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [tab, setTab] = useState<GatewayTab>('keys')
@@ -147,21 +151,43 @@ export function GatewayPage({
     }
   }, [])
 
+  const loadLogs = useCallback(async () => {
+    try {
+      const res = await api.getGatewayLogs()
+      setLogs(res.logs || [])
+    } catch {
+      // Keep the last visible logs when a background refresh fails.
+    }
+  }, [])
+
   useEffect(() => {
     void load()
   }, [load])
 
+  useRefreshOnRouteActive('gateway', () => {
+    void load(true)
+    if (tab === 'logs') void loadLogs()
+  })
+
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load(true)
-    }, 8000)
-    const handleFocus = () => void load(true)
-    window.addEventListener('focus', handleFocus)
+    if (!active) return
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return
+      void load(true)
+      if (tab === 'logs') void loadLogs()
+    }
+    const timer = window.setInterval(refresh, 8000)
+    window.addEventListener('focus', refresh)
     return () => {
       window.clearInterval(timer)
-      window.removeEventListener('focus', handleFocus)
+      window.removeEventListener('focus', refresh)
     }
-  }, [load])
+  }, [active, load, loadLogs, tab])
+
+  // Logs are loaded lazily only when the logs tab is actually viewed.
+  useEffect(() => {
+    if (active && tab === 'logs') void loadLogs()
+  }, [active, tab, loadLogs])
 
   // Keep the Playground model selection pointing at an available chat-capable model.
   useEffect(() => {
@@ -309,6 +335,7 @@ export function GatewayPage({
     setClearingLogs(true)
     try {
       await api.clearGatewayLogs()
+      setLogs([])
       setClearLogsOpen(false)
       await load(true)
       toast('请求日志已清空')
@@ -365,7 +392,7 @@ export function GatewayPage({
             options={[
               { value: 'keys', label: '接入与密钥', icon: <KeyRound className="h-3.5 w-3.5" />, count: gateway.keys.length },
               { value: 'playground', label: 'Playground', icon: <Sparkles className="h-3.5 w-3.5" /> },
-              { value: 'logs', label: '请求日志', icon: <History className="h-3.5 w-3.5" />, count: gateway.logs.length }
+              { value: 'logs', label: '请求日志', icon: <History className="h-3.5 w-3.5" />, count: gateway.stats.totalRequests }
             ]}
             extra={
               <span className="inline-flex items-center gap-1.5">
@@ -527,7 +554,7 @@ export function GatewayPage({
           </div>
 
           <div className={tab === 'logs' ? '' : 'hidden'}>
-            <LogsPanel logs={gateway.logs} onRequestClear={() => setClearLogsOpen(true)} />
+            <LogsPanel logs={logs} onRequestClear={() => setClearLogsOpen(true)} />
           </div>
 
           <CreateKeyModal
@@ -639,7 +666,7 @@ function GatewayOverview({
 }) {
   const { stats } = gateway
   const successRate = stats.totalRequests > 0 ? Math.round((stats.successRequests / stats.totalRequests) * 100) : null
-  const promptTokens = gateway.logs.reduce((sum, log) => sum + (log.promptTokens || 0), 0)
+  const promptTokens = stats.totalPromptTokens ?? 0
 
   return (
     <Card padded={false} className="overflow-hidden">

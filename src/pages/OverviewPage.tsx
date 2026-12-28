@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
@@ -53,6 +54,10 @@ export function OverviewPage({ onNavigate }: { onNavigate: (route: Route) => voi
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('overview', () => {
+    void load(true)
+  })
 
   const counts = overview?.counts
   const totals = overview?.usage.totals

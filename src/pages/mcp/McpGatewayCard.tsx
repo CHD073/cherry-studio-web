@@ -71,7 +71,7 @@ export function McpGatewayCard({
   const load = useCallback(async (silent: boolean) => {
     if (!silent) setLoading(true)
     try {
-      const res = await api.getMcpGateway()
+      const res = await api.getMcpGateway(true)
       setGateway(res)
       setLoadError('')
     } catch (error) {
@@ -90,7 +90,7 @@ export function McpGatewayCard({
     setToggling(true)
     try {
       const res = await api.setMcpGatewayEnabled(next)
-      setGateway(res)
+      setGateway((prev) => ({ ...res, logs: prev?.logs ?? res.logs ?? [] }))
       toast(next ? 'MCP 聚合网关已启用' : 'MCP 聚合网关已停用')
     } catch (error) {
       toast(errorMessage(error), 'error')

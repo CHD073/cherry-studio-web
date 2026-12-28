@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   Activity,
@@ -107,7 +108,7 @@ function memberOptionLabel(model: RealModelOption): string {
  * display) into one high-availability gateway model with priority/weighted/round-robin routing,
  * failover, circuit breaking and optional active health checks.
  */
-export function ModelGroupsPage() {
+export function ModelGroupsPage({ active = true }: { active?: boolean }) {
   const { toast } = useToast()
   const [groupsState, setGroupsState] = useState<ModelGroupsState | null>(null)
   const [loading, setLoading] = useState(true)
@@ -141,11 +142,18 @@ export function ModelGroupsPage() {
     void load()
   }, [load])
 
-  // Live monitoring refresh for group runtime stats.
+  useRefreshOnRouteActive('groups', () => {
+    void load(true)
+  })
+
+  // Live monitoring refresh for group runtime stats (only while this page is active).
   useEffect(() => {
-    const timer = window.setInterval(() => void load(true), 5000)
+    if (!active) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void load(true)
+    }, 5000)
     return () => window.clearInterval(timer)
-  }, [load])
+  }, [active, load])
 
   const groups = groupsState?.groups || []
   const realModels = groupsState?.realModels || []

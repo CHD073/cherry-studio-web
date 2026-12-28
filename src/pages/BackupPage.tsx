@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   CircleAlert,
@@ -117,6 +118,10 @@ export function BackupPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('backup', () => {
+    void load(true)
+  })
 
   const saveConfig = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()

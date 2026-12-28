@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Boxes,
@@ -108,6 +109,10 @@ export function McpPage({ onOpenGateway }: { onOpenGateway?: () => void }) {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('mcp', () => {
+    void load(true)
+  })
 
   const updateServer = useCallback((next: McpServerView) => {
     setServers((prev) => prev.map((item) => (item.id === next.id ? next : item)))

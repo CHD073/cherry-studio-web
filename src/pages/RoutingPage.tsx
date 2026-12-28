@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BarChart3, Gauge, Plus, RefreshCw, Route, Save, Shuffle, Trash2 } from 'lucide-react'
 import type { GatewayModel, RoutingState } from '../../shared/types'
@@ -113,6 +114,10 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('routing', () => {
+    void load(true)
+  })
 
   useEffect(() => {
     if (!aliasTarget && models.length > 0) setAliasTarget(models[0].qualified)

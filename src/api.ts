@@ -131,7 +131,17 @@ export const api = {
   authStatus: () => request<{ required: boolean; authenticated: boolean }>('GET', '/api/auth/status'),
   login: (token: string) => request<{ ok: boolean; required?: boolean }>('POST', '/api/auth/login', { token }),
 
-  catalog: () => request<{ presets: ProviderPreset[]; catalog: { providers: number; models: number } }>('GET', '/api/catalog'),
+  catalog: (() => {
+    // The bundled provider catalog is static for the lifetime of the server process/build.
+    let cache: { presets: ProviderPreset[]; catalog: { providers: number; models: number } } | null = null
+    return () => {
+      if (cache) return Promise.resolve(cache)
+      return request<{ presets: ProviderPreset[]; catalog: { providers: number; models: number } }>('GET', '/api/catalog').then((res) => {
+        cache = res
+        return res
+      })
+    }
+  })(),
 
   // Providers
   listProviders: () => request<{ providers: ProviderConfig[] }>('GET', '/api/providers'),
@@ -173,7 +183,8 @@ export const api = {
   logoutCherryCloud: () => request<CherryCloudStatus>('DELETE', '/api/cherry-cloud'),
 
   // Gateway
-  getGateway: () => request<GatewayState>('GET', '/api/gateway'),
+  getGateway: (includeLogs = false) => request<GatewayState>('GET', includeLogs ? '/api/gateway?includeLogs=1' : '/api/gateway'),
+  getGatewayLogs: () => request<{ logs: GatewayLog[] }>('GET', '/api/gateway/logs'),
   setGatewayEnabled: (enabled: boolean) => request<GatewayState>('PATCH', '/api/gateway', { enabled }),
   createGatewayKey: (name: string, mcpAccess?: McpKeyAccess) =>
     request<{ key: string; keyInfo: GatewayState['keys'][number] }>('POST', '/api/gateway/keys', {
@@ -198,7 +209,7 @@ export const api = {
   clearGatewayLogs: () => request<{ ok: true }>('DELETE', '/api/gateway/logs'),
 
   // MCP aggregated gateway
-  getMcpGateway: () => request<McpGatewayState>('GET', '/api/mcp/gateway'),
+  getMcpGateway: (includeLogs = false) => request<McpGatewayState>('GET', includeLogs ? '/api/mcp/gateway?includeLogs=1' : '/api/mcp/gateway'),
   setMcpGatewayEnabled: (enabled: boolean) => request<McpGatewayState>('PATCH', '/api/mcp/gateway', { enabled }),
   clearMcpGatewayLogs: () => request<{ ok: true }>('DELETE', '/api/mcp/gateway/logs'),
 

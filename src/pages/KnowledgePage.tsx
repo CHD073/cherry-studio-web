@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import {
   BookOpen,
@@ -111,6 +112,10 @@ export function KnowledgePage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('knowledge', () => {
+    void load(true)
+  })
 
   useEffect(() => {
     if (!data) return

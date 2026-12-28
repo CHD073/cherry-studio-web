@@ -76,6 +76,10 @@ async function api(method, path, body, headers = {}, opts = {}) {
     init.headers['Content-Type'] = 'application/json'
     init.body = typeof body === 'string' ? body : JSON.stringify(body)
   }
+  // Legacy smoke assertions expect the full snapshot; keep logs included for existing GET tests.
+  if (method === 'GET' && (path === '/api/gateway' || path === '/api/mcp/gateway')) {
+    path += '?includeLogs=1'
+  }
   const res = await fetch(`${BASE}${path}`, init)
   const text = await res.text()
   let json
@@ -1243,6 +1247,48 @@ async function testGateway(mockUrl, providers) {
     headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' }
   })
   check('OPTIONS /v1/* 返回 CORS 预检头', preflight.status < 300 && Boolean(preflight.headers.get('access-control-allow-origin')), `${preflight.status}`)
+
+  // Compact gateway state: logs are opt-in and available via /api/gateway/logs; JSON is compressed.
+  const compactGw = await api('GET', '/api/gateway?includeLogs=0')
+  const gwLogsOnly = await api('GET', '/api/gateway/logs')
+  check(
+    'GET /api/gateway 默认不返回网关日志，日志通过 /api/gateway/logs 单独获取',
+    compactGw.status === 200 &&
+      Array.isArray(compactGw.json?.logs) &&
+      compactGw.json.logs.length === 0 &&
+      Array.isArray(gwLogsOnly.json?.logs) &&
+      gwLogsOnly.json.logs.length > 0 &&
+      typeof compactGw.json?.stats?.totalPromptTokens === 'number',
+    JSON.stringify({ compactLogs: compactGw.json?.logs?.length, separateLogs: gwLogsOnly.json?.logs?.length, stats: compactGw.json?.stats }).slice(0, 300)
+  )
+  const compressed = await fetch(`${BASE}/api/gateway?includeLogs=1`, {
+    headers: { ...(ADMIN_TOKEN ? { Authorization: `Bearer ${ADMIN_TOKEN}` } : {}), 'Accept-Encoding': 'gzip' }
+  })
+  const encoded = compressed.headers.get('content-encoding') || ''
+  await compressed.arrayBuffer().catch(() => undefined)
+  check(
+    '网关 JSON 响应支持 gzip 压缩并带 Vary: Accept-Encoding',
+    compressed.status === 200 && encoded.includes('gzip') && /accept-encoding/i.test(compressed.headers.get('vary') || ''),
+    JSON.stringify({ encoding: encoded, vary: compressed.headers.get('vary') })
+  )
+  const indexRes = await fetch(`${BASE}/`)
+  const indexHtml = await indexRes.text()
+  const assetMatch = /src="(\/assets\/[^"]+\.js)"/.exec(indexHtml)
+  const assetRes = assetMatch ? await fetch(`${BASE}${assetMatch[1]}`) : null
+  check(
+    '静态资源缓存：index.html no-cache，带 hash 的 /assets 长期不可变缓存',
+    indexRes.headers.get('cache-control') === 'no-cache' &&
+      Boolean(assetRes) &&
+      /immutable/.test(assetRes.headers.get('cache-control') || '') &&
+      assetRes.status === 200,
+    JSON.stringify({ index: indexRes.headers.get('cache-control'), asset: assetRes?.headers.get('cache-control') })
+  )
+  const miniGwCompact = await api('GET', '/api/mcp/gateway?includeLogs=0')
+  check(
+    'GET /api/mcp/gateway 默认不返回 MCP 网关日志',
+    miniGwCompact.status === 200 && Array.isArray(miniGwCompact.json?.logs) && miniGwCompact.json.logs.length === 0,
+    JSON.stringify({ logs: miniGwCompact.json?.logs?.length })
+  )
 
   section('API 网关 · 对话（OpenAI / Anthropic / Gemini 协议）')
 

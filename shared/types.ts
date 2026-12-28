@@ -317,6 +317,8 @@ export interface GatewayState {
     successRequests: number
     totalTokens: number
     totalCachedTokens: number
+    /** Sum of prompt tokens across retained gateway logs (used for cache hit rate). */
+    totalPromptTokens?: number
   }
 }
 

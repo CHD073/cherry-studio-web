@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { CircleAlert, CircleCheck, FileClock, RefreshCw, Search, ShieldAlert, Trash2 } from 'lucide-react'
 import type { AuditLogEntry } from '../../shared/types'
@@ -62,6 +63,10 @@ export function AuditPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('audit', () => {
+    void load(true)
+  })
 
   const handleClear = async () => {
     setClearing(true)

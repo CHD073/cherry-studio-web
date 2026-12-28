@@ -1,3 +1,4 @@
+import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Brain, Database, Plus, RefreshCw, Search, Trash2 } from 'lucide-react'
 import type { MemoryAdminState, MemorySearchResult } from '../../shared/types'
@@ -90,6 +91,10 @@ export function MemoryPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useRefreshOnRouteActive('memory', () => {
+    void load(true)
+  })
 
   useEffect(() => {
     if (!data) return
