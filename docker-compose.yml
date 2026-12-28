@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
     image: cherry-studio-web:local
     container_name: cherry-studio-web
     restart: unless-stopped
@@ -16,6 +18,7 @@ services:
       CHERRY_WEB_ADMIN_TOKEN: ${CHERRY_WEB_ADMIN_TOKEN:-}
       CHERRY_WEB_SECRET: ${CHERRY_WEB_SECRET:-}
       CHERRY_WEB_PUBLIC_URL: ${CHERRY_WEB_PUBLIC_URL:-}
+      CHERRY_WEB_TRUSTED_PROXIES: ${CHERRY_WEB_TRUSTED_PROXIES:-}
       CHERRY_CLOUD_REGION: ${CHERRY_CLOUD_REGION:-}
       CHERRY_CLOUD_CLIENT_VERSION: ${CHERRY_CLOUD_CLIENT_VERSION:-2.2.8}
       CHERRY_WEB_OCR_LANGS: ${CHERRY_WEB_OCR_LANGS:-eng+chi_sim}
