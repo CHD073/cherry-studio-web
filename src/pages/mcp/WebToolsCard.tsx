@@ -215,14 +215,14 @@ export function WebToolsCard({ onChanged }: { onChanged?: () => void }) {
               <Notice tone="warn">内置联网工具已停用，Agent 无法通过 /mcp 调用 web_search 或 web_fetch。</Notice>
             )}
 
-            <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
               {/* Search provider configuration */}
-              <div className="space-y-4">
+              <div className="min-w-0 space-y-4">
                 <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-ink">
                   <Search className="h-4 w-4 text-ink-3" />
                   web_search 搜索服务
                 </div>
-                <div className="grid gap-3.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <Field label="搜索服务商" htmlFor="web-search-provider" className="sm:col-span-2">
                     <Select
                       id="web-search-provider"
@@ -297,7 +297,7 @@ export function WebToolsCard({ onChanged }: { onChanged?: () => void }) {
               </div>
 
               {/* Clean tool status summary */}
-              <div className="space-y-3 rounded-xl border border-line bg-surface-2/50 p-4">
+              <div className="min-w-0 space-y-3 rounded-xl border border-line bg-surface-2/50 p-4">
                 <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-ink">
                   <Globe className="h-4 w-4 text-ink-3" />
                   暴露工具状态

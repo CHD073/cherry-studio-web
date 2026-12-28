@@ -969,7 +969,7 @@ export function Notice({
 /** A labelled code block with copy button in a dedicated header bar so it never overlaps code lines. */
 export function CodeBlock({ code, className, maxHeight = 'max-h-72' }: { code: string; className?: string; maxHeight?: string }) {
   return (
-    <div className={cn('overflow-hidden rounded-xl border border-line bg-[#17130f] text-[#f3ece4] dark:bg-[#0c0a09]', className)}>
+    <div className={cn('min-w-0 max-w-full overflow-hidden rounded-xl border border-line bg-[#17130f] text-[#f3ece4] dark:bg-[#0c0a09]', className)}>
       <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-1.5">
         <span className="font-mono text-[11px] text-white/50">CODE</span>
         <CopyButton text={code} label="复制" size="xs" variant="ghost" className="text-white/75 hover:bg-white/10 hover:text-white" />
@@ -1014,7 +1014,7 @@ export function Tabs<T extends string>({
 }) {
   return (
     <div className={cn('flex flex-wrap items-center justify-between gap-2 border-b border-line', className)}>
-      <div className="no-scrollbar -mb-px flex items-center gap-1 overflow-x-auto" role="tablist">
+      <div className="no-scrollbar -mb-px flex w-full min-w-0 flex-wrap items-center gap-x-1 sm:w-auto sm:flex-nowrap sm:overflow-x-auto" role="tablist">
         {options.map((option) => {
           const active = option.value === value
           return (

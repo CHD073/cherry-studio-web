@@ -220,8 +220,8 @@ export function McpGatewayCard({
       </div>
 
       {/* Main two-column workspace: Snippets + Access shortcut | Server prefixes */}
-      <div className="grid items-start gap-5 xl:grid-cols-2">
-        <Card>
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
+        <Card className="min-w-0">
           <SectionTitle
             title="客户端接入示例"
             subtitle="将 <网关密钥> 替换为「密钥与权限」中已授权的 csw- 密钥。"
@@ -262,7 +262,7 @@ export function McpGatewayCard({
           </div>
         </Card>
 
-        <Card>
+        <Card className="min-w-0">
           <SectionTitle
             title="已聚合服务器与工具前缀"
             subtitle="工具与 Prompt 名称统一格式为「前缀__原名」，内置工具无需前缀。"
