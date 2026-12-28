@@ -9,12 +9,13 @@ import {
   Pencil,
   RefreshCw,
   ShieldCheck,
-  Sparkles
+  Sparkles,
+  Zap
 } from 'lucide-react'
-import { CHERRY_CLOUD_PROVIDER_ID, type CherryCloudQuotaPool, type CherryCloudQuotaWindow, type CherryCloudStatus, type ModelConfig } from '../../../shared/types'
+import { CHERRY_CLOUD_PROVIDER_ID, type CherryCloudQuotaPool, type CherryCloudQuotaWindow, type CherryCloudStatus, type ModelConfig, type TestResult } from '../../../shared/types'
 import { api, errorMessage } from '../../api'
 import { capabilityLabel, modelMetaSummary } from '../../modelMeta'
-import { cn, formatTime } from '../../utils'
+import { cn, formatDuration, formatTime } from '../../utils'
 import {
   Badge,
   Button,
@@ -66,6 +67,9 @@ export function CherryCloudCard({
   const [callbackUrl, setCallbackUrl] = useState('')
   const [actionError, setActionError] = useState('')
   const [editModel, setEditModel] = useState<ModelConfig | null>(null)
+  const [busyModelId, setBusyModelId] = useState<string | null>(null)
+  const [testingModels, setTestingModels] = useState<Record<string, boolean>>({})
+  const [modelTests, setModelTests] = useState<Record<string, TestResult>>({})
   const handledHashRef = useRef(false)
   const statusCallbackRef = useRef(onStatusChange)
   statusCallbackRef.current = onStatusChange
@@ -262,6 +266,47 @@ export function CherryCloudCard({
       toast(message, 'error')
     } finally {
       setBusy('')
+    }
+  }
+
+  const handleToggleModel = async (modelId: string, enabled: boolean) => {
+    setBusyModelId(modelId)
+    try {
+      await api.updateModel(CHERRY_CLOUD_PROVIDER_ID, { modelId, enabled })
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              models: prev.models.map((item) => (item.id === modelId ? { ...item, enabled } : item))
+            }
+          : prev
+      )
+    } catch (error) {
+      toast(errorMessage(error), 'error')
+    } finally {
+      setBusyModelId(null)
+    }
+  }
+
+  const handleTestModel = async (modelId: string) => {
+    if (testingModels[modelId]) return
+    setTestingModels((prev) => ({ ...prev, [modelId]: true }))
+    try {
+      const result = await api.testProviderModel(CHERRY_CLOUD_PROVIDER_ID, { modelId })
+      setModelTests((prev) => ({ ...prev, [modelId]: result }))
+      if (!result.ok) {
+        toast(`模型 ${modelId} 连接失败：${result.message}`, 'error')
+      }
+    } catch (error) {
+      const message = errorMessage(error)
+      setModelTests((prev) => ({ ...prev, [modelId]: { ok: false, message, latencyMs: 0, modelId } }))
+      toast(`模型 ${modelId} 连接失败：${message}`, 'error')
+    } finally {
+      setTestingModels((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
+        return next
+      })
     }
   }
 
@@ -485,7 +530,9 @@ export function CherryCloudCard({
               ) : (
                 <div>
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-[12px] font-medium text-ink-2">已授权模型（自动接入网关，可直接在 Playground / /v1 调用）</div>
+                    <div className="text-[12px] font-medium text-ink-2">
+                      已授权模型（开启「对外显示」直接出现在 /v1/models；关闭仅隐藏单模型入口，仍可用于模型组与测试）
+                    </div>
                     {onOpenGateway && (
                       <button type="button" onClick={onOpenGateway} className="inline-flex items-center gap-1 text-[12px] font-medium text-brand hover:underline">
                         前往 API 网关
@@ -497,21 +544,88 @@ export function CherryCloudCard({
                     {status.models.map((model) => {
                       const summary = modelMetaSummary(model)
                       const manualCount = model.manualFields?.length || 0
+                      const busyModel = busyModelId === model.id
+                      const isTesting = Boolean(testingModels[model.id])
+                      const test = modelTests[model.id]
                       return (
                         <div key={model.id} className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-[13px] font-semibold text-ink">{model.name}</span>
-                            <Badge tone={model.enabled ? 'ok' : 'neutral'}>{model.enabled ? '已启用' : '已停用'}</Badge>
+                            {!model.enabled && (
+                              <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
+                                不对外显示
+                              </Badge>
+                            )}
                             {manualCount > 0 && <Badge tone="warn" title="手动编辑的字段在同步模型时会恢复为自动值">手动 {manualCount}</Badge>}
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              icon={<Pencil className="h-3.5 w-3.5" />}
-                              onClick={() => setEditModel(model)}
-                              title="编辑模型信息"
-                              aria-label={`编辑模型 ${model.name}`}
-                              className="ml-auto"
-                            />
+                            <div className="ml-auto flex shrink-0 items-center gap-1">
+                              {busyModel && <Spinner className="mr-0.5 h-3.5 w-3.5" />}
+                              {!isTesting && test && (
+                                test.ok ? (
+                                  <span
+                                    className="inline-flex items-center rounded-md bg-ok-soft px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-ok"
+                                    title={`连接成功 · 耗时 ${formatDuration(test.latencyMs)}`}
+                                  >
+                                    {formatDuration(test.latencyMs)}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="inline-flex max-w-[100px] items-center truncate rounded-md bg-err-soft px-1.5 py-0.5 text-[11px] font-medium text-err"
+                                    title={test.message}
+                                  >
+                                    连接失败
+                                  </span>
+                                )
+                              )}
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                icon={
+                                  isTesting ? (
+                                    <Spinner className="h-3.5 w-3.5 text-brand" />
+                                  ) : (
+                                    <Zap
+                                      className={cn(
+                                        'h-3.5 w-3.5',
+                                        test ? (test.ok ? 'text-ok' : 'text-err') : 'text-ink-2'
+                                      )}
+                                    />
+                                  )
+                                }
+                                onClick={() => void handleTestModel(model.id)}
+                                disabled={busyModel || isTesting}
+                                title={
+                                  isTesting
+                                    ? '正在测试模型连接…'
+                                    : test?.ok
+                                      ? `上次测试成功（${formatDuration(test.latencyMs)}），点击重测`
+                                      : test
+                                        ? `上次测试失败：${test.message}（点击重测）`
+                                        : '测试模型连接'
+                                }
+                                aria-label={`测试模型 ${model.name} 连接`}
+                              />
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                icon={<Pencil className="h-3.5 w-3.5" />}
+                                onClick={() => setEditModel(model)}
+                                disabled={busyModel}
+                                title="编辑模型信息"
+                                aria-label={`编辑模型 ${model.name}`}
+                              />
+                              <div
+                                className="ml-0.5 flex items-center gap-1 rounded-lg border border-line/80 bg-surface px-1.5 py-0.5"
+                                title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型组）'}
+                              >
+                                <span className="hidden text-[10.5px] text-ink-3 sm:inline">对外</span>
+                                <Switch
+                                  checked={model.enabled}
+                                  onChange={(next) => void handleToggleModel(model.id, next)}
+                                  disabled={busyModel}
+                                  label={`${model.enabled ? '关闭' : '开启'}模型 ${model.name} 对外显示`}
+                                />
+                              </div>
+                            </div>
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{model.id}</code>

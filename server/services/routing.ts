@@ -26,7 +26,6 @@ import { getState, localDayKey, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
-import { findExposedModelByName } from './exposedModels'
 import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
 import type { ModelConfig, ProviderConfig } from '../../shared/types'
 
@@ -41,14 +40,15 @@ function validateAliasName(alias: string): void {
 }
 
 /**
- * Validate an alias target: it must be an enabled model group or exposed single model.
- * Returns the normalized plain target name. An enabled model group wins over an exposed single
- * model with the same name (matching request resolution); the legacy `group:<name>` form is
- * accepted silently and normalized to the plain group name.
+ * Validate an alias target: it must be an enabled model group or a publicly displayed model
+ * (`provider.enabled && model.enabled`). Returns the normalized target name (`groupName` for
+ * groups, or `providerId:modelId` / `modelId` for single models). An enabled model group wins
+ * over a same-name single model (matching request resolution); the legacy `group:<name>` form
+ * is accepted silently and normalized to the plain group name.
  */
 function validateAliasTarget(aliases: ModelAlias[], target: string, selfId?: string): string {
   if (aliases.some((item) => item.id !== selfId && item.alias === target)) {
-    throw new GatewayError('别名目标不能是另一个别名，请选择对外模型或模型组', 400, 'invalid_input')
+    throw new GatewayError('别名目标不能是另一个别名，请选择对外显示的模型或模型组', 400, 'invalid_input')
   }
   const legacyGroup = target.startsWith('group:')
   const candidate = legacyGroup ? target.slice('group:'.length) : target
@@ -58,18 +58,14 @@ function validateAliasTarget(aliases: ModelAlias[], target: string, selfId?: str
     return group.name
   }
   if (!legacyGroup) {
-    const exposed = findExposedModelByName(candidate)
-    if (exposed) {
-      if (!exposed.enabled) throw new GatewayError(`对外模型「${candidate}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
-      try {
-        resolveGatewayModel(exposed.name, { skipAliases: true })
-      } catch (error) {
-        throw new GatewayError(`目标模型不可用：${error instanceof Error ? error.message : candidate}`, 400, 'model_not_found')
-      }
-      return exposed.name
+    try {
+      resolveGatewayModel(candidate, { skipAliases: true })
+      return candidate
+    } catch (error) {
+      throw new GatewayError(`目标模型不可用：${error instanceof Error ? error.message : candidate}`, 400, 'model_not_found')
     }
   }
-  throw new GatewayError(`别名目标「${target}」不是已发布的对外模型或模型组，请先在「对外模型」中添加`, 400, 'model_not_found')
+  throw new GatewayError(`别名目标「${target}」不可用，请先在「模型服务」中开启对外显示，或创建对应「模型组」`, 400, 'model_not_found')
 }
 
 export function buildRoutingState(): RoutingState {
@@ -86,7 +82,6 @@ export function createAlias(input: { alias?: unknown; target?: unknown }): Routi
   if (!target) throw new GatewayError('请填写别名指向的目标模型', 400, 'invalid_input')
   if (aliases.some((item) => item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
   if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
-  if (getState().exposedModels.some((item) => item.name === alias)) throw new GatewayError(`名称「${alias}」已被对外模型使用，请换一个别名`, 409, 'already_exists')
   const normalizedTarget = validateAliasTarget(aliases, target)
   const now = new Date().toISOString()
   aliases.push({ id: newId('alias'), alias, target: normalizedTarget, createdAt: now, updatedAt: now })
@@ -103,7 +98,6 @@ export function updateAlias(id: string, input: { alias?: unknown; target?: unkno
     validateAliasName(alias)
     if (aliases.some((item) => item.id !== id && item.alias === alias)) throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
     if (getState().modelGroups.some((group) => group.name === alias)) throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
-    if (getState().exposedModels.some((item) => item.name === alias)) throw new GatewayError(`名称「${alias}」已被对外模型使用，请换一个别名`, 409, 'already_exists')
     record.alias = alias
   }
   if (input.target !== undefined) {
@@ -144,16 +138,13 @@ export function updateRoutingSettings(input: Record<string, unknown>): RoutingSt
       if (typeof raw !== 'string') continue
       const ref = raw.trim()
       if (!ref) continue
-      let normalizedRef: string
-      const exposed = findExposedModelByName(ref)
-      if (!exposed) throw new GatewayError(`回退模型「${ref}」未在「对外模型」中发布，请先添加`, 400, 'model_not_found')
-      if (getState().modelGroups.some((group) => group.enabled && group.name === ref)) {
-        throw new GatewayError(`回退模型「${ref}」与已启用的同名模型组冲突（模型组优先），请先停用或改名该模型组`, 400, 'model_not_found')
+      if (ref.startsWith('group:') || getState().modelGroups.some((group) => group.enabled && group.name === ref)) {
+        throw new GatewayError(`回退模型「${ref}」不能选择模型组（模型组自带故障转移）`, 400, 'invalid_input')
       }
-      if (!exposed.enabled) throw new GatewayError(`回退模型「${ref}」已停用，请先启用`, 400, 'model_not_found')
+      let normalizedRef: string
       try {
-        resolveGatewayModel(ref, { skipAliases: true })
-        normalizedRef = exposed.name
+        const resolved = resolveGatewayModel(ref, { skipAliases: true })
+        normalizedRef = ref.includes(':') ? `${resolved.provider.id}:${resolved.model.id}` : resolved.model.id
       } catch (error) {
         throw new GatewayError(`回退模型「${ref}」不可用：${error instanceof Error ? error.message : ref}`, 400, 'model_not_found')
       }

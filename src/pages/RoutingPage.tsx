@@ -249,7 +249,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
             ]}
             extra={
               tab === 'aliases'
-                ? '别名优先于对外模型名解析'
+                ? '别名优先于模型名称解析'
                 : tab === 'policy'
                   ? '仅对 408 / 429 / 5xx / 网络错误触发'
                   : '仅用于用量统计费用估算'
@@ -262,7 +262,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                 <SectionTitle
                   icon={<Route className="h-4 w-4" />}
                   title={`模型别名（${routing.aliases.length}）`}
-                  subtitle="将客户端请求的模型名映射到已发布的对外单模型或模型组。"
+                  subtitle="将客户端请求的模型名映射到已开启「对外显示」的单模型或模型组。"
                 />
                 <div className="mt-4 flex flex-col gap-3 rounded-xl border border-line bg-surface-2/50 p-4 lg:flex-row lg:items-end">
                   <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1">
@@ -276,19 +276,19 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                       maxLength={80}
                     />
                   </Field>
-                  <Field label="目标（对外单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
+                  <Field label="目标（单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
                     <Select
                       id="alias-target"
                       value={aliasTarget}
                       onChange={(event) => setAliasTarget(event.target.value)}
                       disabled={aliasTargets.length === 0}
                     >
-                      {!aliasTarget && <option value="">请选择对外模型或模型组</option>}
+                      {!aliasTarget && <option value="">请选择单模型或模型组</option>}
                       {singleModels.length > 0 && (
-                        <optgroup label="对外单模型">
+                        <optgroup label="对外显示模型">
                           {singleModels.map((model) => (
                             <option key={model.qualified} value={model.qualified}>
-                              {model.name}（{model.providerName}）
+                              {model.id}（{model.providerName}）
                             </option>
                           ))}
                         </optgroup>
@@ -318,7 +318,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
 
                 {routing.aliases.length === 0 ? (
                   <p className="mt-4 text-xs text-ink-3">
-                    还没有模型别名。{aliasTargets.length === 0 ? '请先到「对外模型」发布模型或模型组。' : ''}
+                    还没有模型别名。{aliasTargets.length === 0 ? '请先在「模型服务」中开启模型的对外显示，或创建「模型组」。' : ''}
                   </p>
                 ) : (
                   <ul className="mt-4 divide-y divide-line overflow-hidden rounded-xl border border-line">
@@ -344,7 +344,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
               </Card>
 
               <Disclosure title="别名命名与解析规则">
-                别名支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号或连续空格）。别名优先于对外模型名解析，不能与对外模型或模型组重名，也不能指向另一个别名。
+                别名支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号或连续空格）。别名优先于单模型名解析，不能与模型组重名，也不能指向另一个别名。
               </Disclosure>
             </div>
           )}
@@ -371,15 +371,15 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                     <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-4 py-3">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-ink">启用回退模型</div>
-                        <p className="mt-0.5 text-xs leading-relaxed text-ink-3">最多选择 10 个对外单模型，按顺序依次尝试。</p>
+                        <p className="mt-0.5 text-xs leading-relaxed text-ink-3">最多选择 10 个对外显示的模型，按顺序依次尝试。</p>
                       </div>
                       <Switch checked={fallbackEnabled} onChange={setFallbackEnabled} label="启用回退模型" />
                     </div>
                   </div>
 
-                  <Field label="回退顺序（点击选择或取消）" hint="模型组自带成员故障转移，这里仅列出对外单模型。">
+                  <Field label="回退顺序（点击选择或取消）" hint="模型组自带成员故障转移，这里仅列出已开启「对外显示」的单模型。">
                     {singleModels.length === 0 ? (
-                      <p className="text-xs text-ink-3">当前没有已发布的对外单模型，请先到「对外模型」添加。</p>
+                      <p className="text-xs text-ink-3">当前没有对外显示的单模型，请先在「模型服务」中打开模型的「对外显示」开关。</p>
                     ) : (
                       <div className="flex flex-wrap gap-1.5">
                         {singleModels.map((model) => {

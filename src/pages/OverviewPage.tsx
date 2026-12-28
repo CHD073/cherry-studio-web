@@ -96,7 +96,7 @@ export function OverviewPage({ onNavigate }: { onNavigate: (route: Route) => voi
               label="模型与 API 网关"
               value={formatNumber(counts.enabledModels)}
               unit="个可用模型"
-              hint={`${counts.providers} 供应商 · 对外 ${counts.exposedModels} · 模型组 ${counts.modelGroups}`}
+              hint={`${counts.providers} 供应商 · 对外显示 ${counts.exposedModels} · 模型组 ${counts.modelGroups}`}
               tone={counts.gatewayEnabled ? 'ok' : 'warn'}
               onClick={() => onNavigate('providers')}
             />

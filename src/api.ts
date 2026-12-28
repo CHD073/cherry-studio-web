@@ -140,6 +140,8 @@ export const api = {
   deleteProvider: (id: string) => request<{ ok: true }>('DELETE', `/api/providers/${encodeURIComponent(id)}`),
   testProvider: (id: string, draft: { baseUrl?: string; apiKey?: string }) =>
     request<TestResult>('POST', `/api/providers/${encodeURIComponent(id)}/test`, draft),
+  testProviderModel: (id: string, payload: { modelId: string; baseUrl?: string; apiKey?: string }) =>
+    request<TestResult>('POST', `/api/providers/${encodeURIComponent(id)}/models/test`, payload),
   fetchProviderModels: (id: string, draft: { baseUrl?: string; apiKey?: string }) =>
     request<FetchModelsResult>('POST', `/api/providers/${encodeURIComponent(id)}/fetch-models`, draft),
   addModels: (id: string, models: Array<{ id: string; name?: string } & ModelMetadataInput>, source: 'fetched' | 'manual' = 'fetched') =>

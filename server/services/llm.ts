@@ -1643,6 +1643,70 @@ export async function testProviderConnection(provider: ProviderConfig): Promise<
   return { ok: false, message: probe.error || firstError, latencyMs }
 }
 
+/**
+ * Lightweight connectivity test for a specific model: sends a minimal `max_tokens: 1`
+ * chat completion request and measures round-trip latency. Works for all protocols
+ * (OpenAI-compatible, Anthropic, Gemini, and Cherry Plus) regardless of the model's
+ * public display toggle.
+ */
+export async function testModelConnection(
+  provider: ProviderConfig,
+  modelId: string,
+  timeoutMs = 20_000
+): Promise<TestResult> {
+  const started = Date.now()
+  const cleanId = modelId.trim()
+  if (!cleanId) return { ok: false, message: '缺少模型 ID', latencyMs: 0 }
+  if (provider.protocol !== 'cherry-cloud') {
+    if (!provider.apiKey && !provider.local) {
+      return { ok: false, message: '请先填写 API 密钥', latencyMs: 0, modelId: cleanId }
+    }
+    if (!provider.baseUrl) {
+      return { ok: false, message: '请先填写 API 地址', latencyMs: 0, modelId: cleanId }
+    }
+  }
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  timer.unref?.()
+  try {
+    const probe = await createChatCompletion(
+      provider,
+      cleanId,
+      {
+        model: cleanId,
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 1,
+        stream: false
+      },
+      { signal: controller.signal }
+    )
+    const latencyMs = Math.max(1, Date.now() - started)
+    if (probe.ok) {
+      return { ok: true, message: '连接成功', latencyMs, modelId: cleanId }
+    }
+    return {
+      ok: false,
+      message: timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : probe.error || '连接失败',
+      latencyMs,
+      modelId: cleanId
+    }
+  } catch (error: any) {
+    const latencyMs = Math.max(1, Date.now() - started)
+    return {
+      ok: false,
+      message: timedOut ? `连接超时（${Math.round(timeoutMs / 1000)}s）` : error?.message || String(error),
+      latencyMs,
+      modelId: cleanId
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function protocolLabel(protocol: Protocol): string {
   if (protocol === 'anthropic') return 'Anthropic Messages'
   if (protocol === 'gemini') return 'Google Gemini'

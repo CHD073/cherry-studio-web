@@ -169,7 +169,7 @@ export function AddProviderModal({ open, presets, existingPresetIds, initialPres
       description={
         step === 'choose'
           ? `选择一个内置供应商（${presets.length} 个，来自 Cherry Studio 模型目录），或接入任意兼容服务。`
-          : '填写连接信息。创建后还可以从上游拉取模型列表、逐个启用或停用模型。'
+          : '填写连接信息。创建后还可以从上游拉取模型列表、控制每个模型是否对外显示，并测试单个模型连接。'
       }
       icon={
         step === 'choose' ? (
@@ -413,7 +413,7 @@ export function AddProviderModal({ open, presets, existingPresetIds, initialPres
                   <div className="min-w-0">
                     <div className="text-[13px] font-medium text-ink">添加 {preset.suggestedModels.length} 个推荐模型</div>
                     <p className="mt-0.5 text-xs leading-relaxed text-ink-2">
-                      这些模型来自 Cherry Studio 内置模型目录，默认全部启用。你也可以稍后从上游 <code className="rounded bg-surface-3 px-1">/models</code> 接口拉取最新列表。
+                      这些模型来自 Cherry Studio 内置模型目录，默认全部开启对外显示。你也可以稍后从上游 <code className="rounded bg-surface-3 px-1">/models</code> 接口拉取最新列表。
                     </p>
                   </div>
                   <Switch checked={includePresetModels} onChange={setIncludePresetModels} size="md" label="添加推荐模型" />

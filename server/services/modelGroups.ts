@@ -38,7 +38,7 @@ import { modelMetaPayload, withDefaultMaxTokens, type ModelMetaSource } from '..
 import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
-import { resolveRealModel } from './realModels'
+import { listRealModelOptions, resolveRealModel } from './realModels'
 import type { RoutedChatResult } from './routing'
 
 export const MODEL_GROUP_PROVIDER_ID = 'model-group'
@@ -321,7 +321,8 @@ export function buildModelGroupsState(): ModelGroupsState {
   return {
     groups: state.modelGroups.map((group) => ({ ...group, runtime: buildRuntimeView(group) })),
     activeHealthChecks: healthTimers.size,
-    minHealthIntervalMs: getModelGroupMinHealthIntervalMs()
+    minHealthIntervalMs: getModelGroupMinHealthIntervalMs(),
+    realModels: listRealModelOptions()
   }
 }
 

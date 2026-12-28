@@ -12,17 +12,17 @@ import {
   LayoutGrid,
   MessageCircle,
   MessageSquareText,
-  PackageOpen,
   Plug,
   Route as RouteIcon,
-  Router
+  Router,
+  Sparkles
 } from 'lucide-react'
 
 export type Route =
   | 'overview'
   | 'usage'
   | 'providers'
-  | 'exposed'
+  | 'groups'
   | 'gateway'
   | 'keys'
   | 'routing'
@@ -87,16 +87,16 @@ export const NAV_GROUPS: NavGroup[] = [
       {
         route: 'providers',
         label: '模型服务',
-        description: '供应商、Cherry Plus 与模型列表',
+        description: '供应商、Cherry Plus 与模型对外显示开关',
         icon: Boxes,
-        keywords: ['provider', 'openai', 'anthropic', 'gemini', 'cherry plus', '提供商']
+        keywords: ['provider', 'openai', 'anthropic', 'gemini', 'cherry plus', '提供商', '对外显示']
       },
       {
-        route: 'exposed',
-        label: '对外模型',
-        description: '发布对外单模型与高可用模型组',
-        icon: PackageOpen,
-        keywords: ['model group', 'failover', '模型组', '熔断', '负载均衡']
+        route: 'groups',
+        label: '模型组',
+        description: '多供应商负载均衡、故障转移与熔断策略',
+        icon: Layers,
+        keywords: ['model group', 'failover', '模型组', '熔断', '负载均衡', '对外模型']
       },
       {
         route: 'gateway',
@@ -157,7 +157,7 @@ export const NAV_GROUPS: NavGroup[] = [
         route: 'skills',
         label: 'Skills',
         description: '技能包管理与分发',
-        icon: Layers,
+        icon: Sparkles,
         keywords: ['skill', '技能']
       }
     ]

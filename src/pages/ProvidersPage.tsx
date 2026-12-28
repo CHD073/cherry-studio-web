@@ -273,7 +273,8 @@ export function ProvidersPage({ onOpenGateway }: { onOpenGateway: () => void }) 
               ) : (
                 filteredProviders.map((provider) => {
                   const active = provider.id === selectedId
-                  const enabledModels = provider.models.filter((model) => model.enabled).length
+                  const totalModels = provider.models.length
+                  const publicModels = provider.models.filter((model) => model.enabled).length
                   return (
                     <button
                       key={provider.id}
@@ -298,7 +299,9 @@ export function ProvidersPage({ onOpenGateway }: { onOpenGateway: () => void }) 
                         <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-ink-3">
                           <span>{protocolLabel(provider.protocol)}</span>
                           <span className="opacity-50">·</span>
-                          <span className={cn(enabledModels === 0 && 'text-warn')}>{enabledModels} 个模型</span>
+                          <span className={cn(totalModels === 0 && 'text-warn')}>
+                            {totalModels === 0 ? '0 个模型' : `${publicModels}/${totalModels} 对外`}
+                          </span>
                         </span>
                       </span>
                       <ChevronRight

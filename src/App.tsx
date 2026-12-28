@@ -25,7 +25,7 @@ import { MemoryPage } from './pages/MemoryPage'
 import { TasksPage } from './pages/TasksPage'
 import { PromptsPage } from './pages/PromptsPage'
 import { SkillsPage } from './pages/SkillsPage'
-import { ExposedModelsPage } from './pages/ExposedModelsPage'
+import { ModelGroupsPage } from './pages/ModelGroupsPage'
 import { RoutingPage } from './pages/RoutingPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { UsagePage } from './pages/UsagePage'
@@ -40,8 +40,8 @@ const SIDEBAR_COLLAPSED_KEY = 'csw-sidebar-collapsed'
 
 function normalizeLegacyHash(rawHash: string): string | null {
   if (!rawHash) return '#/overview'
-  if (/^#\/groups(\/|\?|$)/.test(rawHash)) {
-    return rawHash.replace(/^#\/groups/, '#/exposed')
+  if (/^#\/exposed(\/|\?|$)/.test(rawHash)) {
+    return rawHash.replace(/^#\/exposed/, '#/groups')
   }
   if (/^#\/routing\?/.test(rawHash)) {
     const query = rawHash.slice(rawHash.indexOf('?') + 1)
@@ -707,11 +707,11 @@ export default function App() {
           {route === 'overview' && <OverviewPage onNavigate={navigate} />}
           {route === 'usage' && <UsagePage onOpenPricing={() => { window.location.hash = '#/routing?tab=pricing' }} />}
           {route === 'providers' && <ProvidersPage onOpenGateway={() => navigate('gateway')} />}
-          {route === 'exposed' && <ExposedModelsPage onOpenGateway={() => navigate('gateway')} />}
+          {route === 'groups' && <ModelGroupsPage />}
           {route === 'gateway' && (
             <GatewayPage
               onOpenProviders={() => navigate('providers')}
-              onOpenExposedModels={() => navigate('exposed')}
+              onOpenModelGroups={() => navigate('groups')}
               onOpenKeys={() => navigate('keys')}
             />
           )}

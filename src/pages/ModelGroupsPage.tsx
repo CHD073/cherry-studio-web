@@ -1,12 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   Activity,
-  Boxes,
   ChevronRight,
   CircleAlert,
   Clock,
-  Cpu,
-  ExternalLink,
   Layers,
   Pencil,
   Plus,
@@ -18,9 +15,6 @@ import {
   Zap
 } from 'lucide-react'
 import type {
-  ExposedModelView,
-  ExposedModelsState,
-  GatewayModel,
   ModelGroup,
   ModelGroupFailoverReason,
   ModelGroupMember,
@@ -28,18 +22,14 @@ import type {
   ModelGroupStrategy,
   ModelGroupView,
   ModelGroupsState,
-  RealModelOption,
-  RoutingState
+  RealModelOption
 } from '../../shared/types'
-import { PUBLIC_MODEL_NAME_PATTERN, PUBLIC_MODEL_NAME_RULE } from '../../shared/types'
-import { capabilityLabel, inputModalityLabel, outputModalityLabel, reasoningSummary } from '../modelMeta'
 import { api, errorMessage } from '../api'
-import { cn, formatCacheHitRate, formatContextWindow, formatDuration, formatNumber, formatTime, formatTokens } from '../utils'
+import { cn, formatCacheHitRate, formatDuration, formatNumber, formatTime, formatTokens } from '../utils'
 import {
   Badge,
   Button,
   Card,
-  CodeBlock,
   ConfirmModal,
   Disclosure,
   EmptyState,
@@ -48,12 +38,10 @@ import {
   Modal,
   Notice,
   PageHeader,
-  Segmented,
+  PageState,
   Select,
-  Spinner,
   Switch,
   Tabs,
-  Textarea,
   useToast
 } from '../components/ui'
 
@@ -95,33 +83,6 @@ const EVENT_TONE: Record<string, 'ok' | 'err' | 'warn' | 'brand' | 'neutral'> = 
 }
 
 type DetailTab = 'monitor' | 'config'
-type TypeFilter = 'all' | 'model' | 'group'
-
-type ListItem =
-  | { key: string; kind: 'model'; model: ExposedModelView }
-  | { key: string; kind: 'group'; group: ModelGroupView }
-
-type DeleteTarget = { kind: 'model'; model: ExposedModelView } | { kind: 'group'; group: ModelGroupView }
-
-function exposedNameIssue(name: string, reserved: Set<string>, otherSelected: string[] = []): string {
-  const value = name.trim()
-  if (!value) return '请填写对外模型名称'
-  if (!PUBLIC_MODEL_NAME_PATTERN.test(value)) return PUBLIC_MODEL_NAME_RULE
-  if (reserved.has(value)) return `名称「${value}」已被占用`
-  if (otherSelected.includes(value)) return `名称「${value}」重复`
-  return ''
-}
-
-function uniqueDefaultName(base: string, taken: Set<string>): string {
-  let candidate = base.slice(0, 80)
-  let suffix = 2
-  while (taken.has(candidate)) {
-    const tail = `-${suffix}`
-    candidate = `${base.slice(0, 80 - tail.length)}${tail}`
-    suffix += 1
-  }
-  return candidate
-}
 
 function strategySummaryShort(group: ModelGroup): string {
   if (group.strategy === 'priority') return '优先级'
@@ -130,46 +91,34 @@ function strategySummaryShort(group: ModelGroup): string {
   return group.roundRobin.weighted ? '加权轮询' : '轮询'
 }
 
-function realOptionToGatewayModel(option: RealModelOption): GatewayModel {
-  return {
-    id: option.modelId,
-    qualified: option.target,
-    providerId: option.providerId,
-    providerName: option.providerName,
-    providerColor: option.providerColor,
-    name: option.modelName,
-    capabilities: option.capabilities,
-    contextWindow: option.contextWindow,
-    maxOutputTokens: option.maxOutputTokens,
-    inputModalities: option.inputModalities,
-    outputModalities: option.outputModalities,
-    reasoning: option.reasoning
-  }
+function strategySummary(group: ModelGroup): string {
+  if (group.strategy === 'priority') return '优先级故障转移'
+  if (group.strategy === 'weighted') return '按权重随机'
+  if (!group.roundRobin.enabled) return '轮询（已关闭 → 优先级）'
+  return group.roundRobin.weighted ? '加权平滑轮询' : '等权轮询'
+}
+
+function memberOptionLabel(model: RealModelOption): string {
+  return model.publicDisplay === false ? `${model.providerName} · ${model.modelId}（仅内部）` : `${model.providerName} · ${model.modelId}`
 }
 
 /**
- * 对外模型 page: a curated list of published single real models and model groups. Only entries
- * shown here appear in GET /v1/models and resolve through the gateway. Single models and groups
- * share one list; details are split into tabs, and adding/editing happens in dedicated modals.
+ * 模型组 page: compose multiple provider models (including models hidden from standalone public
+ * display) into one high-availability gateway model with priority/weighted/round-robin routing,
+ * failover, circuit breaking and optional active health checks.
  */
-export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void }) {
+export function ModelGroupsPage() {
   const { toast } = useToast()
-  const [exposed, setExposed] = useState<ExposedModelsState | null>(null)
   const [groupsState, setGroupsState] = useState<ModelGroupsState | null>(null)
-  const [routing, setRouting] = useState<RoutingState | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [detailTab, setDetailTab] = useState<DetailTab>('monitor')
 
   const [groupModalOpen, setGroupModalOpen] = useState(false)
   const [editingGroup, setEditingGroup] = useState<ModelGroup | null>(null)
-  const [addModelsOpen, setAddModelsOpen] = useState(false)
-  const [addPreselectAll, setAddPreselectAll] = useState(false)
-  const [editModel, setEditModel] = useState<ExposedModelView | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<ModelGroupView | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [busyId, setBusyId] = useState('')
   const [busyAction, setBusyAction] = useState('')
@@ -180,14 +129,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
       setLoadError('')
     }
     try {
-      const [exposedRes, groupsRes, routingRes] = await Promise.all([
-        api.getExposedModels(),
-        api.getModelGroups(),
-        api.getRouting().catch(() => null)
-      ])
-      setExposed(exposedRes)
-      setGroupsState(groupsRes)
-      if (routingRes) setRouting(routingRes)
+      setGroupsState(await api.getModelGroups())
     } catch (error) {
       if (!silent) setLoadError(errorMessage(error))
     } finally {
@@ -205,78 +147,47 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
     return () => window.clearInterval(timer)
   }, [load])
 
-  const items: ListItem[] = useMemo(() => {
-    const models = (exposed?.models || []).map((model): ListItem => ({ key: `model:${model.id}`, kind: 'model', model }))
-    const groups = (groupsState?.groups || []).map((group): ListItem => ({ key: `group:${group.id}`, kind: 'group', group }))
-    return [...models, ...groups]
-  }, [exposed, groupsState])
+  const groups = groupsState?.groups || []
+  const realModels = groupsState?.realModels || []
 
-  const filteredItems = useMemo(() => {
+  const filteredGroups = useMemo(() => {
     const keyword = search.trim().toLowerCase()
-    return items.filter((item) => {
-      if (typeFilter === 'model' && item.kind !== 'model') return false
-      if (typeFilter === 'group' && item.kind !== 'group') return false
-      if (!keyword) return true
-      if (item.kind === 'model') {
-        return [item.model.name, item.model.displayName || '', item.model.target, item.model.modelId, item.model.providerName].some((text) =>
-          text.toLowerCase().includes(keyword)
-        )
-      }
-      return [item.group.name, item.group.description || '', strategySummaryShort(item.group)].some((text) => text.toLowerCase().includes(keyword))
-    })
-  }, [items, typeFilter, search])
+    if (!keyword) return groups
+    return groups.filter((group) =>
+      [group.name, group.description || '', strategySummaryShort(group), ...group.members.map((m) => m.model)].some((text) =>
+        text.toLowerCase().includes(keyword)
+      )
+    )
+  }, [groups, search])
 
-  // Keep the selection valid as entries are added or removed.
+  // Keep the selection valid as groups are added or removed.
   useEffect(() => {
-    if (items.length === 0) {
-      if (selectedKey !== null) setSelectedKey(null)
+    if (groups.length === 0) {
+      if (selectedId !== null) setSelectedId(null)
       return
     }
-    if (!selectedKey || !items.some((item) => item.key === selectedKey)) {
-      setSelectedKey(items[0].key)
+    if (!selectedId || !groups.some((group) => group.id === selectedId)) {
+      setSelectedId(groups[0].id)
     }
-  }, [items, selectedKey])
+  }, [groups, selectedId])
 
   useEffect(() => {
     setDetailTab('monitor')
-  }, [selectedKey])
+  }, [selectedId])
 
-  const selectedItem = useMemo(() => items.find((item) => item.key === selectedKey) || null, [items, selectedKey])
+  const selectedGroup = useMemo(() => groups.find((group) => group.id === selectedId) || null, [groups, selectedId])
 
-  const enabledGroupNames = useMemo(() => new Set((groupsState?.groups || []).filter((group) => group.enabled).map((group) => group.name)), [groupsState])
-  const allGroupNames = useMemo(() => new Set((groupsState?.groups || []).map((group) => group.name)), [groupsState])
-  const exposedNames = useMemo(() => new Set((exposed?.models || []).map((model) => model.name)), [exposed])
+  // Track publicly displayed single model names so we can notify when a group shadows a single model.
+  const publicSingleModelNames = useMemo(
+    () => new Set(realModels.filter((model) => model.publicDisplay !== false).map((model) => model.modelId)),
+    [realModels]
+  )
 
   const counts = useMemo(() => {
-    const modelList = exposed?.models || []
-    const groupList = groupsState?.groups || []
-    return {
-      total: modelList.length + groupList.length,
-      // A single model shadowed by an enabled same-name group is not effectively published.
-      enabled:
-        modelList.filter((model) => model.enabled && model.available && !enabledGroupNames.has(model.name)).length +
-        groupList.filter((group) => group.enabled).length,
-      models: modelList.length,
-      groups: groupList.length,
-      unpublished: (exposed?.realModels || []).filter((option) => !option.exposedId).length
-    }
-  }, [exposed, groupsState, enabledGroupNames])
-
-  // Same names are allowed between groups and single models (an enabled group wins), so only
-  // exposed names and aliases block a new exposed name.
-  const reservedNames = useMemo(() => {
-    const names = new Set<string>()
-    for (const model of exposed?.models || []) names.add(model.name)
-    for (const alias of routing?.aliases || []) names.add(alias.alias)
-    return names
-  }, [exposed, routing])
-
-  const groupModelOptions = useMemo<GatewayModel[]>(() => (exposed?.realModels || []).map(realOptionToGatewayModel), [exposed])
-
-  const openAddModels = (preselectAll = false) => {
-    setAddPreselectAll(preselectAll)
-    setAddModelsOpen(true)
-  }
+    const enabled = groups.filter((group) => group.enabled).length
+    const members = groups.reduce((sum, group) => sum + group.members.length, 0)
+    return { total: groups.length, enabled, members }
+  }, [groups])
 
   const openAddGroup = () => {
     setEditingGroup(null)
@@ -312,32 +223,12 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
     }
   }
 
-  const toggleModel = async (model: ExposedModelView, nextEnabled: boolean) => {
-    if (busyId) return
-    setBusyId(model.id)
-    setBusyAction('toggle')
-    try {
-      setExposed(await api.updateExposedModel(model.id, { enabled: nextEnabled }))
-      toast(nextEnabled ? `对外模型「${model.name}」已启用` : `对外模型「${model.name}」已停用`)
-    } catch (error) {
-      toast(errorMessage(error), 'error')
-    } finally {
-      setBusyId('')
-      setBusyAction('')
-    }
-  }
-
   const confirmDelete = async () => {
     if (!deleteTarget) return
     setDeleting(true)
     try {
-      if (deleteTarget.kind === 'model') {
-        setExposed(await api.deleteExposedModel(deleteTarget.model.id))
-        toast(`已删除对外模型「${deleteTarget.model.name}」`)
-      } else {
-        setGroupsState(await api.deleteModelGroup(deleteTarget.group.id))
-        toast(`已删除模型组「${deleteTarget.group.name}」`)
-      }
+      setGroupsState(await api.deleteModelGroup(deleteTarget.id))
+      toast(`已删除模型组「${deleteTarget.name}」`)
       setDeleteTarget(null)
     } catch (error) {
       toast(errorMessage(error), 'error')
@@ -346,23 +237,13 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
     }
   }
 
-  const handleModelsSaved = (state: ExposedModelsState, message: string) => {
-    const previousIds = new Set((exposed?.models || []).map((model) => model.id))
-    setExposed(state)
-    setAddModelsOpen(false)
-    setEditModel(null)
-    const created = state.models.find((model) => !previousIds.has(model.id))
-    if (created) setSelectedKey(`model:${created.id}`)
-    toast(message)
-  }
-
   const handleGroupSaved = (state: ModelGroupsState, message: string) => {
-    const previousIds = new Set((groupsState?.groups || []).map((group) => group.id))
+    const previousIds = new Set(groups.map((group) => group.id))
     setGroupsState(state)
     setGroupModalOpen(false)
     if (!editingGroup) {
       const created = state.groups.find((group) => !previousIds.has(group.id))
-      if (created) setSelectedKey(`group:${created.id}`)
+      if (created) setSelectedId(created.id)
     }
     setEditingGroup(null)
     toast(message)
@@ -372,8 +253,8 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
     <div>
       <PageHeader
         eyebrow="模型与网关"
-        title="对外模型"
-        description="只有在这里添加的单模型或模型组才会暴露在 /v1/models 并供客户端调用。"
+        title="模型组"
+        description="将多个供应商的模型组合为一个高可用网关模型，支持优先级、权重随机、轮询、自动故障转移与熔断；单模型的对外显示开关位于「模型服务」。"
         actions={
           <>
             <Button
@@ -386,61 +267,36 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
             >
               刷新
             </Button>
-            <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={() => openAddModels(false)}>
-              添加模型
+            <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openAddGroup}>
+              新建模型组
             </Button>
           </>
         }
       />
 
-      {loading && !exposed ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-20">
-          <Spinner className="h-6 w-6 text-brand" />
-          <div className="text-sm text-ink-2">正在载入对外模型…</div>
-        </Card>
-      ) : !exposed && loadError ? (
-        <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-err-soft text-err">
-            <CircleAlert className="h-6 w-6" />
-          </span>
-          <div className="text-base font-semibold text-ink">加载失败</div>
-          <div className="max-w-md text-[13px] leading-relaxed text-ink-2">{loadError}</div>
-          <Button variant="primary" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => void load()}>
-            重试
-          </Button>
-        </Card>
-      ) : exposed && groupsState ? (
-        items.length === 0 ? (
+      {loading && !groupsState ? (
+        <PageState kind="loading" message="正在载入模型组…" />
+      ) : !groupsState && loadError ? (
+        <PageState kind="error" message={loadError} onRetry={() => void load()} />
+      ) : groupsState ? (
+        groups.length === 0 ? (
           <Card padded={false} className="overflow-hidden">
             <div className="grid-dots border-b border-line bg-surface-2/50 px-6 py-10 sm:px-10 sm:py-12">
               <EmptyState
                 className="border-0 bg-transparent py-0"
-                icon={<Cpu className="h-6 w-6" />}
-                title="还没有对外模型"
-                description="未添加的真实模型默认不对外：既不会出现在 /v1/models，也不能被客户端直接调用。添加单个模型（如 deepseek-chat）或模型组（如 chat-pro）后即可对外提供服务。"
+                icon={<Layers className="h-6 w-6" />}
+                title="还没有模型组"
+                description="模型组可将多个供应商的模型聚合成一个对外名称（如 chat-pro），提供自动故障转移、权重分发、熔断保护与主动健康检查。即使成员模型在「模型服务」中关闭了「对外显示」，也依然可以加入模型组。"
               >
-                <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => openAddModels(false)}>
-                  添加模型
-                </Button>
-                <Button variant="secondary" icon={<Layers className="h-4 w-4" />} onClick={openAddGroup}>
-                  添加模型组
+                <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openAddGroup}>
+                  新建模型组
                 </Button>
               </EmptyState>
             </div>
-            {counts.unpublished > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-3.5 sm:px-10">
-                <div className="text-xs leading-relaxed text-ink-2">
-                  当前有 <span className="font-semibold text-ink">{counts.unpublished}</span> 个已启用真实模型尚未发布（来自已启用的供应商与 Cherry Plus）。
-                </div>
-                <Button variant="soft" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => openAddModels(true)}>
-                  添加全部已启用模型
-                </Button>
-              </div>
-            )}
             <div className="flex items-start gap-2 px-6 py-4 text-xs leading-relaxed text-ink-3 sm:px-10">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                对外模型名与模型组名直接作为 <code className="font-mono">model</code> 参数，支持中文、字母、数字、单个空格与 . _ - / ( ) [ ] @ +，不能含冒号、连续空格或以空格结尾；同名时模型组优先，同名单模型被覆盖。别名不能与对外模型、模型组重名。
+                模型组名称直接作为客户端 <code className="font-mono">model</code> 参数；若与已开启「对外显示」的单模型同名，已启用的模型组优先级更高。
               </span>
             </div>
           </Card>
@@ -454,22 +310,21 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
               <div className="border-b border-line px-3 pb-3 pt-3.5">
                 <div className="flex items-center justify-between gap-2 px-1">
                   <div className="flex items-center gap-1.5">
-                    <h2 className="text-[13px] font-semibold text-ink">对外模型列表</h2>
+                    <h2 className="text-[13px] font-semibold text-ink">模型组列表</h2>
                     <Badge tone="neutral">{counts.total}</Badge>
                   </div>
+                  <Button
+                    variant="soft"
+                    size="icon-sm"
+                    icon={<Plus className="h-4 w-4" />}
+                    onClick={openAddGroup}
+                    title="新建模型组"
+                    aria-label="新建模型组"
+                  />
                 </div>
-                <div className="mt-2 grid grid-cols-2 gap-1.5">
-                  <Button variant="primary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => openAddModels(false)} className="w-full">
-                    添加模型
-                  </Button>
-                  <Button variant="secondary" size="sm" icon={<Layers className="h-3.5 w-3.5" />} onClick={openAddGroup} className="w-full">
-                    添加模型组
-                  </Button>
-                </div>
-                <div className="mt-2.5 grid grid-cols-3 gap-1.5">
-                  <ListStat label="已发布" value={`${counts.enabled}/${counts.total}`} />
-                  <ListStat label="单模型" value={String(counts.models)} />
-                  <ListStat label="模型组" value={String(counts.groups)} />
+                <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                  <ListStat label="已启用" value={`${counts.enabled}/${counts.total}`} />
+                  <ListStat label="总成员数" value={String(counts.members)} />
                 </div>
                 <div className="relative mt-2.5">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
@@ -477,90 +332,28 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                     inputSize="sm"
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
-                    placeholder="搜索对外名称或真实模型…"
+                    placeholder="搜索模型组名或成员…"
                     className="pl-8"
-                    aria-label="搜索对外模型"
+                    aria-label="搜索模型组"
                   />
                 </div>
-                <Segmented<TypeFilter>
-                  className="mt-2.5"
-                  size="sm"
-                  fullWidth
-                  value={typeFilter}
-                  onChange={setTypeFilter}
-                  options={[
-                    { value: 'all', label: '全部', count: counts.total },
-                    { value: 'model', label: '单模型', count: counts.models },
-                    { value: 'group', label: '模型组', count: counts.groups }
-                  ]}
-                />
               </div>
 
               <div className="scroll-area flex-1 space-y-1 overflow-y-auto p-2">
-                {filteredItems.length === 0 ? (
+                {filteredGroups.length === 0 ? (
                   <div className="px-3 py-6 text-center text-xs leading-relaxed text-ink-2">
-                    没有符合条件的对外模型。
+                    没有符合条件的模型组。
                     <button
                       type="button"
                       className="ml-1 font-medium text-brand hover:underline"
-                      onClick={() => {
-                        setSearch('')
-                        setTypeFilter('all')
-                      }}
+                      onClick={() => setSearch('')}
                     >
-                      清除筛选
+                      清除搜索
                     </button>
                   </div>
                 ) : (
-                  filteredItems.map((item) => {
-                    const active = item.key === selectedKey
-                    if (item.kind === 'model') {
-                      const model = item.model
-                      const shadowed = enabledGroupNames.has(model.name)
-                      const stateBadge = !model.enabled ? (
-                        <Badge tone="neutral">停用</Badge>
-                      ) : !model.available ? (
-                        <Badge tone="err">目标不可用</Badge>
-                      ) : shadowed ? (
-                        <Badge tone="warn" title="存在同名且已启用的模型组：客户端使用该名称时优先调用模型组">
-                          被模型组覆盖
-                        </Badge>
-                      ) : (
-                        <Badge tone="ok">正常</Badge>
-                      )
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => setSelectedKey(item.key)}
-                          aria-current={active ? 'true' : undefined}
-                          className={cn(
-                            'group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors',
-                            active ? 'bg-brand-soft' : 'hover:bg-surface-2'
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors',
-                              active ? 'bg-brand text-white dark:text-[#22090d]' : 'bg-surface-3 text-ink-2'
-                            )}
-                          >
-                            <Cpu className="h-4 w-4" />
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-1.5">
-                              <span className={cn('truncate text-[13px] font-semibold', active ? 'text-brand' : 'text-ink')}>{model.name}</span>
-                              {stateBadge}
-                            </span>
-                            <span className="mt-0.5 block truncate text-[11px] text-ink-3">
-                              单模型 · {model.providerName} · {model.modelId}
-                            </span>
-                          </span>
-                          <ChevronRight className={cn('h-4 w-4 shrink-0 transition-colors', active ? 'text-brand' : 'text-ink-3/50 group-hover:text-ink-3')} />
-                        </button>
-                      )
-                    }
-                    const group = item.group
+                  filteredGroups.map((group) => {
+                    const active = group.id === selectedId
                     const openCircuits = group.runtime.members.filter((member) => member.circuit === 'open').length
                     const unhealthy = group.runtime.members.filter((member) => member.health === 'unhealthy').length
                     const stopped = group.members.filter((member) => !member.enabled).length
@@ -577,9 +370,9 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                     )
                     return (
                       <button
-                        key={item.key}
+                        key={group.id}
                         type="button"
-                        onClick={() => setSelectedKey(item.key)}
+                        onClick={() => setSelectedId(group.id)}
                         aria-current={active ? 'true' : undefined}
                         className={cn(
                           'group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors',
@@ -600,7 +393,7 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
                             {stateBadge}
                           </span>
                           <span className="mt-0.5 block truncate text-[11px] text-ink-3">
-                            模型组 · {strategySummaryShort(group)} · {group.members.length} 成员 · {formatNumber(group.runtime.stats.requests)} 请求
+                            {strategySummaryShort(group)} · {group.members.length} 成员 · {formatNumber(group.runtime.stats.requests)} 请求
                           </span>
                         </span>
                         <ChevronRight className={cn('h-4 w-4 shrink-0 transition-colors', active ? 'text-brand' : 'text-ink-3/50 group-hover:text-ink-3')} />
@@ -611,41 +404,29 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
               </div>
 
               <div className="border-t border-line bg-surface-2/50 px-3.5 py-2.5 text-[11px] leading-relaxed text-ink-3">
-                对外模型名即客户端 <code className="font-mono">model</code> 参数 · 监控每 5 秒自动刷新
+                模型组名即客户端 <code className="font-mono">model</code> 参数 · 监控每 5 秒自动刷新
               </div>
             </Card>
 
             {/* Right workspace */}
             <div className="min-w-0">
-              {selectedItem?.kind === 'model' && (
-                <ExposedModelDetail
-                  key={selectedItem.model.id}
-                  model={selectedItem.model}
-                  conflictGroup={(groupsState?.groups || []).find((group) => group.name === selectedItem.model.name) || null}
-                  busy={busyId === selectedItem.model.id}
-                  onToggle={(enabled) => void toggleModel(selectedItem.model, enabled)}
-                  onEdit={() => setEditModel(selectedItem.model)}
-                  onDelete={() => setDeleteTarget({ kind: 'model', model: selectedItem.model })}
-                  onOpenGateway={onOpenGateway}
-                />
-              )}
-              {selectedItem?.kind === 'group' && (
+              {selectedGroup && (
                 <GroupDetail
-                  key={selectedItem.group.id}
-                  group={selectedItem.group}
-                  conflictModelName={exposedNames.has(selectedItem.group.name) ? selectedItem.group.name : undefined}
+                  key={selectedGroup.id}
+                  group={selectedGroup}
+                  conflictModelName={publicSingleModelNames.has(selectedGroup.name) ? selectedGroup.name : undefined}
                   tab={detailTab}
                   onTabChange={setDetailTab}
-                  busy={busyId === selectedItem.group.id}
+                  busy={busyId === selectedGroup.id}
                   busyAction={busyAction}
                   onEdit={() => {
-                    setEditingGroup(selectedItem.group)
+                    setEditingGroup(selectedGroup)
                     setGroupModalOpen(true)
                   }}
-                  onDelete={() => setDeleteTarget({ kind: 'group', group: selectedItem.group })}
-                  onToggle={(enabled) => void runGroupAction(selectedItem.group, 'toggle', enabled)}
-                  onHealthCheck={() => void runGroupAction(selectedItem.group, 'health')}
-                  onReset={() => void runGroupAction(selectedItem.group, 'reset')}
+                  onDelete={() => setDeleteTarget(selectedGroup)}
+                  onToggle={(enabled) => void runGroupAction(selectedGroup, 'toggle', enabled)}
+                  onHealthCheck={() => void runGroupAction(selectedGroup, 'health')}
+                  onReset={() => void runGroupAction(selectedGroup, 'reset')}
                 />
               )}
             </div>
@@ -653,28 +434,10 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
         )
       ) : null}
 
-      <AddModelsModal
-        open={addModelsOpen}
-        exposed={exposed}
-        reservedNames={reservedNames}
-        groupNames={allGroupNames}
-        preselectAll={addPreselectAll}
-        onClose={() => setAddModelsOpen(false)}
-        onSaved={handleModelsSaved}
-      />
-
-      <EditModelModal
-        model={editModel}
-        reservedNames={reservedNames}
-        groupNames={allGroupNames}
-        onClose={() => setEditModel(null)}
-        onSaved={handleModelsSaved}
-      />
-
       <GroupModal
         open={groupModalOpen}
         editing={editingGroup}
-        models={groupModelOptions}
+        models={realModels}
         minHealthIntervalMs={groupsState?.minHealthIntervalMs || 5000}
         onClose={() => {
           setGroupModalOpen(false)
@@ -690,617 +453,26 @@ export function ExposedModelsPage({ onOpenGateway }: { onOpenGateway: () => void
         }}
         onConfirm={() => void confirmDelete()}
         loading={deleting}
-        title={
-          deleteTarget?.kind === 'model'
-            ? `删除对外模型「${deleteTarget.model.name}」？`
-            : `删除模型组「${deleteTarget?.kind === 'group' ? deleteTarget.group.name : ''}」？`
-        }
-        message={
-          deleteTarget?.kind === 'model' ? (
-            <>
-              删除后客户端将无法再通过 <code className="font-mono">{deleteTarget.model.name}</code> 调用该模型，它也会从 <code className="font-mono">/v1/models</code> 中消失。
-              真实模型与供应商配置不受影响，仍可在「模型服务」中查看。指向该名称的模型别名将失效。此操作不可撤销。
-            </>
-          ) : (
-            '删除后该模型组名称不再可用，所有成员配置、熔断状态与监控事件会被清除；使用该组名的客户端请求将返回 404。指向该模型组的别名将失效。此操作不可撤销。'
-          )
-        }
-        confirmLabel={deleteTarget?.kind === 'model' ? '删除对外模型' : '删除模型组'}
+        title={`删除模型组「${deleteTarget?.name || ''}」？`}
+        message="删除后该模型组名称不再可用，所有成员配置、熔断状态与监控事件会被清除；使用该组名的客户端请求将返回 404（除非存在同名且开启对外显示的单模型）。指向该模型组的别名将失效。此操作不可撤销。"
+        confirmLabel="删除模型组"
       />
     </div>
   )
 }
 
-// ---------------------------------------------------------------------------
-// Single model detail
-// ---------------------------------------------------------------------------
-
-function ExposedModelDetail({
-  model,
-  conflictGroup = null,
-  busy,
-  onToggle,
-  onEdit,
-  onDelete,
-  onOpenGateway
-}: {
-  model: ExposedModelView
-  conflictGroup?: { name: string; enabled: boolean } | null
-  busy: boolean
-  onToggle: (enabled: boolean) => void
-  onEdit: () => void
-  onDelete: () => void
-  onOpenGateway: () => void
-}) {
-  const endpoint = typeof window !== 'undefined' ? `${window.location.origin}/v1/chat/completions` : 'http://127.0.0.1:8787/v1/chat/completions'
-  const curl = `curl ${endpoint} \\\n  -H "Authorization: Bearer <你的网关密钥>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${model.name}","messages":[{"role":"user","content":"你好"}]}'`
-
-  return (
-    <Card padded={false} className="overflow-hidden">
-      <div className="p-4 sm:p-5">
-        <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
-          <div className="flex min-w-0 items-start gap-3.5">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-brand-soft text-brand">
-              <Cpu className="h-5 w-5" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                <h2 className="break-all text-lg font-semibold tracking-tight text-ink">{model.name}</h2>
-                <Badge tone="brand">单模型</Badge>
-                <Badge tone={model.enabled ? 'ok' : 'neutral'}>{model.enabled ? '已启用' : '已停用'}</Badge>
-                {!model.available && <Badge tone="err">目标不可用</Badge>}
-                <Badge tone="neutral">{model.providerName}</Badge>
-              </div>
-              {model.description && <p className="mt-1 max-w-2xl text-xs leading-relaxed text-ink-2">{model.description}</p>}
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
-                <span>
-                  真实模型 <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{model.target}</code>
-                </span>
-                {model.contextWindow ? <span>上下文 {formatContextWindow(model.contextWindow)}</span> : null}
-                <span>更新于 {formatTime(model.updatedAt)}</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            <div className="mr-1 flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
-              <span className="text-[11.5px] font-medium text-ink-2">启用</span>
-              <Switch checked={model.enabled} onChange={onToggle} disabled={busy} label={`启用对外模型 ${model.name}`} />
-            </div>
-            <Button variant="secondary" size="sm" icon={<Pencil className="h-3.5 w-3.5" />} onClick={onEdit}>
-              编辑
-            </Button>
-            <Button
-              variant="danger-ghost"
-              size="icon-sm"
-              icon={<Trash2 className="h-3.5 w-3.5" />}
-              onClick={onDelete}
-              title="删除对外模型"
-              aria-label={`删除对外模型 ${model.name}`}
-            />
-          </div>
-        </div>
-
-        {!model.available && (
-          <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />} className="mt-4">
-            <span className="font-semibold">目标模型当前不可用：</span>
-            {model.unavailableReason || '所属提供商或真实模型已停用 / 被删除'}
-            。该对外模型不会出现在 /v1/models，客户端调用会返回 404；请到「模型服务」重新启用对应供应商与模型，或删除此条目。
-          </Notice>
-        )}
-        {model.enabled && model.available && (
-          <Notice tone="neutral" className="mt-4 text-[12px]">
-            该模型已对外发布：客户端可使用 <code className="font-mono">{model.name}</code> 调用，并会出现在 <code className="font-mono">GET /v1/models</code>、Playground、定时任务与 IM 频道的模型选择中。
-          </Notice>
-        )}
-        {conflictGroup && conflictGroup.enabled && (
-          <Notice tone="warn" className="mt-3 text-[12px]">
-            存在同名且已启用的模型组「<code className="font-mono">{conflictGroup.name}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
-            <code className="font-mono">{conflictGroup.name}</code> 将调用模型组；当前单模型被覆盖，不会出现在 <code className="font-mono">/v1/models</code>、Playground 与回退模型选择中。停用、改名或删除同名模型组后自动恢复。
-          </Notice>
-        )}
-        {conflictGroup && !conflictGroup.enabled && (
-          <Notice tone="info" className="mt-3 text-[12px]">
-            存在同名模型组「<code className="font-mono">{conflictGroup.name}</code>」（当前已停用）：客户端使用{' '}
-            <code className="font-mono">{conflictGroup.name}</code> 调用当前单模型；启用该模型组后将优先调用模型组，本单模型会被覆盖。
-          </Notice>
-        )}
-
-        <div className="mt-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-          <InfoTile label="对外模型 ID" value={model.name} mono hint="客户端 model 参数" />
-          <InfoTile label="真实模型" value={model.modelId} mono hint={model.providerName} />
-          <InfoTile label="显示名" value={model.displayName || '—'} hint="用于 Playground 与列表展示" />
-          <InfoTile label="最大输出" value={model.maxOutputTokens ? formatContextWindow(model.maxOutputTokens) : '—'} hint="客户端未传 max_tokens 时自动填入" mono />
-        </div>
-
-        {(model.contextWindow || model.inputModalities?.length || model.outputModalities?.length || model.reasoning || (model.capabilities && model.capabilities.length > 0)) && (
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {model.contextWindow ? <Badge tone="neutral">上下文 {formatContextWindow(model.contextWindow)}</Badge> : null}
-            {model.inputModalities?.length ? (
-              <Badge tone="outline">输入 {model.inputModalities.map(inputModalityLabel).join(' / ')}</Badge>
-            ) : null}
-            {model.outputModalities?.length ? (
-              <Badge tone="outline">输出 {model.outputModalities.map(outputModalityLabel).join(' / ')}</Badge>
-            ) : null}
-            {model.reasoning ? (
-              <Badge tone="brand" title={model.reasoning.wireDialect ? `目录标注协议：${model.reasoning.wireDialect}` : undefined}>
-                思考 {reasoningSummary(model.reasoning)}
-              </Badge>
-            ) : null}
-            {(model.capabilities || []).slice(0, 10).map((cap) => (
-              <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] leading-4 text-ink-2" title={cap}>
-                {capabilityLabel(cap)}
-              </span>
-            ))}
-          </div>
-        )}
-
-        <div className="mt-5">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[13px] font-semibold text-ink">调用示例</h3>
-            <button type="button" onClick={onOpenGateway} className="inline-flex items-center gap-1 text-[12px] font-medium text-brand hover:underline">
-              前往 API 网关 <ExternalLink className="h-3 w-3" />
-            </button>
-          </div>
-          <CodeBlock code={curl} maxHeight="max-h-48" />
-          <p className="mt-2 text-[11px] leading-relaxed text-ink-3">
-            将 <code className="font-mono">&lt;你的网关密钥&gt;</code> 替换为 API 网关中创建的密钥；OpenAI SDK、Anthropic 兼容端点（<code className="font-mono">/v1/messages</code>）与 Responses（<code className="font-mono">/v1/responses</code>）同样使用此模型名。模型组同样直接填写组名。
-          </p>
-        </div>
-      </div>
-    </Card>
-  )
-}
-
-function InfoTile({ label, value, hint, mono }: { label: string; value: string; hint: string; mono?: boolean }) {
-  return (
-    <div className="min-w-0 rounded-xl border border-line bg-surface-2/50 px-3 py-2.5">
-      <div className="text-[11px] font-medium text-ink-3">{label}</div>
-      <div className={cn('mt-1 truncate text-[13px] font-semibold tracking-tight text-ink', mono && 'font-mono text-[12px]')} title={value}>
-        {value}
-      </div>
-      <div className="mt-0.5 truncate text-[11px] text-ink-3" title={hint}>
-        {hint}
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Add single models modal (batch select from enabled real models)
-// ---------------------------------------------------------------------------
-
-function AddModelsModal({
-  open,
-  exposed,
-  reservedNames,
-  groupNames,
-  preselectAll,
-  onClose,
-  onSaved
-}: {
-  open: boolean
-  exposed: ExposedModelsState | null
-  reservedNames: Set<string>
-  groupNames: Set<string>
-  preselectAll: boolean
-  onClose: () => void
-  onSaved: (state: ExposedModelsState, message: string) => void
-}) {
-  const { toast } = useToast()
-  const [search, setSearch] = useState('')
-  const [selected, setSelected] = useState<Record<string, { name: string; displayName: string }>>({})
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
-
-  const candidates = useMemo(() => (exposed?.realModels || []).filter((option) => !option.exposedId), [exposed])
-  // Live references so the 5-second parent refresh does not reset the in-progress selection.
-  const candidatesRef = useRef(candidates)
-  candidatesRef.current = candidates
-  const reservedRef = useRef(reservedNames)
-  reservedRef.current = reservedNames
-
-  useEffect(() => {
-    if (!open) return
-    setSearch('')
-    setError('')
-    if (preselectAll) {
-      const taken = new Set(reservedRef.current)
-      const next: Record<string, { name: string; displayName: string }> = {}
-      for (const option of candidatesRef.current) {
-        const name = uniqueDefaultName(option.modelId, taken)
-        taken.add(name)
-        next[option.target] = { name, displayName: '' }
-      }
-      setSelected(next)
-    } else {
-      setSelected({})
-    }
-  }, [open, preselectAll])
-
-  const filtered = useMemo(() => {
-    const keyword = search.trim().toLowerCase()
-    if (!keyword) return candidates
-    return candidates.filter((option) =>
-      [option.modelId, option.modelName, option.providerName, option.target].some((text) => text.toLowerCase().includes(keyword))
-    )
-  }, [candidates, search])
-
-  const selectedTargets = Object.keys(selected)
-  const selectedNames = selectedTargets.map((target) => (selected[target]?.name || '').trim()).filter(Boolean)
-  const hasIssue = selectedTargets.some((target) => {
-    const current = (selected[target]?.name || '').trim()
-    return Boolean(exposedNameIssue(current, reservedNames, selectedNames.filter((name) => name !== current)))
-  })
-
-  const toggle = (option: RealModelOption) => {
-    setSelected((prev) => {
-      if (prev[option.target]) {
-        const next = { ...prev }
-        delete next[option.target]
-        return next
-      }
-      const taken = new Set([...reservedNames, ...Object.values(prev).map((item) => item.name.trim()).filter(Boolean)])
-      return { ...prev, [option.target]: { name: uniqueDefaultName(option.modelId, taken), displayName: '' } }
-    })
-  }
-
-  const selectAllVisible = () => {
-    setSelected((prev) => {
-      const taken = new Set([...reservedNames, ...Object.values(prev).map((item) => item.name.trim()).filter(Boolean)])
-      const next = { ...prev }
-      for (const option of filtered) {
-        if (next[option.target]) continue
-        const name = uniqueDefaultName(option.modelId, taken)
-        taken.add(name)
-        next[option.target] = { name, displayName: '' }
-      }
-      return next
-    })
-  }
-
-  const patch = (target: string, partial: Partial<{ name: string; displayName: string }>) => {
-    setSelected((prev) => (prev[target] ? { ...prev, [target]: { ...prev[target], ...partial } } : prev))
-  }
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (saving || selectedTargets.length === 0) return
-    const payload = selectedTargets.map((target) => ({
-      target,
-      name: selected[target].name.trim(),
-      ...(selected[target].displayName.trim() ? { displayName: selected[target].displayName.trim() } : {})
-    }))
-    setSaving(true)
-    setError('')
-    try {
-      const state = await api.createExposedModels(payload)
-      onSaved(state, payload.length > 1 ? `已添加 ${payload.length} 个对外模型` : `已添加对外模型「${payload[0].name}」`)
-    } catch (err) {
-      const message = errorMessage(err)
-      setError(message)
-      toast(message, 'error')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <Modal
-      open={open}
-      onClose={() => {
-        if (!saving) onClose()
-      }}
-      size="xl"
-      title="添加模型"
-      description="从已启用的真实模型（各供应商与 Cherry Plus）中选择要对外发布的模型。未选中的模型不会出现在 /v1/models，也不能被客户端调用。"
-      icon={
-        <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
-          <Cpu className="h-4 w-4" />
-        </span>
-      }
-    >
-      <form onSubmit={submit} className="space-y-3.5">
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative sm:w-72">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-            <Input
-              inputSize="sm"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="搜索供应商、模型 ID 或名称…"
-              className="pl-8"
-              aria-label="搜索可添加的真实模型"
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[11.5px] text-ink-3">
-              已选 {selectedTargets.length} / {candidates.length}
-            </span>
-            <Button type="button" variant="ghost" size="xs" onClick={selectAllVisible} disabled={filtered.length === 0 || candidates.length === selectedTargets.length}>
-              全选当前
-            </Button>
-            <Button type="button" variant="ghost" size="xs" onClick={() => setSelected({})} disabled={selectedTargets.length === 0}>
-              清空
-            </Button>
-          </div>
-        </div>
-
-        {candidates.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-[13px] leading-relaxed text-ink-2">
-            没有可添加的真实模型：所有已启用模型都已发布，或还没有已启用的模型。
-            <br />
-            请先到「模型服务」添加供应商并启用模型（或登录 Cherry Plus）。
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-[13px] text-ink-2">
-            没有匹配「{search}」的已启用真实模型。
-            <button
-              type="button"
-              className="ml-1 font-medium text-brand hover:underline"
-              onClick={() => setSearch('')}
-            >
-              清除搜索
-            </button>
-          </div>
-        ) : (
-          <div className="scroll-area max-h-[46vh] space-y-2 overflow-y-auto pr-1">
-            {filtered.map((option) => {
-              const picked = selected[option.target]
-              const issue = picked ? exposedNameIssue(picked.name, reservedNames, selectedNames.filter((name) => name !== picked.name.trim())) : ''
-              return (
-                <div
-                  key={option.target}
-                  className={cn(
-                    'rounded-xl border px-3.5 py-3 transition-colors',
-                    picked ? 'border-brand/40 bg-brand-soft/25' : 'border-line bg-surface-2/30 hover:border-line-strong'
-                  )}
-                >
-                  <div className="flex items-start gap-3">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(picked)}
-                      onChange={() => toggle(option)}
-                      className="mt-1 h-4 w-4 shrink-0 accent-brand"
-                      aria-label={`选择 ${option.providerName} ${option.modelId}`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="break-all font-mono text-[12.5px] font-semibold text-ink">{option.modelId}</span>
-                        {option.modelName && option.modelName !== option.modelId && <span className="truncate text-[12px] text-ink-2">{option.modelName}</span>}
-                        <Badge tone="neutral">{option.providerName}</Badge>
-                        {option.contextWindow ? <span className="text-[11px] text-ink-3">上下文 {formatContextWindow(option.contextWindow)}</span> : null}
-                        {option.maxOutputTokens ? <span className="text-[11px] text-ink-3">最大输出 {formatContextWindow(option.maxOutputTokens)}</span> : null}
-                        {option.inputModalities?.length ? <span className="text-[11px] text-ink-3">输入 {option.inputModalities.map(inputModalityLabel).join('/')}</span> : null}
-                        {option.outputModalities?.length ? <span className="text-[11px] text-ink-3">输出 {option.outputModalities.map(outputModalityLabel).join('/')}</span> : null}
-                        {option.reasoning ? <span className="text-[11px] text-ink-3">思考 {reasoningSummary(option.reasoning)}</span> : null}
-                      </div>
-                      {option.capabilities && option.capabilities.length > 0 && (
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          {option.capabilities.slice(0, 6).map((cap) => (
-                            <span key={cap} className="rounded bg-surface-3 px-1.5 py-0.5 text-[10px] leading-4 text-ink-3" title={cap}>
-                              {capabilityLabel(cap)}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      {picked && (
-                        <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-                          <Field
-                            label="对外模型名（客户端 model）"
-                            htmlFor={`add-name-${option.target}`}
-                            error={issue || undefined}
-                            hint={picked && !issue && groupNames.has(picked.name.trim()) ? '已有同名模型组：发布后模型组优先，此单模型会被覆盖' : undefined}
-                          >
-                            <Input
-                              id={`add-name-${option.target}`}
-                              inputSize="sm"
-                              value={picked.name}
-                              onChange={(event) => patch(option.target, { name: event.target.value })}
-                              placeholder="例如 deepseek-chat"
-                              className="font-mono"
-                              maxLength={80}
-                              invalid={Boolean(issue)}
-                            />
-                          </Field>
-                          <Field label="显示名（可选）" htmlFor={`add-display-${option.target}`}>
-                            <Input
-                              id={`add-display-${option.target}`}
-                              inputSize="sm"
-                              value={picked.displayName}
-                              onChange={(event) => patch(option.target, { displayName: event.target.value })}
-                              placeholder={option.modelName || option.modelId}
-                              maxLength={80}
-                            />
-                          </Field>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
-
-        {error && (
-          <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>
-            {error}
-          </Notice>
-        )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <span className="text-[11px] leading-relaxed text-ink-3">
-            对外模型名需以中文、字母或数字开头，可含中文、字母、数字、空格与 . _ - / ( ) [ ] @ +（≤ 80 字符），不能与已有对外模型或别名重名，不能包含冒号、连续空格，也不能以空格结尾；可与模型组同名（同名时模型组优先，该单模型会被覆盖）。
-          </span>
-          <div className="flex items-center gap-2">
-            <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
-              取消
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              loading={saving}
-              disabled={selectedTargets.length === 0 || hasIssue}
-              icon={<Plus className="h-3.5 w-3.5" />}
-            >
-              添加{selectedTargets.length > 0 ? ` ${selectedTargets.length} 个` : ''}对外模型
-            </Button>
-          </div>
-        </div>
-      </form>
-    </Modal>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Edit single model modal
-// ---------------------------------------------------------------------------
-
-function EditModelModal({
-  model,
-  reservedNames,
-  groupNames,
-  onClose,
-  onSaved
-}: {
-  model: ExposedModelView | null
-  reservedNames: Set<string>
-  groupNames: Set<string>
-  onClose: () => void
-  onSaved: (state: ExposedModelsState, message: string) => void
-}) {
-  const { toast } = useToast()
-  const [name, setName] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [description, setDescription] = useState('')
-  const [enabled, setEnabled] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    if (!model) return
-    setName(model.name)
-    setDisplayName(model.displayName || '')
-    setDescription(model.description || '')
-    setEnabled(model.enabled)
-    setError('')
-  }, [model])
-
-  const otherNames = useMemo(() => {
-    const next = new Set(reservedNames)
-    if (model) next.delete(model.name)
-    return next
-  }, [reservedNames, model])
-
-  const issue = model ? exposedNameIssue(name, otherNames) : ''
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!model || saving || issue) return
-    setSaving(true)
-    setError('')
-    try {
-      const state = await api.updateExposedModel(model.id, {
-        name: name.trim(),
-        displayName: displayName.trim(),
-        description: description.trim(),
-        enabled
-      })
-      onSaved(state, `对外模型「${name.trim()}」已更新`)
-    } catch (err) {
-      const message = errorMessage(err)
-      setError(message)
-      toast(message, 'error')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <Modal
-      open={Boolean(model)}
-      onClose={() => {
-        if (!saving) onClose()
-      }}
-      size="lg"
-      title="编辑对外模型"
-      description="修改对外模型名会影响客户端调用时填写的 model 参数；指向旧名称的别名需要重新设置。"
-      icon={
-        <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
-          <Cpu className="h-4 w-4" />
-        </span>
-      }
-    >
-      <form onSubmit={submit} className="space-y-3.5">
-        <div className="rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5 text-[12px] text-ink-2">
-          真实模型：<code className="font-mono text-ink">{model?.target}</code>
-          <span className="mx-2 opacity-40">·</span>
-          {model?.providerName}
-          {model && !model.available && <span className="ml-2 text-err">（当前不可用）</span>}
-        </div>
-        <Field
-          label="对外模型名（客户端 model）"
-          htmlFor="edit-exposed-name"
-          required
-          error={issue || undefined}
-          hint={!issue && groupNames.has(name.trim()) ? '已有同名模型组：保存后模型组优先，此单模型会被覆盖' : undefined}
-        >
-          <Input id="edit-exposed-name" value={name} onChange={(event) => setName(event.target.value)} className="font-mono" maxLength={80} invalid={Boolean(issue)} />
-        </Field>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="显示名（可选）" htmlFor="edit-exposed-display">
-            <Input id="edit-exposed-display" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder={model?.modelName || model?.modelId || ''} maxLength={80} />
-          </Field>
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-2/50 px-3.5 py-2.5">
-            <div>
-              <div className="text-[13px] font-medium text-ink">启用</div>
-              <div className="mt-0.5 text-[11px] text-ink-3">停用后不可调用且不出现在 /v1/models</div>
-            </div>
-            <Switch checked={enabled} onChange={setEnabled} label="启用对外模型" />
-          </div>
-        </div>
-        <Field label="描述（可选）" htmlFor="edit-exposed-desc">
-          <Textarea id="edit-exposed-desc" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="例如：日常对话主力模型" maxLength={300} className="min-h-[72px]" />
-        </Field>
-        {error && (
-          <Notice tone="err" icon={<CircleAlert className="h-4 w-4" />}>
-            {error}
-          </Notice>
-        )}
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button type="submit" variant="primary" size="sm" loading={saving} disabled={Boolean(issue)}>
-            保存修改
-          </Button>
-        </div>
-      </form>
-    </Modal>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Model group panels (reused from the previous 模型组 page)
-// ---------------------------------------------------------------------------
-
 function ListStat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-line bg-surface-2/60 px-2 py-1.5">
+    <div className="rounded-lg border border-line bg-surface-2/60 px-2.5 py-1.5">
       <div className="text-[10.5px] leading-4 text-ink-3">{label}</div>
       <div className="truncate font-mono text-[13px] font-semibold leading-5 text-ink">{value}</div>
     </div>
   )
 }
 
-function strategySummary(group: ModelGroup): string {
-  if (group.strategy === 'priority') return '优先级故障转移'
-  if (group.strategy === 'weighted') return '按权重随机'
-  if (!group.roundRobin.enabled) return '轮询（已关闭 → 优先级）'
-  return group.roundRobin.weighted ? '加权平滑轮询' : '等权轮询'
-}
+// ---------------------------------------------------------------------------
+// Group detail
+// ---------------------------------------------------------------------------
 
 function GroupDetail({
   group,
@@ -1342,7 +514,6 @@ function GroupDetail({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                 <h2 className="break-words text-lg font-semibold tracking-tight text-ink">{group.name}</h2>
-                <Badge tone="brand">模型组</Badge>
                 <Badge tone="brand">{strategySummary(group)}</Badge>
                 <Badge tone={group.enabled ? 'ok' : 'neutral'}>{group.enabled ? '已启用' : '已停用'}</Badge>
                 <Badge tone="neutral">{group.members.length} 个成员</Badge>
@@ -1394,14 +565,14 @@ function GroupDetail({
 
         {conflictModelName && group.enabled && (
           <Notice tone="warn" className="mt-4 text-[12px]">
-            存在同名对外单模型「<code className="font-mono">{conflictModelName}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
-            <code className="font-mono">{conflictModelName}</code> 调用本模型组；该单模型当前被覆盖，不会出现在 <code className="font-mono">/v1/models</code> 与 Playground 中。停用、改名或删除本模型组后单模型自动恢复。
+            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 将调用本模型组；该单模型当前被覆盖。停用、改名或删除本模型组后自动恢复。
           </Notice>
         )}
         {conflictModelName && !group.enabled && (
           <Notice tone="info" className="mt-4 text-[12px]">
-            存在同名对外单模型「<code className="font-mono">{conflictModelName}</code>」：本模型组当前已停用，客户端使用{' '}
-            <code className="font-mono">{conflictModelName}</code> 将调用该单模型；启用本模型组后该名称将优先调用模型组。
+            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：本模型组当前已停用，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 将直接调用该单模型；启用本模型组后该名称将优先调用模型组。
           </Notice>
         )}
 
@@ -1550,7 +721,7 @@ function ConfigTab({ group }: { group: ModelGroupView }) {
       <div>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-ink">成员模型（{group.members.length}）</h3>
-          <span className="text-[11px] text-ink-3">成员可来自不同供应商，无需先发布为对外单模型；按优先级从小到大尝试，同优先级按权重从高到低</span>
+          <span className="text-[11px] text-ink-3">成员可来自任意已启用供应商（不要求开启对外显示）；按优先级从小到大尝试，同优先级按权重从高到低</span>
         </div>
         <div className="overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[560px] border-collapse text-left text-xs">
@@ -1768,7 +939,7 @@ function GroupModal({
 }: {
   open: boolean
   editing: ModelGroup | null
-  models: GatewayModel[]
+  models: RealModelOption[]
   minHealthIntervalMs: number
   onClose: () => void
   onSaved: (state: ModelGroupsState, message: string) => void
@@ -1789,12 +960,12 @@ function GroupModal({
   }, [open, editing])
 
   const usedModels = useMemo(() => new Set(form.members.map((member) => member.model)), [form.members])
-  const addableModels = useMemo(() => models.filter((model) => !usedModels.has(model.qualified)), [models, usedModels])
+  const addableModels = useMemo(() => models.filter((model) => !usedModels.has(model.target)), [models, usedModels])
 
   useEffect(() => {
     if (!open) return
     if (pickModel && !usedModels.has(pickModel)) return
-    setPickModel(addableModels[0]?.qualified || '')
+    setPickModel(addableModels[0]?.target || '')
   }, [open, pickModel, usedModels, addableModels])
 
   const patch = (partial: Partial<GroupFormState>) => setForm((prev) => ({ ...prev, ...partial }))
@@ -1808,7 +979,7 @@ function GroupModal({
   }
 
   const addMember = () => {
-    const model = pickModel || addableModels[0]?.qualified
+    const model = pickModel || addableModels[0]?.target
     if (!model) return
     setForm((prev) => ({
       ...prev,
@@ -1906,8 +1077,8 @@ function GroupModal({
         if (!saving) onClose()
       }}
       size="xl"
-      title={editing ? '编辑模型组' : '添加模型组'}
-      description="将多个供应商的真实模型组合为一个高可用对外模型 ID，支持优先级、权重随机与轮询调度。"
+      title={editing ? '编辑模型组' : '新建模型组'}
+      description="将多个供应商的模型组合为一个高可用网关模型 ID，支持优先级、权重随机与轮询调度。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
           <Layers className="h-4 w-4" />
@@ -1949,7 +1120,7 @@ function GroupModal({
         {modalTab === 'basic' && (
           <div className="space-y-4">
             <div className="grid gap-3.5 sm:grid-cols-2">
-              <Field label="模型组名称（对外模型 ID）" htmlFor="mg-name" required>
+              <Field label="模型组名称（客户端 model ID）" htmlFor="mg-name" required>
                 <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
               </Field>
               <Field
@@ -2008,7 +1179,7 @@ function GroupModal({
                     <ShieldCheck className="h-4 w-4 text-ok" />
                     成员模型（{form.members.length}）
                   </div>
-                  <div className="mt-0.5 text-xs text-ink-3">优先级 1–100（越小越优先）· 权重 1–100 · 最多 20 个成员</div>
+                  <div className="mt-0.5 text-xs text-ink-3">优先级 1–100（越小越优先）· 权重 1–100 · 最多 20 个成员（含未对外显示模型）</div>
                 </div>
                 <div className="flex min-w-0 items-center gap-2">
                   <Select
@@ -2017,12 +1188,12 @@ function GroupModal({
                     disabled={addableModels.length === 0}
                     aria-label="选择要添加的模型"
                     selectSize="sm"
-                    className="max-w-[260px]"
+                    className="max-w-[280px]"
                   >
                     {addableModels.length === 0 && <option value="">没有可添加的模型</option>}
                     {addableModels.map((model) => (
-                      <option key={model.qualified} value={model.qualified}>
-                        {model.providerName} · {model.id}
+                      <option key={model.target} value={model.target}>
+                        {memberOptionLabel(model)}
                       </option>
                     ))}
                   </Select>
@@ -2041,7 +1212,7 @@ function GroupModal({
 
               {form.members.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line px-4 py-6 text-center text-xs text-ink-3">
-                  请从右上角选择已启用的真实模型并添加；建议至少配置 2 个不同供应商的模型。
+                  请从上方选择模型并添加；建议至少配置 2 个不同供应商的模型。关闭了「对外显示」的模型也可在此选用。
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -2054,10 +1225,10 @@ function GroupModal({
                         selectSize="sm"
                         wrapperClassName="min-w-[200px] flex-1"
                       >
-                        {!models.some((model) => model.qualified === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
+                        {!models.some((model) => model.target === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
                         {models.map((model) => (
-                          <option key={model.qualified} value={model.qualified} disabled={usedModels.has(model.qualified) && model.qualified !== member.model}>
-                            {model.providerName} · {model.id}
+                          <option key={model.target} value={model.target} disabled={usedModels.has(model.target) && model.target !== member.model}>
+                            {memberOptionLabel(model)}
                           </option>
                         ))}
                       </Select>
@@ -2106,7 +1277,7 @@ function GroupModal({
             </div>
 
             <Disclosure title="名称与优先级规则">
-              模型组名称支持中文、字母、数字、单个空格与 <code className="font-mono">. _ - / ( ) [ ] @ +</code>（≤ 80 字符，不含冒号）。可与对外单模型同名（同名时模型组优先），不能与别名重名。成员直接引用已启用的真实模型，无需先发布为对外单模型。
+              模型组名称支持中文、字母、数字、单个空格与 <code className="font-mono">. _ - / ( ) [ ] @ +</code>（≤ 80 字符，不含冒号）。可与单模型同名（同名时模型组优先），不能与别名重名。成员来自已启用的提供商，无需开启「对外显示」。
             </Disclosure>
           </div>
         )}

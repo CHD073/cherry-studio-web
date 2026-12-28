@@ -73,11 +73,18 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [modelSearch, setModelSearch] = useState('')
   const [modelFilter, setModelFilter] = useState<ModelFilter>('all')
   const [busyModel, setBusyModel] = useState<string | null>(null)
+  const [testingModels, setTestingModels] = useState<Record<string, boolean>>({})
+  const [modelTests, setModelTests] = useState<Record<string, TestResult>>({})
   const [bulkBusy, setBulkBusy] = useState(false)
   const [syncingAuto, setSyncingAuto] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [editModel, setEditModel] = useState<ModelConfig | null>(null)
+
+  useEffect(() => {
+    setTestingModels({})
+    setModelTests({})
+  }, [provider.id])
 
   const total = provider.models.length
   const enabledCount = useMemo(() => provider.models.filter((model) => model.enabled).length, [provider.models])
@@ -135,6 +142,32 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       setTestResult({ ok: false, message: errorMessage(error), latencyMs: 0 })
     } finally {
       setTesting(false)
+    }
+  }
+
+  const handleTestModel = async (modelId: string) => {
+    if (testingModels[modelId]) return
+    setTestingModels((prev) => ({ ...prev, [modelId]: true }))
+    try {
+      const result = await api.testProviderModel(provider.id, {
+        modelId,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim()
+      })
+      setModelTests((prev) => ({ ...prev, [modelId]: result }))
+      if (!result.ok) {
+        toast(`模型 ${modelId} 连接失败：${result.message}`, 'error')
+      }
+    } catch (error) {
+      const message = errorMessage(error)
+      setModelTests((prev) => ({ ...prev, [modelId]: { ok: false, message, latencyMs: 0, modelId } }))
+      toast(`模型 ${modelId} 连接失败：${message}`, 'error')
+    } finally {
+      setTestingModels((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
+        return next
+      })
     }
   }
 
@@ -196,9 +229,9 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       const res = await api.bulkModels(provider.id, action)
       onUpdated(res.provider)
       const messages: Record<BulkAction, string> = {
-        'enable-all': '已启用全部模型',
-        'disable-all': '已停用全部模型',
-        'remove-disabled': '已移除停用的模型'
+        'enable-all': '已开启全部模型的对外显示',
+        'disable-all': '已关闭全部模型的对外显示（仍可用于模型组）',
+        'remove-disabled': '已移除未对外显示的模型'
       }
       toast(messages[action])
     } catch (error) {
@@ -294,7 +327,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             { value: 'models', label: '模型管理', icon: <Boxes className="h-3.5 w-3.5" />, count: total },
             { value: 'connection', label: '连接设置', icon: <Settings2 className="h-3.5 w-3.5" />, dot: dirty }
           ]}
-          extra={tab === 'models' ? `${enabledCount} 个已启用` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
+          extra={tab === 'models' ? `${enabledCount} 个对外显示` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
         />
 
         {tab === 'connection' && (
@@ -418,7 +451,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             <SectionTitle
               icon={<Boxes className="h-4 w-4" />}
               title="模型列表"
-              subtitle={`共 ${total} 个模型，${enabledCount} 个已启用。启用的模型会暴露在 API 网关的 /v1/models 中。`}
+              subtitle={`共 ${total} 个模型，${enabledCount} 个对外显示。开启后直接出现在 /v1/models；关闭仅不对外显示（不是停用），仍可用于模型组与连接测试。`}
               actions={
             <>
               <Button variant="secondary" size="sm" icon={<Download className="h-3.5 w-3.5" />} onClick={() => setFetchOpen(true)} disabled={bulkBusy}>
@@ -443,19 +476,19 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                 label="批量"
                 items={[
                   {
-                    label: '启用全部模型',
+                    label: '全部对外显示',
                     icon: <CheckCheck className="h-3.5 w-3.5" />,
                     onClick: () => handleBulk('enable-all'),
                     disabled: total === 0 || disabledCount === 0 || bulkBusy
                   },
                   {
-                    label: '停用全部模型',
+                    label: '全部不对外显示',
                     icon: <CircleSlash className="h-3.5 w-3.5" />,
                     onClick: () => handleBulk('disable-all'),
                     disabled: total === 0 || enabledCount === 0 || bulkBusy
                   },
                   {
-                    label: `移除已停用（${disabledCount}）`,
+                    label: `移除未对外显示（${disabledCount}）`,
                     icon: <Trash2 className="h-3.5 w-3.5" />,
                     onClick: () => handleBulk('remove-disabled'),
                     danger: true,
@@ -485,8 +518,8 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
               onChange={setModelFilter}
               options={[
                 { value: 'all', label: '全部', count: total },
-                { value: 'enabled', label: '已启用', count: enabledCount },
-                { value: 'disabled', label: '已停用', count: disabledCount }
+                { value: 'enabled', label: '对外显示', count: enabledCount },
+                { value: 'disabled', label: '不对外显示', count: disabledCount }
               ]}
             />
           </div>
@@ -498,7 +531,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             className="mt-4"
             icon={<Boxes className="h-5 w-5" />}
             title="还没有模型"
-            description="可以从上游的 /models 接口一键获取模型列表，也可以手动添加模型 ID。未添加模型时该提供商不会向网关暴露任何模型。"
+            description="可以从上游的 /models 接口一键获取模型列表，也可以手动添加模型 ID。未添加模型时该提供商不会向网关提供任何模型。"
           >
             <Button variant="primary" size="sm" icon={<Download className="h-3.5 w-3.5" />} onClick={() => setFetchOpen(true)}>
               从上游获取模型
@@ -525,17 +558,24 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           <ul className="mt-3 divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
             {filteredModels.map((model) => {
               const busy = busyModel === model.id
+              const isTesting = Boolean(testingModels[model.id])
+              const test = modelTests[model.id]
               const metaSummary = modelMetaSummary(model)
               return (
                 <li
                   key={model.id}
-                  className={cn('flex items-start gap-3 px-3.5 py-3 transition-colors hover:bg-surface-2/70', !model.enabled && 'bg-surface-2/50')}
+                  className="flex items-start gap-3 px-3.5 py-3 transition-colors hover:bg-surface-2/70"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className={cn('break-all font-mono text-[13px] font-medium', model.enabled ? 'text-ink' : 'text-ink-2')}>
+                      <span className="break-all font-mono text-[13px] font-medium text-ink">
                         {model.id}
                       </span>
+                      {!model.enabled && (
+                        <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
+                          不对外显示
+                        </Badge>
+                      )}
                       {model.source === 'manual' && <Badge tone="neutral">手动</Badge>}
                       {model.source === 'fetched' && <Badge tone="info">上游获取</Badge>}
                     </div>
@@ -561,6 +601,51 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                   </div>
                   <div className="flex shrink-0 items-center gap-1 pt-0.5">
                     {busy && <Spinner className="mr-0.5 h-3.5 w-3.5" />}
+                    {!isTesting && test && (
+                      test.ok ? (
+                        <span
+                          className="inline-flex items-center rounded-md bg-ok-soft px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-ok"
+                          title={`连接成功 · 耗时 ${formatDuration(test.latencyMs)}`}
+                        >
+                          {formatDuration(test.latencyMs)}
+                        </span>
+                      ) : (
+                        <span
+                          className="inline-flex max-w-[120px] items-center truncate rounded-md bg-err-soft px-1.5 py-0.5 text-[11px] font-medium text-err"
+                          title={test.message}
+                        >
+                          连接失败
+                        </span>
+                      )
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon={
+                        isTesting ? (
+                          <Spinner className="h-3.5 w-3.5 text-brand" />
+                        ) : (
+                          <Zap
+                            className={cn(
+                              'h-3.5 w-3.5',
+                              test ? (test.ok ? 'text-ok' : 'text-err') : 'text-ink-2'
+                            )}
+                          />
+                        )
+                      }
+                      onClick={() => void handleTestModel(model.id)}
+                      disabled={busy || isTesting}
+                      title={
+                        isTesting
+                          ? '正在测试模型连接…'
+                          : test?.ok
+                            ? `上次测试成功（${formatDuration(test.latencyMs)}），点击重测`
+                            : test
+                              ? `上次测试失败：${test.message}（点击重测）`
+                              : '测试模型连接'
+                      }
+                      aria-label={`测试模型 ${model.id} 连接`}
+                    />
                     <Button
                       variant="ghost"
                       size="icon-sm"
@@ -570,12 +655,18 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       title="编辑模型信息"
                       aria-label={`编辑模型 ${model.id}`}
                     />
-                    <Switch
-                      checked={model.enabled}
-                      onChange={(next) => handleToggleModel(model.id, next)}
-                      disabled={busy}
-                      label={`${model.enabled ? '停用' : '启用'}模型 ${model.id}`}
-                    />
+                    <div
+                      className="mx-0.5 flex items-center gap-1.5 rounded-lg border border-line/80 bg-surface-2/70 px-2 py-1"
+                      title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型组）'}
+                    >
+                      <span className="hidden text-[11px] text-ink-3 sm:inline">对外</span>
+                      <Switch
+                        checked={model.enabled}
+                        onChange={(next) => handleToggleModel(model.id, next)}
+                        disabled={busy}
+                        label={`${model.enabled ? '关闭' : '开启'}模型 ${model.id} 对外显示`}
+                      />
+                    </div>
                     <Button
                       variant="danger-ghost"
                       size="icon-sm"
@@ -597,7 +688,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             <span>
               显示 {filteredModels.length} / {total} 个模型
             </span>
-            <span>模型 ID 即调用 API 时的 model 名称</span>
+            <span>点击闪电图标可测试单个模型连通性与响应耗时</span>
           </div>
         )}
 
@@ -1019,7 +1110,7 @@ function AddModelModal({
       title="手动添加模型"
       description={
         <>
-          填写上游服务实际接受的模型 ID。创建后默认启用，可在列表中点击编辑图标填写显示名称、最大输出、思考档位与输入 / 输出能力。
+          填写上游服务实际接受的模型 ID。创建后默认开启对外显示，可在列表中点击编辑图标填写显示名称、最大输出、思考档位与输入 / 输出能力。
         </>
       }
       icon={

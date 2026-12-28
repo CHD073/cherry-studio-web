@@ -83,11 +83,11 @@ async function playgroundChatError(res: Response): Promise<string> {
 
 export function GatewayPage({
   onOpenProviders,
-  onOpenExposedModels,
+  onOpenModelGroups,
   onOpenKeys
 }: {
   onOpenProviders: () => void
-  onOpenExposedModels: () => void
+  onOpenModelGroups: () => void
   onOpenKeys?: () => void
 }) {
   const { toast } = useToast()
@@ -306,7 +306,7 @@ export function GatewayPage({
             toggling={togglingGateway}
             onToggle={handleToggleGateway}
             onOpenProviders={onOpenProviders}
-            onOpenExposedModels={onOpenExposedModels}
+            onOpenModelGroups={onOpenModelGroups}
             onOpenPlayground={() => setTab('playground')}
           />
 
@@ -436,7 +436,7 @@ export function GatewayPage({
               />
             </div>
 
-            <ModelsCard models={gateway.models} onUse={useModelInPlayground} onOpenProviders={onOpenProviders} onOpenExposedModels={onOpenExposedModels} />
+            <ModelsCard models={gateway.models} onUse={useModelInPlayground} onOpenProviders={onOpenProviders} onOpenModelGroups={onOpenModelGroups} />
           </div>
 
           <div className={tab === 'playground' ? '' : 'hidden'}>
@@ -446,7 +446,7 @@ export function GatewayPage({
               onModelChange={setPlaygroundModel}
               gatewayEnabled={gateway.enabled}
               onOpenProviders={onOpenProviders}
-              onOpenExposedModels={onOpenExposedModels}
+              onOpenModelGroups={onOpenModelGroups}
               onFinished={() => void load(true)}
             />
           </div>
@@ -538,7 +538,7 @@ function GatewayOverview({
   toggling,
   onToggle,
   onOpenProviders,
-  onOpenExposedModels,
+  onOpenModelGroups,
   onOpenPlayground
 }: {
   gateway: GatewayState
@@ -546,7 +546,7 @@ function GatewayOverview({
   toggling: boolean
   onToggle: (next: boolean) => void
   onOpenProviders: () => void
-  onOpenExposedModels: () => void
+  onOpenModelGroups: () => void
   onOpenPlayground: () => void
 }) {
   const { stats } = gateway
@@ -635,16 +635,16 @@ function GatewayOverview({
               tone="info"
               actions={
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Button variant="primary" size="xs" onClick={onOpenExposedModels}>
-                    前往对外模型
+                  <Button variant="primary" size="xs" onClick={onOpenProviders}>
+                    前往模型服务
                   </Button>
-                  <Button variant="secondary" size="xs" onClick={onOpenProviders}>
-                    模型服务
+                  <Button variant="secondary" size="xs" onClick={onOpenModelGroups}>
+                    模型组
                   </Button>
                 </div>
               }
             >
-              还没有对外模型，请先在「对外模型」中发布单模型或模型组。
+              当前没有对外显示的模型：请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组。
             </Notice>
           )}
         </div>
@@ -832,12 +832,12 @@ function ModelsCard({
   models,
   onUse,
   onOpenProviders,
-  onOpenExposedModels
+  onOpenModelGroups
 }: {
   models: GatewayModel[]
   onUse: (model: GatewayModel) => void
   onOpenProviders: () => void
-  onOpenExposedModels: () => void
+  onOpenModelGroups: () => void
 }) {
   const [search, setSearch] = useState('')
   const keyword = search.trim().toLowerCase()
@@ -853,7 +853,7 @@ function ModelsCard({
       <SectionTitle
         icon={<Sparkles className="h-4 w-4" />}
         title={`可用模型（${models.length}）`}
-        subtitle="只列出「对外模型」中已发布的单个模型与已启用的模型组；未添加的真实模型不会出现，也无法调用。"
+        subtitle="列出「模型服务」中已开启「对外显示」的单模型，以及「模型组」中已启用的模型组。"
         actions={
           models.length > 0 ? (
             <div className="relative w-full sm:w-64">
@@ -874,14 +874,14 @@ function ModelsCard({
           compact
           className="mt-4"
           icon={<Router className="h-5 w-5" />}
-          title="网关暂时没有对外模型"
-          description="在「对外模型」中添加单个模型或模型组后，它们会出现在这里，也会出现在 /v1/models 的返回结果中。未添加的真实模型默认不对外。"
+          title="网关暂时没有对外显示的模型"
+          description="在「模型服务」中打开任意模型的「对外显示」开关，或在「模型组」中创建模型组后，它们会出现在这里与 /v1/models 中。"
         >
-          <Button variant="primary" size="sm" onClick={onOpenExposedModels}>
-            前往对外模型
+          <Button variant="primary" size="sm" onClick={onOpenProviders}>
+            前往模型服务
           </Button>
-          <Button variant="secondary" size="sm" onClick={onOpenProviders}>
-            模型服务
+          <Button variant="secondary" size="sm" onClick={onOpenModelGroups}>
+            前往模型组
           </Button>
         </EmptyState>
       ) : filtered.length === 0 ? (
@@ -1012,7 +1012,7 @@ function PlaygroundPanel({
   onModelChange,
   gatewayEnabled,
   onOpenProviders,
-  onOpenExposedModels,
+  onOpenModelGroups,
   onFinished
 }: {
   models: GatewayModel[]
@@ -1020,7 +1020,7 @@ function PlaygroundPanel({
   onModelChange: (value: string) => void
   gatewayEnabled: boolean
   onOpenProviders: () => void
-  onOpenExposedModels: () => void
+  onOpenModelGroups: () => void
   onFinished: () => void
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -1407,14 +1407,14 @@ function PlaygroundPanel({
           compact
           className="mt-4"
           icon={<Sparkles className="h-5 w-5" />}
-          title="还没有可以测试的对外模型"
-          description="请先在「对外模型」中添加单个模型或模型组，然后回到这里发送消息；未添加的真实模型默认不对外。"
+          title="还没有可以测试的模型"
+          description="请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组，然后回到这里发送消息。"
         >
-          <Button variant="primary" size="sm" onClick={onOpenExposedModels}>
-            前往对外模型
+          <Button variant="primary" size="sm" onClick={onOpenProviders}>
+            前往模型服务
           </Button>
-          <Button variant="secondary" size="sm" onClick={onOpenProviders}>
-            模型服务
+          <Button variant="secondary" size="sm" onClick={onOpenModelGroups}>
+            前往模型组
           </Button>
         </EmptyState>
       ) : (

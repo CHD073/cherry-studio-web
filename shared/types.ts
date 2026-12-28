@@ -245,6 +245,8 @@ export interface RealModelOption {
   providerColor?: string
   modelId: string
   modelName: string
+  /** Whether this model is toggled ON for standalone public gateway display (`/v1/models`). */
+  publicDisplay?: boolean
   capabilities?: string[]
   contextWindow?: number
   maxOutputTokens?: number
@@ -741,6 +743,8 @@ export interface ModelGroupsState {
   groups: ModelGroupView[]
   activeHealthChecks: number
   minHealthIntervalMs: number
+  /** All models from enabled providers (including hidden-from-public models) selectable as group members. */
+  realModels?: RealModelOption[]
 }
 
 export interface UsageBucket {
@@ -1197,6 +1201,7 @@ export interface TestResult {
   ok: boolean
   message: string
   latencyMs: number
+  modelId?: string
   modelCount?: number
   endpoint?: string
 }

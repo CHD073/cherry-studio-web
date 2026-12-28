@@ -68,8 +68,10 @@ import {
 import {
   fetchProviderModels,
   GatewayError,
+  testModelConnection,
   testProviderConnection
 } from './services/llm'
+import { listRealGatewayModels } from './services/realModels'
 import {
   addKnowledgeDocument,
   buildKnowledgeState,
@@ -488,6 +490,37 @@ app.post('/api/providers/:id/test', async (c) => {
   return c.json(result)
 })
 
+app.post('/api/providers/:id/models/test', async (c) => {
+  const providerId = c.req.param('id')
+  const body = await readJson(c).catch(() => ({}))
+  const modelId = typeof body?.modelId === 'string' ? body.modelId.trim() : ''
+  if (!modelId) throw new GatewayError('缺少 modelId 参数', 400, 'invalid_input')
+  if (providerId === CHERRY_CLOUD_PROVIDER_ID) {
+    const cloud = getState().cherryCloud
+    const session = cloud.credentials?.session
+    if (!session || !cloud.credentials?.device || session.sessionExpiresAt <= Date.now()) {
+      throw new GatewayError('尚未登录 Cherry Cloud，请先登录后再测试模型', 401, 'cherry_cloud_not_signed_in')
+    }
+    const virtualProvider: ProviderConfig = {
+      id: CHERRY_CLOUD_PROVIDER_ID,
+      presetId: 'cherry-cloud',
+      name: 'Cherry Plus',
+      protocol: 'cherry-cloud',
+      baseUrl: session.apiOrigin,
+      apiKey: '',
+      enabled: true,
+      models: cloud.models,
+      createdAt: cloud.lastSyncAt || new Date(0).toISOString(),
+      updatedAt: cloud.lastSyncAt || new Date(0).toISOString()
+    }
+    const result = await testModelConnection(virtualProvider, modelId)
+    return c.json(result)
+  }
+  const provider = requireProvider(providerId)
+  const result = await testModelConnection(withDraftCredentials(provider, body), modelId)
+  return c.json(result)
+})
+
 app.post('/api/providers/:id/fetch-models', async (c) => {
   const provider = requireProvider(c.req.param('id'))
   const body = await readJson(c).catch(() => ({}))
@@ -793,7 +826,7 @@ function buildOverviewState(): OverviewState {
       skills: skills.skills.length,
       aliases: state.governance.aliases.length,
       modelGroups: state.modelGroups.length,
-      exposedModels: state.exposedModels.length,
+      exposedModels: listRealGatewayModels({ onlyPublic: true }).length,
       channels: state.channels.length,
       channelsEnabled: state.channels.filter((channel) => channel.enabled).length,
       miniApps: state.miniApps.apps.length,

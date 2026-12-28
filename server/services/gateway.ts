@@ -2,9 +2,8 @@ import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelAlias, ModelConfig,
 import { modelMetaPayload } from '../modelMeta'
 import { newId, sha256 } from '../security'
 import { addLog, getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
-import { findExposedModelByName, listExposedGatewayModels } from './exposedModels'
 import { resolveModelGroupAdvertisedMeta } from './modelGroups'
-import { resolveRealModel } from './realModels'
+import { listRealGatewayModels, resolveRealModel } from './realModels'
 import {
   callOpenAIJson,
   callOpenAISpeech,
@@ -62,16 +61,15 @@ export function errorBody(error: unknown): { status: number; json: any } {
 }
 
 /**
- * Models exposed to clients: enabled model groups and enabled exposed single models, each under
- * its plain public name (no `group:` entries). Raw real models stay hidden unless published, and
- * an enabled model group shadows an exposed single model with the same name.
+ * Models exposed to clients: publicly displayed models (`provider.enabled && model.enabled`)
+ * plus enabled model groups. An enabled model group shadows a single model with the same plain name.
  */
 export function listGatewayModels(): GatewayModel[] {
   const state = getState()
   const enabledGroups = state.modelGroups.filter((group) => group.enabled)
   const groupNames = new Set(enabledGroups.map((group) => group.name))
   const models: GatewayModel[] = []
-  for (const model of listExposedGatewayModels()) {
+  for (const model of listRealGatewayModels({ onlyPublic: true })) {
     if (groupNames.has(model.id)) continue
     models.push(model)
   }
@@ -100,10 +98,10 @@ export function findAliasForRequest(requested: unknown): ModelAlias | null {
 }
 
 /**
- * Resolve a client-requested model name for non-chat endpoints: alias → exposed single model.
+ * Resolve a client-requested model name for non-chat endpoints and single-model chat:
+ * alias → model group check → publicly displayed single model (`provider.enabled && model.enabled`).
  * Model groups are chat-only: an enabled group (or the legacy `group:<name>` form) returns a
- * clear error here; when a group is disabled a same-name exposed single model takes over.
- * Unexposed real models (including raw `providerId:modelId`) return 404.
+ * clear error here; when a group is disabled a same-name publicly displayed single model takes over.
  */
 export function resolveGatewayModel(requested: unknown, options: { skipAliases?: boolean } = {}): { provider: ProviderConfig; model: ModelConfig } {
   const state = getState()
@@ -138,18 +136,12 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
     )
   }
 
-  const entry = findExposedModelByName(wanted)
-  if (entry) {
-    if (!entry.enabled) throw new GatewayError(`对外模型「${wanted}」已停用`, 404, 'model_not_found')
-    try {
-      return resolveRealModel(entry.target)
-    } catch (error) {
-      throw new GatewayError(`对外模型「${wanted}」指向的模型当前不可用：${error instanceof Error ? error.message : String(error)}`, 404, 'model_not_found')
-    }
+  try {
+    return resolveRealModel(wanted, { requirePublic: true })
+  } catch (error) {
+    if (group) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
+    throw error
   }
-
-  if (group) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
-  throw new GatewayError(`未找到模型 ${wanted}。请确认该名称已发布为对外模型或模型组，或使用 GET /v1/models 查看可用模型。`, 404, 'model_not_found')
 }
 
 export type AuthResult = { ok: true; key: GatewayKeyRecord } | { ok: false; status: number; message: string }
