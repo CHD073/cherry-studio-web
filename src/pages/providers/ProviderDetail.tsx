@@ -569,7 +569,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
               return (
                 <li
                   key={model.id}
-                  className="flex items-start gap-3 px-3.5 py-3 transition-colors hover:bg-surface-2/70"
+                  className="flex flex-col gap-2.5 px-3.5 py-3 transition-colors hover:bg-surface-2/70 sm:flex-row sm:items-start sm:gap-3"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -617,7 +617,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       </div>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                  <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1 border-t border-line/60 pt-2.5 sm:w-auto sm:flex-nowrap sm:border-0 sm:pt-0.5">
                     {busy && <Spinner className="mr-0.5 h-3.5 w-3.5" />}
                     {!isTesting && test && (
                       test.ok ? (
