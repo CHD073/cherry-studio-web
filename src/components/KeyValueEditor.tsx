@@ -41,14 +41,14 @@ export function KeyValueEditor({
     <div className="space-y-2">
       {entries.length === 0 && emptyHint && <p className="text-xs leading-relaxed text-ink-3">{emptyHint}</p>}
       {entries.map((entry, index) => (
-        <div key={index} className="flex items-center gap-2">
+        <div key={index} className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)_auto] items-center gap-2">
           <Input
             inputSize="sm"
             value={entry.key}
             onChange={(event) => update(index, { key: event.target.value })}
             placeholder={keyPlaceholder}
             spellCheck={false}
-            className="w-[38%] font-mono text-xs"
+            className="w-full min-w-0 font-mono text-xs"
           />
           <Input
             inputSize="sm"
@@ -56,7 +56,7 @@ export function KeyValueEditor({
             onChange={(event) => update(index, { value: event.target.value })}
             placeholder={valuePlaceholder}
             spellCheck={false}
-            className="flex-1 font-mono text-xs"
+            className="w-full min-w-0 font-mono text-xs"
           />
           <Button
             variant="ghost"
@@ -65,7 +65,7 @@ export function KeyValueEditor({
             onClick={() => onChange(entries.filter((_, i) => i !== index))}
             aria-label="删除这一项"
             title="删除"
-            className="text-ink-3 hover:bg-err-soft hover:text-err"
+            className="justify-self-end text-ink-3 hover:bg-err-soft hover:text-err"
           />
         </div>
       ))}
