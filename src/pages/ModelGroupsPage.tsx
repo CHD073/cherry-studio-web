@@ -753,7 +753,7 @@ function ConfigTab({ group }: { group: ModelGroupView }) {
         </div>
       </div>
 
-      <div className="grid items-start gap-4 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
         <div className="rounded-xl border border-line bg-surface-2/30 p-3.5">
           <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-ink">
             <Clock className="h-3.5 w-3.5 text-brand" />
@@ -1119,7 +1119,7 @@ function GroupModal({
 
         {modalTab === 'basic' && (
           <div className="space-y-4">
-            <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <Field label="模型组名称（客户端 model ID）" htmlFor="mg-name" required>
                 <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
               </Field>
@@ -1284,7 +1284,7 @@ function GroupModal({
 
         {modalTab === 'resilience' && (
           <div className="space-y-4">
-            <div className="grid gap-3.5 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
               <Field label="单次尝试超时（ms）" htmlFor="mg-timeout" required hint="1000–180000">
                 <Input id="mg-timeout" type="number" min={1000} max={180000} step={500} value={form.timeoutMs} onChange={(event) => patch({ timeoutMs: event.target.value })} className="font-mono" />
               </Field>
@@ -1296,7 +1296,7 @@ function GroupModal({
               </Field>
             </div>
 
-            <div className="grid gap-4 rounded-xl border border-line bg-surface-2/40 p-4 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 rounded-xl border border-line bg-surface-2/40 p-4 lg:grid-cols-2">
               <div>
                 <div className="mb-2 text-xs font-semibold text-ink">可重试错误</div>
                 <div className="flex flex-wrap gap-1.5">
@@ -1316,7 +1316,7 @@ function GroupModal({
               </div>
             </div>
 
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <div className="rounded-xl border border-line bg-surface-2/40 p-4">
                 <div className="mb-3 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">

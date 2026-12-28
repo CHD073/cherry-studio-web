@@ -554,7 +554,7 @@ export function MemoryPage() {
         }
       >
         <div className="space-y-4">
-          <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <Field label="命名空间" htmlFor="mem-modal-ns" hint="默认 default">
               <Input id="mem-modal-ns" value={namespace} onChange={(event) => setNamespace(event.target.value)} placeholder="default" maxLength={60} />
             </Field>

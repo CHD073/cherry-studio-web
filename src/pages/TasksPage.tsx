@@ -282,7 +282,7 @@ export function TasksPage() {
                   </EmptyState>
                 </Card>
               ) : (
-                <div className="grid items-start gap-4 2xl:grid-cols-2">
+                <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
                   {data.tasks.map((task) => (
                     <TaskCard
                       key={task.id}
@@ -603,7 +603,7 @@ function TaskModal({
 
         {modalTab === 'basic' && (
           <div className="space-y-4">
-            <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <Field label="任务名称" htmlFor="task-name" required>
                 <Input id="task-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：每日行业早报" maxLength={80} autoFocus />
               </Field>
@@ -642,7 +642,7 @@ function TaskModal({
               </div>
             </Field>
 
-            <div className="grid gap-3.5 sm:grid-cols-[minmax(0,1fr)_160px]">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-[minmax(0,1fr)_160px]">
               <Field label="系统提示词（可选）" htmlFor="task-system">
                 <Input id="task-system" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} placeholder="例如：你是一名资深行业分析师，简洁输出要点" />
               </Field>
@@ -665,7 +665,7 @@ function TaskModal({
 
         {modalTab === 'webhook' && (
           <div className="space-y-4">
-            <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <Field label="出站推送格式" htmlFor="task-webhook-format">
                 <Select id="task-webhook-format" value={webhookFormat} onChange={(event) => setWebhookFormat(event.target.value as TaskWebhookFormat)}>
                   <option value="json">通用 JSON（task.completed）</option>

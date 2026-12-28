@@ -298,7 +298,7 @@ export function MiniAppsPage() {
               </EmptyState>
             </Card>
           ) : (
-            <div className="grid items-start gap-4 2xl:grid-cols-2">
+            <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
               {apps.map((app) => {
                 const publicUrl = `${origin}/apps/${app.slug}`
                 const accessible = data.enabled && app.enabled
@@ -504,7 +504,7 @@ function MiniAppModal({
       }
     >
       <form id="mini-app-form" onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="名称" htmlFor="app-name" required>
             <Input id="app-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：Prompt 生成器" maxLength={80} autoFocus />
           </Field>

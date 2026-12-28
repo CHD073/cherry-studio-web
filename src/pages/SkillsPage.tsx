@@ -219,7 +219,7 @@ export function SkillsPage() {
                   </EmptyState>
                 </Card>
               ) : (
-                <div className="grid items-start gap-4 2xl:grid-cols-2">
+                <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
                   {filteredSkills.map((skill) => (
                     <Card key={skill.id} padded={false} className="flex flex-col overflow-hidden transition-colors hover:border-line-strong">
                       <div className="flex-1 p-4 sm:p-5">
@@ -388,7 +388,7 @@ function SkillModal({
       }
     >
       <form id="skill-form" onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="名称" htmlFor="skill-name" required>
             <Input id="skill-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：代码评审指南" maxLength={80} autoFocus />
           </Field>

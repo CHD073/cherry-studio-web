@@ -358,7 +358,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                   subtitle="遇到上游超时、限流或 5xx 时自动重试同一模型，耗尽后按顺序回退到备用单模型。"
                 />
                 <div className="mt-4 space-y-4">
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <Field label="单模型最大重试次数" htmlFor="routing-retries" hint="0–5 次，两次尝试之间有短暂退避">
                       <Select id="routing-retries" value={retries} onChange={(event) => setRetries(event.target.value)}>
                         {['0', '1', '2', '3', '4', '5'].map((value) => (

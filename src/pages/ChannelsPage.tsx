@@ -199,7 +199,7 @@ export function ChannelsPage() {
               </EmptyState>
             </Card>
           ) : (
-            <div className="grid items-start gap-4 2xl:grid-cols-2">
+            <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
               {channels.map((channel) => {
                 const isTelegram = channel.type === 'telegram'
                 const busy = togglingId === channel.id
@@ -444,7 +444,7 @@ function ChannelModal({
       }
     >
       <form id="channel-form" onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="频道名称" htmlFor="channel-name" required>
             <Input id="channel-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：客服助手" maxLength={80} autoFocus />
           </Field>
@@ -485,7 +485,7 @@ function ChannelModal({
               <Bot className="h-3.5 w-3.5 text-info" />
               Telegram Bot 配置
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field
                 label={editing?.type === 'telegram' && editing.telegram?.botToken ? 'Bot Token（留空不变）' : 'Bot Token'}
                 htmlFor="channel-bot-token"
@@ -577,7 +577,7 @@ function TestChannelModal({ channel, onClose }: { channel: ChannelRecord | null;
       }
     >
       <form id="channel-test-form" onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3.5 sm:grid-cols-[minmax(0,1fr)_160px]">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-[minmax(0,1fr)_160px]">
           <Field label="消息内容" htmlFor="channel-test-text" required>
             <Input id="channel-test-text" value={text} onChange={(event) => setText(event.target.value)} placeholder="输入要发送的消息" maxLength={8000} />
           </Field>

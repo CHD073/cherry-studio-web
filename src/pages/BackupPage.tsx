@@ -286,7 +286,7 @@ export function BackupPage() {
         <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : backup ? (
         <div className="space-y-5">
-          <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,0.56fr)_minmax(0,0.44fr)]">
+          <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,0.56fr)_minmax(0,0.44fr)]">
             {/* WebDAV sync */}
             <Card>
               <SectionTitle
@@ -311,7 +311,7 @@ export function BackupPage() {
                     spellCheck={false}
                   />
                 </Field>
-                <div className="grid gap-3.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <Field label="用户名（可选）" htmlFor="backup-username">
                     <Input id="backup-username" value={username} onChange={(event) => setUsername(event.target.value)} placeholder="WebDAV 用户名" autoComplete="off" />
                   </Field>
@@ -414,7 +414,7 @@ export function BackupPage() {
           </div>
 
           <Disclosure title="查看备份快照包含的 7 类内容清单">
-            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {BACKUP_MANIFEST.map(([title, detail]) => (
                 <div key={title} className="rounded-lg border border-line bg-surface px-3 py-2.5">
                   <div className="text-xs font-semibold text-ink">{title}</div>

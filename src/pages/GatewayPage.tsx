@@ -1751,7 +1751,7 @@ function PlaygroundPanel({
                     </div>
                     <div className="overflow-x-auto pb-1">
                       <div
-                        className="grid gap-3"
+                        className="grid grid-cols-1 gap-3"
                         style={{ gridTemplateColumns: `repeat(${round.models.length}, minmax(250px, 1fr))` }}
                       >
                         {round.models.map((qualified) => (

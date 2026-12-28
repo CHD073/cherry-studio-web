@@ -1012,14 +1012,36 @@ export function Tabs<T extends string>({
   extra?: ReactNode
   className?: string
 }) {
+  const listRef = useRef<HTMLDivElement>(null)
+  const activeRef = useRef<HTMLButtonElement>(null)
+  const optionKey = options.map((option) => option.value).join('|')
+  // Keep the active tab visible inside the horizontally scrollable tab strip without moving the page.
+  useEffect(() => {
+    const list = listRef.current
+    const active = activeRef.current
+    if (!list || !active || list.scrollWidth <= list.clientWidth) return
+    const listRect = list.getBoundingClientRect()
+    const activeRect = active.getBoundingClientRect()
+    const deltaLeft = activeRect.left - listRect.left
+    if (deltaLeft < 0) {
+      list.scrollTo({ left: Math.max(0, list.scrollLeft + deltaLeft - 12), behavior: 'smooth' })
+    } else if (deltaLeft + activeRect.width > list.clientWidth) {
+      list.scrollTo({ left: list.scrollLeft + deltaLeft + activeRect.width - list.clientWidth + 12, behavior: 'smooth' })
+    }
+  }, [value, optionKey])
   return (
-    <div className={cn('flex flex-wrap items-center justify-between gap-2 border-b border-line', className)}>
-      <div className="no-scrollbar -mb-px flex w-full min-w-0 flex-wrap items-center gap-x-1 sm:w-auto sm:flex-nowrap sm:overflow-x-auto" role="tablist">
+    <div className={cn('flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line', className)}>
+      <div
+        ref={listRef}
+        className="no-scrollbar -mb-px flex w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain touch-pan-x sm:w-auto"
+        role="tablist"
+      >
         {options.map((option) => {
           const active = option.value === value
           return (
             <button
               key={option.value}
+              ref={active ? activeRef : undefined}
               type="button"
               role="tab"
               aria-selected={active}

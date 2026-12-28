@@ -182,8 +182,8 @@ export function OverviewPage({ onNavigate }: { onNavigate: (route: Route) => voi
           </Card>
 
           {/* Compact Security & Governance shortcuts (replacing inline quota forms & audit dump) */}
-          <div className="grid items-start gap-5 xl:grid-cols-2">
-            <Card>
+          <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
+            <Card className="min-w-0">
               <SectionTitle
                 icon={<KeyRound className="h-4 w-4" />}
                 title="密钥与配额概览"
@@ -196,22 +196,22 @@ export function OverviewPage({ onNavigate }: { onNavigate: (route: Route) => voi
                 }
               />
               <div className="mt-4 grid grid-cols-3 gap-2.5">
-                <div className="rounded-xl border border-line bg-surface-2/60 px-3.5 py-3">
+                <div className="min-w-0 rounded-xl border border-line bg-surface-2/60 px-2.5 py-3 sm:px-3.5">
                   <div className="text-xs text-ink-3">密钥总数</div>
                   <div className="mt-1 text-lg font-semibold text-ink tabular-nums">{formatNumber(keys.length)}</div>
                 </div>
-                <div className="rounded-xl border border-line bg-surface-2/60 px-3.5 py-3">
+                <div className="min-w-0 rounded-xl border border-line bg-surface-2/60 px-2.5 py-3 sm:px-3.5">
                   <div className="text-xs text-ink-3">启用中</div>
                   <div className="mt-1 text-lg font-semibold text-ok tabular-nums">{formatNumber(enabledKeys)}</div>
                 </div>
-                <div className="rounded-xl border border-line bg-surface-2/60 px-3.5 py-3">
+                <div className="min-w-0 rounded-xl border border-line bg-surface-2/60 px-2.5 py-3 sm:px-3.5">
                   <div className="text-xs text-ink-3">已设配额</div>
                   <div className="mt-1 text-lg font-semibold text-brand tabular-nums">{formatNumber(quotaKeys)}</div>
                 </div>
               </div>
             </Card>
 
-            <Card>
+            <Card className="min-w-0">
               <SectionTitle
                 icon={<FileClock className="h-4 w-4" />}
                 title="最近管理审计"

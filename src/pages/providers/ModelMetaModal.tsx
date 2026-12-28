@@ -512,7 +512,7 @@ export function ModelMetaModal({ providerId, model, parentProvider, isCloud = fa
 
           {tab === 'general' && (
             <div className="space-y-4">
-              <div className="grid gap-3.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                 <Field label="显示名称" htmlFor="mm-name" className="sm:col-span-2">
                   <Input id="mm-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={model.id} maxLength={200} />
                 </Field>
@@ -598,7 +598,7 @@ export function ModelMetaModal({ providerId, model, parentProvider, isCloud = fa
                       onToggle={toggleEffort}
                     />
                   </Field>
-                  <div className="grid gap-3.5 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
                     <Field label="默认档位" htmlFor="mm-default-effort">
                       <Select
                         id="mm-default-effort"
@@ -695,7 +695,7 @@ export function ModelMetaModal({ providerId, model, parentProvider, isCloud = fa
                     </div>
                   </div>
 
-                  <div className="grid gap-3.5 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                     <Field label="名称" htmlFor="mm-override-name" hint="仅用于标识；留空继承父提供商名称">
                       <Input
                         id="mm-override-name"

@@ -804,7 +804,7 @@ function KeyConfigDrawer({
                 <div className="text-[13px] font-semibold text-ink">/v1 请求与 Token 配额</div>
                 <p className="text-xs leading-relaxed text-ink-3">留空或填 0 表示不限制，超限后调用 /v1/* 返回 429。</p>
 
-                <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field label="每日请求上限" htmlFor="drawer-key-daily">
                     <Input
                       id="drawer-key-daily"

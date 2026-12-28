@@ -413,7 +413,7 @@ export function KnowledgePage() {
           />
 
           {tab === 'manage' && (
-            <div className="grid items-start gap-5 xl:grid-cols-[300px_minmax(0,1fr)]">
+            <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[300px_minmax(0,1fr)]">
               {/* Left list: Knowledge bases */}
               <Card padded={false} className="overflow-hidden">
                 <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3.5">
@@ -773,7 +773,7 @@ export function KnowledgePage() {
             </div>
           </div>
 
-          <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <Field label="标题" htmlFor="kb-doc-title">
               <Input id="kb-doc-title" value={docTitle} onChange={(event) => setDocTitle(event.target.value)} placeholder="默认取文件名或未命名文档" maxLength={200} />
             </Field>

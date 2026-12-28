@@ -264,7 +264,7 @@ export function PromptsPage() {
                   </EmptyState>
                 </Card>
               ) : (
-                <div className="grid items-start gap-4 2xl:grid-cols-2">
+                <div className="grid grid-cols-1 items-start gap-4 2xl:grid-cols-2">
                   {filteredPrompts.map((prompt) => (
                     <Card key={prompt.id} padded={false} className="flex flex-col overflow-hidden transition-colors hover:border-line-strong">
                       <div className="flex-1 p-4 sm:p-5">
@@ -445,7 +445,7 @@ function PromptModal({
       }
     >
       <form id="prompt-form" onSubmit={submit} className="space-y-4">
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="名称" htmlFor="prompt-name" required>
             <Input id="prompt-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：周报助手" maxLength={80} autoFocus />
           </Field>

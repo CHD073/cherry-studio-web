@@ -540,7 +540,7 @@ export function CherryCloudCard({
                       </button>
                     )}
                   </div>
-                  <div className="grid gap-2.5 lg:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
                     {status.models.map((model) => {
                       const summary = modelMetaSummary(model)
                       const manualCount = model.manualFields?.length || 0
@@ -796,7 +796,7 @@ function QuotaSection({
             : '当前账号没有可展示的额度池（免费独立模型的每日次数池不在账号额度接口中）。点击「刷新额度」可重新获取。'}
         </div>
       ) : (
-        <div className="grid items-start gap-3 lg:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-2">
           {windows.map(({ pool, win }, index) => {
             const percent = quotaRemainingPercent(win)
             const barColor = percent <= 10 ? 'bg-err' : percent <= 25 ? 'bg-warn' : 'bg-ok'
