@@ -1805,7 +1805,8 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   const slug2 = stateAfterList.json?.servers?.find((s) => s.id === s2.id)?.slug
   const BUILTIN_WEB = ['web_search', 'web_fetch']
   const BUILTIN_MEMORY = ['memory_add', 'memory_search', 'memory_list', 'memory_delete']
-  const BUILTIN = [...BUILTIN_WEB, ...BUILTIN_MEMORY]
+  const BUILTIN_MINI_APPS = ['mini_app_list', 'mini_app_get', 'mini_app_create', 'mini_app_update', 'mini_app_delete']
+  const BUILTIN = [...BUILTIN_WEB, ...BUILTIN_MEMORY, ...BUILTIN_MINI_APPS]
   const serverToolNames = tools.filter((t) => !BUILTIN.includes(t.name)).map((t) => t.name)
   check(
     'tools/list 自动连接服务器并返回带前缀的工具名 + 内置联网 / 记忆工具',
@@ -1817,8 +1818,8 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
     JSON.stringify({ slug1, slug2, names: tools.map((t) => t.name) })
   )
   check(
-    '聚合 2 台服务器的 8 个工具 + 6 个内置工具（共 14 个），描述带服务器名前缀',
-    tools.length === 14 &&
+    '聚合 2 台服务器的 8 个工具 + 11 个内置工具（共 19 个），描述带服务器名前缀',
+    tools.length === 19 &&
       serverToolNames.filter((n) => n.startsWith(`${slug1}__`)).length === 4 &&
       serverToolNames.filter((n) => n.startsWith(`${slug2}__`)).length === 4 &&
       tools.find((t) => t.name === `${slug1}__echo`)?.description?.includes('[Smoke Gateway A'),
@@ -1826,12 +1827,13 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   )
   check(
     'GET /api/mcp/gateway 统计已暴露的工具（含内置）/ 资源 / Prompt 数量',
-    stateAfterList.json?.stats?.totalTools === 14 &&
+    stateAfterList.json?.stats?.totalTools === 19 &&
       stateAfterList.json?.stats?.totalResources === 4 &&
       stateAfterList.json?.stats?.totalPrompts === 4 &&
       stateAfterList.json?.builtinTools?.includes('web_search') &&
       stateAfterList.json?.builtinTools?.includes('web_fetch') &&
       stateAfterList.json?.builtinTools?.includes('memory_add') &&
+      stateAfterList.json?.builtinTools?.includes('mini_app_create') &&
       stateAfterList.json?.servers?.find((s) => s.id === s1.id)?.status === 'connected',
     JSON.stringify({ stats: stateAfterList.json?.stats, builtinTools: stateAfterList.json?.builtinTools })
   )
@@ -2095,7 +2097,7 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   check(
     '按服务器授权后只暴露所选服务器的工具（内置联网 / 记忆工具仍可用）',
     restrict.status === 200 &&
-      restrictedNames.length === 10 &&
+      restrictedNames.length === 15 &&
       restrictedServerNames.length === 4 &&
       restrictedServerNames.every((n) => n.startsWith(`${slug2}__`)) &&
       BUILTIN.every((name) => restrictedNames.includes(name)),
@@ -2126,7 +2128,7 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   const disabledServerNames = disabledNames.filter((n) => !BUILTIN.includes(n))
   check(
     '停用的 MCP 服务器不再暴露给网关（内置联网 / 记忆工具不受影响）',
-    disabledNames.length === 10 && disabledServerNames.length === 4 && disabledServerNames.every((n) => n.startsWith(`${slug2}__`)) && BUILTIN.every((name) => disabledNames.includes(name)),
+    disabledNames.length === 15 && disabledServerNames.length === 4 && disabledServerNames.every((n) => n.startsWith(`${slug2}__`)) && BUILTIN.every((name) => disabledNames.includes(name)),
     JSON.stringify(disabledNames)
   )
   await api('PATCH', `/api/mcp/servers/${s1.id}`, { enabled: true, name: `Smoke Gateway A ${SUFFIX}` })
@@ -2134,7 +2136,7 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
   const reenabledNames = (reenabled.json?.result?.tools || []).map((t) => t.name)
   check(
     '重新启用后网关自动重连并恢复全部服务器工具',
-    reenabledNames.length === 14 && reenabledNames.filter((n) => n.startsWith(`${slug1}__`)).length === 4 && reenabledNames.filter((n) => n.startsWith(`${slug2}__`)).length === 4,
+    reenabledNames.length === 19 && reenabledNames.filter((n) => n.startsWith(`${slug1}__`)).length === 4 && reenabledNames.filter((n) => n.startsWith(`${slug2}__`)).length === 4,
     JSON.stringify(reenabledNames)
   )
 
@@ -2147,18 +2149,19 @@ async function testMcpGateway(mainKey, mainKeyInfo, mockUrl) {
     '停用内置联网工具后不再暴露或调用 web_search / web_fetch（记忆工具仍可用）',
     webOff.status === 200 &&
       webOff.json?.enabled === false &&
-      namesNoWeb.length === 12 &&
+      namesNoWeb.length === 17 &&
       !namesNoWeb.some((n) => BUILTIN_WEB.includes(n)) &&
       BUILTIN_MEMORY.every((name) => namesNoWeb.includes(name)) &&
-      stateNoWeb.json?.stats?.totalTools === 12 &&
-      stateNoWeb.json?.builtinTools?.length === 4 &&
+      BUILTIN_MINI_APPS.every((name) => namesNoWeb.includes(name)) &&
+      stateNoWeb.json?.stats?.totalTools === 17 &&
+      stateNoWeb.json?.builtinTools?.length === 9 &&
       callWebOff.json?.result?.isError === true &&
       /未找到工具/.test(callWebOff.json?.result?.content?.[0]?.text || ''),
     JSON.stringify({ names: namesNoWeb, stats: stateNoWeb.json?.stats, call: callWebOff.json?.result?.content?.[0]?.text }).slice(0, 420)
   )
   await api('PATCH', '/api/web-tools', { enabled: true })
   const toolsWebBack = await mcpRequest(gwKey, 'tools/list')
-  check('重新启用内置联网工具后恢复 web_search / web_fetch', (toolsWebBack.json?.result?.tools || []).length === 14)
+  check('重新启用内置联网工具后恢复 web_search / web_fetch', (toolsWebBack.json?.result?.tools || []).length === 19)
 
   const gwOff = await api('PATCH', '/api/mcp/gateway', { enabled: false })
   const offReq = await mcpRequest(gwKey, 'tools/list')
@@ -4151,7 +4154,7 @@ async function testChannels(mockUrl) {
   )
 }
 
-async function testMiniApps() {
+async function testMiniApps(key) {
   section('Mini Apps（沙箱托管）')
   const st0 = await api('GET', '/api/apps')
   check('GET /api/apps 初始为空且默认启用', st0.status === 200 && st0.json?.enabled === true && st0.json?.apps?.length === 0, JSON.stringify(st0.json).slice(0, 160))
@@ -4190,6 +4193,161 @@ async function testMiniApps() {
   check('不存在的 Mini App 返回 404', unknown.status === 404)
   const noAdmin = await api('POST', '/api/apps', { name: 'x', html: '<html></html>' }, {}, { noAdmin: true })
   check('未带管理员令牌创建 Mini App 返回 401', noAdmin.status === 401 && noAdmin.json?.error === 'admin_auth_required')
+
+  // ---- Mini Apps 通过 MCP 管理（AI 生成 / 读取 / 修改 / 删除） ----
+  section('Mini Apps · MCP 管理工具')
+  const miniNames = ['mini_app_list', 'mini_app_get', 'mini_app_create', 'mini_app_update', 'mini_app_delete']
+  const mcpList = await mcpRequest(key, 'tools/list')
+  const mcpToolNames = (mcpList.json?.result?.tools || []).map((t) => t.name)
+  check(
+    'Mini Apps 启用时 MCP 聚合网关暴露 mini_app_* 工具',
+    mcpList.status === 200 && miniNames.every((name) => mcpToolNames.includes(name)),
+    JSON.stringify(mcpToolNames).slice(0, 360)
+  )
+
+  const mcpCreateName = `MCP 生成应用 ${SUFFIX}`
+  const mcpHtml1 = '<!doctype html><html><head><meta charset="utf-8"><title>MCP App</title></head><body><h1>MCP Mini App v1</h1></body></html>'
+  const mcpCreate = await mcpRequest(key, 'tools/call', { name: 'mini_app_create', arguments: { name: mcpCreateName, description: '由 AI 通过 MCP 创建', html: mcpHtml1 } })
+  const createdApp = mcpCreate.json?.result?.structuredContent?.app
+  check(
+    'mini_app_create 通过 MCP 创建 Mini App 并返回 id / slug / 公开地址',
+    mcpCreate.status === 200 &&
+      !mcpCreate.json?.result?.isError &&
+      /^app_/.test(createdApp?.id || '') &&
+      createdApp?.slug === `mcp-${SUFFIX}` &&
+      String(createdApp?.publicUrl || '').endsWith(`/apps/${createdApp?.slug}`) &&
+      createdApp?.htmlChars === mcpHtml1.length &&
+      mcpCreate.json?.result?.content?.[0]?.text?.includes('已创建 Mini App'),
+    JSON.stringify(mcpCreate.json?.result).slice(0, 480)
+  )
+  const mcpPublic1 = await api('GET', `/apps/${createdApp.slug}`)
+  check(
+    'MCP 创建的 Mini App 可公开访问并带 CSP 沙箱',
+    mcpPublic1.status === 200 && mcpPublic1.text.includes('MCP Mini App v1') && /sandbox/.test(mcpPublic1.headers.get('content-security-policy') || '') && !/allow-same-origin/.test(mcpPublic1.headers.get('content-security-policy') || ''),
+    JSON.stringify({ status: mcpPublic1.status }).slice(0, 160)
+  )
+
+  const mcpListApps = await mcpRequest(key, 'tools/call', { name: 'mini_app_list', arguments: {} })
+  const listedApps = mcpListApps.json?.result?.structuredContent?.apps || []
+  check(
+    'mini_app_list 返回应用元数据（不含 HTML 正文）',
+    mcpListApps.status === 200 &&
+      !mcpListApps.json?.result?.isError &&
+      listedApps.some((a) => a.id === createdApp.id && a.slug === createdApp.slug && a.htmlChars === mcpHtml1.length) &&
+      listedApps.every((a) => !('html' in a)),
+    JSON.stringify(listedApps).slice(0, 420)
+  )
+
+  const mcpGet = await mcpRequest(key, 'tools/call', { name: 'mini_app_get', arguments: { slug: createdApp.slug } })
+  check(
+    'mini_app_get 按 slug 返回完整 HTML',
+    mcpGet.status === 200 &&
+      !mcpGet.json?.result?.isError &&
+      mcpGet.json?.result?.structuredContent?.app?.id === createdApp.id &&
+      mcpGet.json?.result?.structuredContent?.app?.html === mcpHtml1 &&
+      String(mcpGet.json?.result?.content?.[0]?.text || '').includes('MCP Mini App v1'),
+    JSON.stringify(mcpGet.json?.result?.structuredContent).slice(0, 320)
+  )
+
+  const mcpHtml2 = '<!doctype html><html><head><meta charset="utf-8"><title>MCP App v2</title></head><body><h1>MCP Mini App v2</h1></body></html>'
+  const mcpUpdate = await mcpRequest(key, 'tools/call', {
+    name: 'mini_app_update',
+    arguments: { id: createdApp.id, name: `${mcpCreateName} v2`, description: 'AI 更新后的描述', html: mcpHtml2 }
+  })
+  const updatedApp = mcpUpdate.json?.result?.structuredContent?.app
+  check(
+    'mini_app_update 按 id 修改名称 / 描述 / HTML，并在改名后返回新 slug 与公开地址',
+    mcpUpdate.status === 200 &&
+      !mcpUpdate.json?.result?.isError &&
+      updatedApp?.id === createdApp.id &&
+      updatedApp?.name === `${mcpCreateName} v2` &&
+      updatedApp?.description === 'AI 更新后的描述' &&
+      updatedApp?.slug === `mcp-${SUFFIX}-v2` &&
+      updatedApp?.htmlChars === mcpHtml2.length &&
+      mcpUpdate.json?.result?.structuredContent?.slugChanged === true &&
+      String(updatedApp?.publicUrl || '').endsWith(`/apps/${updatedApp?.slug}`),
+    JSON.stringify(mcpUpdate.json?.result).slice(0, 520)
+  )
+  const oldSlugPub = await api('GET', `/apps/${createdApp.slug}`)
+  const newSlugPub = await api('GET', `/apps/${updatedApp.slug}`)
+  check(
+    '改名后旧 slug 失效，新 slug 返回更新后的 HTML',
+    oldSlugPub.status === 404 && newSlugPub.status === 200 && newSlugPub.text.includes('MCP Mini App v2'),
+    JSON.stringify({ old: oldSlugPub.status, updated: newSlugPub.status }).slice(0, 160)
+  )
+
+  const mcpBadUpdate = await mcpRequest(key, 'tools/call', { name: 'mini_app_update', arguments: { id: createdApp.id } })
+  const mcpGetMissing = await mcpRequest(key, 'tools/call', { name: 'mini_app_get', arguments: { slug: 'no-such-mini-app' } })
+  check(
+    'MCP Mini App 工具校验错误返回 isError 与可读提示（无变更字段 / 应用不存在）',
+    mcpBadUpdate.status === 200 &&
+      mcpBadUpdate.json?.result?.isError === true &&
+      /至少提供/.test(mcpBadUpdate.json?.result?.content?.[0]?.text || '') &&
+      mcpGetMissing.status === 200 &&
+      mcpGetMissing.json?.result?.isError === true &&
+      /未找到/.test(mcpGetMissing.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify({ badUpdate: mcpBadUpdate.json?.result?.content?.[0]?.text, missing: mcpGetMissing.json?.result?.content?.[0]?.text }).slice(0, 320)
+  )
+
+  // Per-key mcpTools allowlist: only mini_app_list is visible/callable for the scoped key.
+  const scopedKeyRes = await api('POST', '/api/gateway/keys', { name: `smoke-mini-scope-${SUFFIX}`, mcpAccess: 'all' })
+  const scopedKey = scopedKeyRes.json?.key
+  const scopedKeyInfo = scopedKeyRes.json?.keyInfo
+  if (scopedKeyInfo?.id) {
+    created.keys.push(scopedKeyInfo.id)
+    await api('PATCH', `/api/gateway/keys/${scopedKeyInfo.id}`, { mcpTools: ['mini_app_list'] })
+  }
+  const scopedTools = await mcpRequest(scopedKey, 'tools/list')
+  const scopedNames = (scopedTools.json?.result?.tools || []).map((t) => t.name)
+  const scopedDenied = await mcpRequest(scopedKey, 'tools/call', { name: 'mini_app_create', arguments: { name: 'nope', html: '<html></html>' } })
+  check(
+    '密钥 mcpTools 白名单可只放开 mini_app_list 并拒绝写入工具',
+    scopedTools.status === 200 &&
+      scopedNames.length === 1 &&
+      scopedNames[0] === 'mini_app_list' &&
+      scopedDenied.status === 200 &&
+      scopedDenied.json?.result?.isError === true &&
+      /未被授权/.test(scopedDenied.json?.result?.content?.[0]?.text || ''),
+    JSON.stringify({ scopedNames, denied: scopedDenied.json?.result?.content?.[0]?.text }).slice(0, 320)
+  )
+  if (scopedKeyInfo?.id) {
+    await api('DELETE', `/api/gateway/keys/${scopedKeyInfo.id}`)
+    created.keys = created.keys.filter((id) => id !== scopedKeyInfo.id)
+  }
+
+  // Global switch off hides Mini App MCP tools.
+  await api('PATCH', '/api/apps', { enabled: false })
+  const toolsMiniOff = await mcpRequest(key, 'tools/list')
+  const namesMiniOff = (toolsMiniOff.json?.result?.tools || []).map((t) => t.name)
+  await api('PATCH', '/api/apps', { enabled: true })
+  check(
+    '全局停用 Mini Apps 后不再暴露 mini_app_* MCP 工具',
+    toolsMiniOff.status === 200 && !namesMiniOff.some((name) => name.startsWith('mini_app_')),
+    JSON.stringify(namesMiniOff.filter((n) => n.startsWith('mini_app_'))).slice(0, 200)
+  )
+
+  const mcpDelete = await mcpRequest(key, 'tools/call', { name: 'mini_app_delete', arguments: { slug: updatedApp.slug } })
+  const pubAfterDelete = await api('GET', `/apps/${updatedApp.slug}`)
+  check(
+    'mini_app_delete 删除 Mini App，公开地址随即返回 404',
+    mcpDelete.status === 200 &&
+      !mcpDelete.json?.result?.isError &&
+      mcpDelete.json?.result?.structuredContent?.deleted === true &&
+      mcpDelete.json?.result?.structuredContent?.app?.id === createdApp.id &&
+      pubAfterDelete.status === 404,
+    JSON.stringify(mcpDelete.json?.result).slice(0, 320)
+  )
+
+  const miniLogs = ((await api('GET', '/api/mcp/gateway')).json?.logs || []).filter((log) => log.serverId === 'builtin:mini-apps')
+  check(
+    'Mini Apps MCP 调用写入聚合网关日志（不记录完整 HTML）',
+    miniLogs.some((log) => log.target === 'mini_app_create' && log.status === 'success') &&
+      miniLogs.some((log) => log.target === 'mini_app_update' && log.status === 'success') &&
+      miniLogs.some((log) => log.target === 'mini_app_delete' && log.status === 'success') &&
+      !JSON.stringify(miniLogs).includes('MCP Mini App v1') &&
+      !JSON.stringify(miniLogs).includes('MCP Mini App v2'),
+    JSON.stringify(miniLogs.slice(0, 3)).slice(0, 400)
+  )
 }
 
 async function testNewFeatures(key, mockUrl) {
@@ -6082,7 +6240,7 @@ async function main() {
     await testGovernance(gatewayKeys.key, gatewayKeys.keyInfo, providers.openaiProvider)
     await testPdfExtract(gatewayKeys.key)
     await testChannels(mockUrl)
-    await testMiniApps()
+    await testMiniApps(gatewayKeys.key)
     await testModelGroups(gatewayKeys.key, mockUrl, groupMode)
     await testBackup(mockUrl)
     await testNewFeatures(gatewayKeys.key, mockUrl)

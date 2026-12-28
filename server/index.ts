@@ -1345,7 +1345,7 @@ const mcpGatewayCors = cors({
 app.use('/mcp', mcpGatewayCors)
 app.use('/mcp/*', mcpGatewayCors)
 
-const handleMcpGateway = (c: Context) => handleMcpGatewayRequest(c.req.raw)
+const handleMcpGateway = (c: Context) => handleMcpGatewayRequest(c.req.raw, originOf(c))
 app.all('/mcp', handleMcpGateway)
 app.all('/mcp/', handleMcpGateway)
 

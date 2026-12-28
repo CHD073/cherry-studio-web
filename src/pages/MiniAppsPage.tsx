@@ -282,6 +282,17 @@ export function MiniAppsPage() {
                 <Notice tone="warn">Mini Apps 托管已停用，所有 /apps/&lt;slug&gt; 地址将返回 404。</Notice>
               </div>
             )}
+            {data.enabled && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line px-4 py-2.5 text-xs text-ink-3 sm:px-5">
+                <span>MCP 工具已暴露：</span>
+                {['mini_app_list', 'mini_app_get', 'mini_app_create', 'mini_app_update', 'mini_app_delete'].map((tool) => (
+                  <code key={tool} className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-ink-2">
+                    {tool}
+                  </code>
+                ))}
+                <span className="basis-full sm:basis-auto">AI 可通过 /mcp 调用这些工具生成、读取、修改和删除 Mini Apps；受网关密钥的 MCP 权限与 mcpTools 白名单控制。</span>
+              </div>
+            )}
           </Card>
 
           {apps.length === 0 ? (

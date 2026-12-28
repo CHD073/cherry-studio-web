@@ -40,6 +40,7 @@ import { buildKnowledgeState, knowledgeToolsAvailable, searchKnowledge } from '.
 import { addMemory, deleteMemory, listMemory, memoryToolsAvailable, searchMemory } from './memory'
 import { callMcpTool, connectMcpServer, getMcpPrompt, listMcpServers, readMcpResource, toView } from './mcp'
 import { listExposedLibraryPrompts, promptLibraryAvailable, PROMPTLIB_PREFIX, renderLibraryPrompt } from './promptLibrary'
+import { buildMiniAppsState, createMiniApp, deleteMiniApp, miniAppsToolsAvailable, resolveMiniApp, updateMiniApp } from './miniApps'
 import { findSkill, skillsAvailable } from './skills'
 import { fetchWebPage, runWebSearch } from './webTools'
 
@@ -185,6 +186,74 @@ const BUILTIN_SKILL_TOOLS: Array<{ name: 'skill_list' | 'skill_get'; description
   }
 ]
 
+/** Built-in Mini Apps management tools exposed whenever Mini Apps hosting is enabled. */
+const BUILTIN_MINI_APP_TOOLS: Array<{
+  name: 'mini_app_list' | 'mini_app_get' | 'mini_app_create' | 'mini_app_update' | 'mini_app_delete'
+  description: string
+  inputSchema: Record<string, any>
+}> = [
+  {
+    name: 'mini_app_list',
+    description: '列出当前 Mini Apps（ID、名称、slug、描述、启用状态、公开地址、更新时间与 HTML 字符数），用于选择和编辑已有 Mini App（Cherry Studio Web 内置工具）。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'mini_app_get',
+    description: '按 id 或 slug 获取一个 Mini App 的详情与完整单文件 HTML，用于读取后修改（Cherry Studio Web 内置工具）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Mini App 的 ID（优先使用，改名后仍保持不变）' },
+        slug: { type: 'string', description: 'Mini App 的公开地址 slug（可通过 mini_app_list 获取）' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'mini_app_create',
+    description: '创建新的单文件 HTML Mini App 并托管到 /apps/<slug>，返回 id、slug 与公开地址。HTML 应为一个完整可运行的单文件页面（内联 CSS/JS，无需构建，最多 200000 字符）；如页面需要调用模型网关，请让用户输入网关密钥而不要在 HTML 中硬编码长期密钥（Cherry Studio Web 内置工具）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Mini App 名称（唯一，最多 80 字符）' },
+        description: { type: 'string', description: '可选：应用说明（最多 500 字符）' },
+        html: { type: 'string', description: '完整单文件 HTML 文档内容（最多 200000 字符）' },
+        enabled: { type: 'boolean', description: '是否启用公开访问，默认 true' }
+      },
+      required: ['name', 'html'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'mini_app_update',
+    description: '修改已有 Mini App 的名称、描述、HTML 或启用状态（按 id 或 slug 定位，至少提供一个变更字段）。建议先 mini_app_get 读取当前 HTML，再提交修改后的完整 HTML；修改 name 会重新生成 slug 与公开地址，优先使用 id 定位（Cherry Studio Web 内置工具）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Mini App 的 ID（优先使用）' },
+        slug: { type: 'string', description: 'Mini App 当前的 slug' },
+        name: { type: 'string', description: '新名称（最多 80 字符；改名会重新生成 slug / 公开地址）' },
+        description: { type: 'string', description: '新描述（最多 500 字符，传空字符串清除）' },
+        html: { type: 'string', description: '新的完整单文件 HTML（最多 200000 字符）' },
+        enabled: { type: 'boolean', description: '是否启用公开访问' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'mini_app_delete',
+    description: '按 id 或 slug 删除一个 Mini App（公开地址立即失效，此操作不可撤销）（Cherry Studio Web 内置工具）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Mini App 的 ID（优先使用）' },
+        slug: { type: 'string', description: 'Mini App 的 slug' }
+      },
+      additionalProperties: false
+    }
+  }
+]
+
 /** Names of the built-in tools currently exposed through the gateway. */
 export function builtinGatewayToolNames(): string[] {
   const names: string[] = []
@@ -192,6 +261,7 @@ export function builtinGatewayToolNames(): string[] {
   if (knowledgeToolsAvailable()) names.push(...BUILTIN_KNOWLEDGE_TOOLS.map((tool) => tool.name))
   if (memoryToolsAvailable()) names.push(...BUILTIN_MEMORY_TOOLS.map((tool) => tool.name))
   if (skillsAvailable()) names.push(...BUILTIN_SKILL_TOOLS.map((tool) => tool.name))
+  if (miniAppsToolsAvailable()) names.push(...BUILTIN_MINI_APP_TOOLS.map((tool) => tool.name))
   return names
 }
 
@@ -218,6 +288,7 @@ function builtinToolDefinitions(key: Pick<GatewayKeyRecord, 'mcpTools'>): Array<
   if (knowledgeToolsAvailable()) push(BUILTIN_KNOWLEDGE_TOOLS)
   if (memoryToolsAvailable()) push(BUILTIN_MEMORY_TOOLS)
   if (skillsAvailable()) push(BUILTIN_SKILL_TOOLS)
+  if (miniAppsToolsAvailable()) push(BUILTIN_MINI_APP_TOOLS)
   return tools
 }
 
@@ -521,9 +592,152 @@ function instructionsFor(key: KeyScope): string {
     : ''
   const libraryNote = promptLibraryAvailable() ? `提示词库中的模板以 MCP Prompt 形式暴露，名称以 ${PROMPTLIB_PREFIX} 开头，可通过 prompts/list 与 prompts/get 使用。` : ''
   const skillsNote = skillsAvailable() ? '另提供内置技能工具 skill_list（列出 Skills）与 skill_get（按 ID、名称或 slug 获取完整说明）。' : ''
-  const header = `Cherry Studio Web MCP 聚合网关。工具与 Prompt 的名称格式为「服务器前缀__原名」；资源 URI 以 ${RESOURCE_SCHEME}:// 开头，请原样传给 resources/read。${webNote}${knowledgeNote}${memoryNote}${skillsNote}${libraryNote}`
+  const miniAppsNote = miniAppsToolsAvailable()
+    ? '另提供内置 Mini Apps 管理工具 mini_app_list / mini_app_get / mini_app_create / mini_app_update / mini_app_delete，可用于生成、读取与编辑单文件 HTML Mini Apps。'
+    : ''
+  const header = `Cherry Studio Web MCP 聚合网关。工具与 Prompt 的名称格式为「服务器前缀__原名」；资源 URI 以 ${RESOURCE_SCHEME}:// 开头，请原样传给 resources/read。${webNote}${knowledgeNote}${memoryNote}${skillsNote}${miniAppsNote}${libraryNote}`
   if (connected.length === 0) return `${header}当前没有已连接的 MCP 服务器。`
   return `${header}当前已连接：${connected.join('；')}。`
+}
+
+interface MiniAppSummary {
+  id: string
+  name: string
+  slug: string
+  description: string
+  enabled: boolean
+  publicPath: string
+  publicUrl: string
+  htmlChars: number
+  createdAt: string
+  updatedAt: string
+}
+
+function miniAppSummary(app: { id: string; name: string; slug: string; description?: string; enabled: boolean; html: string; createdAt: string; updatedAt: string }, origin: string): MiniAppSummary {
+  const base = String(origin || process.env.CHERRY_WEB_PUBLIC_URL || '').trim().replace(/\/+$/, '')
+  const publicPath = `/apps/${app.slug}`
+  return {
+    id: app.id,
+    name: app.name,
+    slug: app.slug,
+    description: app.description || '',
+    enabled: app.enabled,
+    publicPath,
+    publicUrl: base ? `${base}${publicPath}` : publicPath,
+    htmlChars: app.html.length,
+    createdAt: app.createdAt,
+    updatedAt: app.updatedAt
+  }
+}
+
+/** Execute a built-in Mini Apps management tool on behalf of the gateway key. */
+async function callBuiltinMiniAppTool(
+  key: GatewayKeyRecord,
+  name: 'mini_app_list' | 'mini_app_get' | 'mini_app_create' | 'mini_app_update' | 'mini_app_delete',
+  args: Record<string, any>,
+  origin: string
+): Promise<any> {
+  const started = Date.now()
+  const logBase = { action: 'tool' as const, serverId: 'builtin:mini-apps', serverName: '内置 Mini Apps', target: name }
+  try {
+    if (name === 'mini_app_list') {
+      const state = buildMiniAppsState()
+      const apps = state.apps.map((app) => miniAppSummary(app, origin))
+      const text =
+        apps.length === 0
+          ? '当前还没有 Mini App，可调用 mini_app_create 创建一个单文件 HTML 小工具。'
+          : `Mini Apps（${apps.length}）：\n${apps
+              .map(
+                (app, index) =>
+                  `${index + 1}. ${app.name}（ID：${app.id}，slug：${app.slug}，${app.enabled ? '已启用' : '已停用'}）${app.description ? ` — ${app.description}` : ''}\n   地址：${app.publicUrl} · HTML ${app.htmlChars} 字符 · 更新于 ${app.updatedAt}`
+              )
+              .join('\n')}`
+      recordLog(key, { ...logBase, status: 'success', durationMs: Date.now() - started, preview: `列出 ${apps.length} 个 Mini App` })
+      return { content: [{ type: 'text', text }], structuredContent: { enabled: state.enabled, total: apps.length, apps } }
+    }
+
+    if (name === 'mini_app_get') {
+      const app = resolveMiniApp({ id: args.id, slug: args.slug })
+      const summary = miniAppSummary(app, origin)
+      recordLog(key, {
+        ...logBase,
+        status: 'success',
+        durationMs: Date.now() - started,
+        preview: `读取 ${app.name}（${app.slug}，${app.html.length} 字符）`
+      })
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Mini App「${app.name}」（ID：${app.id}，slug：${app.slug}，${app.enabled ? '已启用' : '已停用'}）\n公开地址：${summary.publicUrl}${app.description ? `\n描述：${app.description}` : ''}\n\n${app.html}`
+          }
+        ],
+        structuredContent: { app: { ...summary, html: app.html } }
+      }
+    }
+
+    if (name === 'mini_app_create') {
+      if (args.enabled !== undefined && typeof args.enabled !== 'boolean') {
+        throw new GatewayError('enabled 必须是布尔值', 400, 'invalid_input')
+      }
+      const createdState = createMiniApp({
+        name: args.name,
+        description: args.description,
+        html: args.html,
+        ...(args.enabled !== undefined ? { enabled: args.enabled } : {})
+      })
+      const wantedName = typeof args.name === 'string' ? args.name.trim().slice(0, 80) : ''
+      const created = createdState.apps.find((app) => app.name === wantedName)
+      if (!created) throw new GatewayError('Mini App 创建失败：未找到新创建的应用', 500, 'internal_error')
+      const summary = miniAppSummary(created, origin)
+      const text = `已创建 Mini App「${created.name}」（ID：${created.id}，slug：${created.slug}），公开地址：${summary.publicUrl}（${created.html.length} 字符，${created.enabled ? '已启用' : '已停用'}）。`
+      recordLog(key, { ...logBase, status: 'success', durationMs: Date.now() - started, preview: `创建 ${created.name}（${created.slug}，${created.html.length} 字符）` })
+      return { content: [{ type: 'text', text }], structuredContent: { app: summary, total: createdState.apps.length } }
+    }
+
+    if (name === 'mini_app_update') {
+      const app = resolveMiniApp({ id: args.id, slug: args.slug })
+      if (args.enabled !== undefined && typeof args.enabled !== 'boolean') {
+        throw new GatewayError('enabled 必须是布尔值', 400, 'invalid_input')
+      }
+      const patch: Record<string, unknown> = {}
+      if (args.name !== undefined) patch.name = args.name
+      if (args.description !== undefined) patch.description = args.description
+      if (args.html !== undefined) patch.html = args.html
+      if (args.enabled !== undefined) patch.enabled = args.enabled
+      if (Object.keys(patch).length === 0) {
+        throw new GatewayError('至少提供 name、description、html 或 enabled 之一', 400, 'invalid_input')
+      }
+      const previousSlug = app.slug
+      const updatedState = updateMiniApp(app.id, patch)
+      const updated = updatedState.apps.find((item) => item.id === app.id)
+      if (!updated) throw new GatewayError('Mini App 更新失败：未找到更新后的应用', 500, 'internal_error')
+      const summary = miniAppSummary(updated, origin)
+      const slugChanged = previousSlug !== updated.slug
+      const text = `已更新 Mini App「${updated.name}」（ID：${updated.id}，slug：${updated.slug}${slugChanged ? `，原 slug：${previousSlug}` : ''}），公开地址：${summary.publicUrl}（${updated.html.length} 字符，${updated.enabled ? '已启用' : '已停用'}）。`
+      recordLog(key, {
+        ...logBase,
+        status: 'success',
+        durationMs: Date.now() - started,
+        preview: `更新 ${updated.name}（${previousSlug}${slugChanged ? ` → ${updated.slug}` : ''}，${updated.html.length} 字符）`
+      })
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: { app: summary, slugChanged, previousSlug }
+      }
+    }
+
+    const app = resolveMiniApp({ id: args.id, slug: args.slug })
+    const summary = miniAppSummary(app, origin)
+    deleteMiniApp(app.id)
+    const text = `已删除 Mini App「${app.name}」（ID：${app.id}，slug：${app.slug}），原公开地址 ${summary.publicUrl} 已失效。`
+    recordLog(key, { ...logBase, status: 'success', durationMs: Date.now() - started, preview: `删除 ${app.name}（${app.slug}）` })
+    return { content: [{ type: 'text', text }], structuredContent: { deleted: true, app: summary } }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    recordLog(key, { ...logBase, status: 'error', durationMs: Date.now() - started, error: message })
+    return { content: [{ type: 'text', text: `${name} 调用失败：${message}` }], isError: true }
+  }
 }
 
 /**
@@ -767,7 +981,7 @@ async function callBuiltinSkillTool(key: GatewayKeyRecord, name: 'skill_list' | 
   }
 }
 
-function createGatewayServer(key: GatewayKeyRecord): Server {
+function createGatewayServer(key: GatewayKeyRecord, origin = ''): Server {
   const server = new Server(
     { name: GATEWAY_SERVER_NAME, version: GATEWAY_SERVER_VERSION },
     {
@@ -830,6 +1044,17 @@ function createGatewayServer(key: GatewayKeyRecord): Server {
 
     if (skillsAvailable() && (name === 'skill_list' || name === 'skill_get')) {
       return await callBuiltinSkillTool(key, name, args)
+    }
+
+    if (
+      miniAppsToolsAvailable() &&
+      (name === 'mini_app_list' ||
+        name === 'mini_app_get' ||
+        name === 'mini_app_create' ||
+        name === 'mini_app_update' ||
+        name === 'mini_app_delete')
+    ) {
+      return await callBuiltinMiniAppTool(key, name, args, origin)
     }
 
     let ns = buildNamespace(key)
@@ -1058,12 +1283,12 @@ function jsonResponse(payload: unknown, status: number, headers: Record<string, 
 }
 
 /** Entry point for `POST /mcp` (Streamable HTTP, stateless, JSON responses). */
-export async function handleMcpGatewayRequest(request: Request): Promise<Response> {
+export async function handleMcpGatewayRequest(request: Request, origin = ''): Promise<Response> {
   const auth = authenticateMcpGatewayKey(extractToken(request))
   if (!auth.ok) {
     return jsonResponse({ error: auth.code, message: auth.message }, auth.status)
   }
-  const server = createGatewayServer(auth.key)
+  const server = createGatewayServer(auth.key, origin)
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true

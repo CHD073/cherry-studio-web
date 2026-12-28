@@ -109,6 +109,27 @@ export function updateMiniApp(id: string, input: Record<string, unknown>): MiniA
   return buildMiniAppsState()
 }
 
+/** Whether the built-in Mini Apps MCP tools should be exposed (global Mini Apps hosting is enabled). */
+export function miniAppsToolsAvailable(): boolean {
+  return getState().miniApps.enabled
+}
+
+/**
+ * Resolve a stored Mini App by `id` or `slug` (case-insensitive slug). Throws readable
+ * GatewayErrors so both MCP tools and API callers can report consistent failures.
+ */
+export function resolveMiniApp(input: { id?: unknown; slug?: unknown }): MiniAppRecord {
+  const id = typeof input.id === 'string' ? input.id.trim() : ''
+  const slug = typeof input.slug === 'string' ? input.slug.trim().toLowerCase() : ''
+  if (!id && !slug) throw new GatewayError('请提供 Mini App 的 id 或 slug', 400, 'invalid_input')
+  const apps = getState().miniApps.apps
+  const found = id ? apps.find((app) => app.id === id) : apps.find((app) => app.slug.toLowerCase() === slug)
+  if (!found) {
+    throw new GatewayError(id ? `未找到 ID 为「${id}」的 Mini App` : `未找到 slug 为「${slug}」的 Mini App`, 404, 'not_found')
+  }
+  return found
+}
+
 export function deleteMiniApp(id: string): MiniAppsState {
   const state = getState().miniApps
   const before = state.apps.length
