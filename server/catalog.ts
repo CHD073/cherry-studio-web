@@ -200,6 +200,49 @@ export function findCatalogModelMeta(modelId: string): SuggestedModel | null {
   return null
 }
 
+export interface AutoMetadataTarget {
+  id: string
+  name?: string
+  capabilities?: string[]
+  contextWindow?: number
+  maxOutputTokens?: number
+  inputModalities?: string[]
+  outputModalities?: string[]
+  reasoning?: SuggestedModel['reasoning']
+}
+
+/**
+ * Fill missing descriptive metadata from the bundled catalog (best effort, never overwrites
+ * existing fields). Used when adding/fetching models so known models get parameters immediately
+ * without waiting for 「同步全部」. Unknown models (e.g. private/new IDs) are left untouched.
+ */
+export function fillModelAutoMetadata<T extends AutoMetadataTarget>(target: T, options: { fillName?: boolean } = {}): T {
+  const auto = findCatalogModelMeta(target.id)
+  if (!auto) return target
+  if ((!target.capabilities || target.capabilities.length === 0) && auto.capabilities?.length) {
+    target.capabilities = [...auto.capabilities]
+  }
+  if (!positiveInt(target.contextWindow) && positiveInt(auto.contextWindow)) {
+    target.contextWindow = positiveInt(auto.contextWindow)
+  }
+  if (!positiveInt(target.maxOutputTokens) && positiveInt(auto.maxOutputTokens)) {
+    target.maxOutputTokens = positiveInt(auto.maxOutputTokens)
+  }
+  if ((!target.inputModalities || target.inputModalities.length === 0) && auto.inputModalities?.length) {
+    target.inputModalities = [...auto.inputModalities]
+  }
+  if ((!target.outputModalities || target.outputModalities.length === 0) && auto.outputModalities?.length) {
+    target.outputModalities = [...auto.outputModalities]
+  }
+  if (!target.reasoning && auto.reasoning) {
+    target.reasoning = JSON.parse(JSON.stringify(auto.reasoning))
+  }
+  if (options.fillName && (!target.name || target.name === target.id) && auto.name && auto.name !== target.id) {
+    target.name = auto.name
+  }
+  return target
+}
+
 function pickTop(candidates: Array<{ id: string; apiId: string; name: string; rank: number }>, limit: number): Array<{ apiId: string; modelId: string }> {
   const seen = new Set<string>()
   const unique = candidates.filter((item) => {

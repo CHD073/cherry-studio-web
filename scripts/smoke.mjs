@@ -276,6 +276,7 @@ function mockUpstream() {
           { id: 'BAAI/bge-reranker-v2-m3' },
           { id: 'Kwai-Kolors/Kolors' },
           { id: 'FunAudioLLM/SenseVoiceSmall' },
+          { id: 'gemini-3.5-flash-lite' },
           { id: 'plain-chat' }
         ]
       })
@@ -4144,17 +4145,21 @@ async function testNewFeatures(key, mockUrl) {
   const fList = fetched.json?.models || []
   const fFind = (id) => fList.find((m) => m.id === id)
   check(
-    '从上游 /models 拉取无元数据模型时自动推断用途元数据',
+    '从上游 /models 拉取无元数据模型时自动推断用途元数据，并按内置目录补全已知模型参数',
     fetched.status === 200 &&
-      fList.length === 5 &&
+      fList.length === 6 &&
       fFind('BAAI/bge-m3')?.capabilities?.includes('embedding') &&
       fFind('BAAI/bge-m3')?.outputModalities?.includes('vector') &&
       fFind('BAAI/bge-reranker-v2-m3')?.capabilities?.includes('rerank') &&
       fFind('Kwai-Kolors/Kolors')?.outputModalities?.includes('image') &&
       fFind('FunAudioLLM/SenseVoiceSmall')?.inputModalities?.includes('audio') &&
+      fFind('gemini-3.5-flash-lite')?.contextWindow === 1048576 &&
+      fFind('gemini-3.5-flash-lite')?.maxOutputTokens === 65536 &&
+      fFind('gemini-3.5-flash-lite')?.capabilities?.includes('reasoning') &&
+      fFind('gemini-3.5-flash-lite')?.name === 'Gemini 3.5 Flash Lite' &&
       fFind('plain-chat')?.capabilities === undefined &&
       fFind('plain-chat')?.outputModalities === undefined,
-    JSON.stringify(fList.map((m) => [m.id, m.capabilities, m.outputModalities])).slice(0, 600)
+    JSON.stringify(fList.map((m) => [m.id, m.name, m.contextWindow, m.maxOutputTokens, m.capabilities, m.outputModalities])).slice(0, 700)
   )
 
   // --- Knowledge / memory embedding model list filtering ---
@@ -4201,6 +4206,33 @@ async function testNewFeatures(key, mockUrl) {
       memAfter.json?.embeddingModel === wantedEmbedding &&
       memAfter.json?.embeddingModelAvailable === true,
     JSON.stringify({ sel: goodSelect.json?.embeddingModel, avail: goodSelect.json?.embeddingModelAvailable, mem: memAfter.json?.embeddingModel }).slice(0, 300)
+  )
+
+  // Manual add: known models get bundled catalog metadata immediately; unknown IDs stay empty (no fabricated values).
+  const addKnownUnknown = await api('POST', `/api/providers/${pid}/models`, {
+    models: [{ id: 'gemini-3.5-flash-lite' }, { id: 'gemini-helium' }],
+    source: 'manual'
+  })
+  const knownModel = addKnownUnknown.json?.provider?.models?.find((m) => m.id === 'gemini-3.5-flash-lite')
+  const unknownModel = addKnownUnknown.json?.provider?.models?.find((m) => m.id === 'gemini-helium')
+  check(
+    '手动添加模型立即按内置目录补全已知模型参数，未知模型（如 gemini-helium）保持为空',
+    addKnownUnknown.status === 200 &&
+      knownModel?.name === 'Gemini 3.5 Flash Lite' &&
+      knownModel?.contextWindow === 1048576 &&
+      knownModel?.maxOutputTokens === 65536 &&
+      knownModel?.capabilities?.includes('reasoning') &&
+      knownModel?.inputModalities?.includes('text') &&
+      knownModel?.outputModalities?.includes('text') &&
+      Boolean(knownModel?.reasoning) &&
+      unknownModel &&
+      unknownModel.name === 'gemini-helium' &&
+      unknownModel.contextWindow === undefined &&
+      unknownModel.maxOutputTokens === undefined &&
+      unknownModel.capabilities === undefined &&
+      unknownModel.outputModalities === undefined &&
+      unknownModel.reasoning === undefined,
+    JSON.stringify({ known: knownModel, unknown: unknownModel }).slice(0, 620)
   )
 
   // --- Per-model provider override ---

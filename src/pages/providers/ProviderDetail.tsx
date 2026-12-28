@@ -56,6 +56,18 @@ interface ProviderDetailProps {
 type ModelFilter = 'all' | 'enabled' | 'disabled'
 type BulkAction = 'enable-all' | 'disable-all' | 'remove-disabled'
 
+/** True when a model has at least one descriptive parameter (context / output / modality / capability / reasoning). */
+function hasAnyModelMeta(model: ModelConfig): boolean {
+  return Boolean(
+    model.contextWindow ||
+      model.maxOutputTokens ||
+      model.capabilities?.length ||
+      model.inputModalities?.length ||
+      model.outputModalities?.length ||
+      model.reasoning
+  )
+}
+
 export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }: ProviderDetailProps) {
   const { toast } = useToast()
   const [name, setName] = useState(provider.name)
@@ -251,7 +263,16 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
     try {
       const res = await api.syncProviderModelsAuto(provider.id)
       onUpdated(res.provider)
-      toast(res.updated > 0 ? `已同步 ${res.updated} 个模型的自动值` : '没有可同步的模型')
+      const missing = (res.provider?.models || []).filter((model) => !hasAnyModelMeta(model)).length
+      if (res.updated > 0) {
+        toast(
+          missing > 0
+            ? `已同步 ${res.updated} 个模型的自动值；${missing} 个模型未找到参数，请点击编辑手动补充`
+            : `已同步 ${res.updated} 个模型的自动值`
+        )
+      } else {
+        toast('没有可同步的模型')
+      }
     } catch (error) {
       toast(errorMessage(error), 'error')
     } finally {
@@ -566,6 +587,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
               const test = modelTests[model.id]
               const metaSummary = modelMetaSummary(model)
               const kind = classifyModelKind(model)
+              const missingMeta = !hasAnyModelMeta(model)
               return (
                 <li
                   key={model.id}
@@ -579,6 +601,14 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                       {!model.enabled && (
                         <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
                           不对外显示
+                        </Badge>
+                      )}
+                      {missingMeta && (
+                        <Badge
+                          tone="warn"
+                          title="未找到模型参数：内置目录未收录该模型，且上游未返回模型元数据。点击编辑图标可手动补充上下文窗口、最大输出、模态、功能标签与思考档位。"
+                        >
+                          未找到参数
                         </Badge>
                       )}
                       {model.source === 'manual' && <Badge tone="neutral">手动</Badge>}
@@ -736,7 +766,16 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           onClose={() => setFetchOpen(false)}
           onAdded={(next, added) => {
             onUpdated(next)
-            toast(added > 0 ? `已添加 ${added} 个模型` : '没有新增模型')
+            const missing = (next.models || []).filter((model) => !hasAnyModelMeta(model)).length
+            if (added > 0) {
+              toast(
+                missing > 0
+                  ? `已添加 ${added} 个模型；${missing} 个模型未找到参数，可点击编辑手动补充`
+                  : `已添加 ${added} 个模型`
+              )
+            } else {
+              toast('没有新增模型')
+            }
           }}
         />
       )}
@@ -748,7 +787,12 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           onClose={() => setAddOpen(false)}
           onAdded={(next, modelId) => {
             onUpdated(next)
-            toast(`已添加模型 ${modelId}`)
+            const addedModel = (next.models || []).find((model) => model.id === modelId)
+            if (addedModel && !hasAnyModelMeta(addedModel)) {
+              toast(`已添加模型 ${modelId}；未找到模型参数，请点击编辑手动补充`)
+            } else {
+              toast(`已添加模型 ${modelId}`)
+            }
           }}
         />
       )}

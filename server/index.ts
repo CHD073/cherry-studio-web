@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { GatewayState, McpServerInput, ModelConfig, ModelManualField, ModelReasoning, OverviewState, ProviderConfig, ProviderPreset, Protocol } from '../shared/types'
-import { findCatalogModelMeta, getCatalogStats, getPreset, listPresets } from './catalog'
+import { fillModelAutoMetadata, findCatalogModelMeta, getCatalogStats, getPreset, listPresets } from './catalog'
 import {
   applyInferredModelMetadata,
   INPUT_MODALITIES,
@@ -234,9 +234,10 @@ function normalizeModels(input: unknown, source: ModelConfig['source'] = 'manual
     const id = String(item.id ?? '').trim()
     if (!id || seen.has(id) || id.length > 300) continue
     seen.add(id)
+    const rawName = String(item.name ?? '').trim().slice(0, 200)
     const model: ModelConfig = {
       id,
-      name: String(item.name ?? '').trim().slice(0, 200) || id,
+      name: rawName || id,
       enabled: item.enabled !== false,
       source
     }
@@ -254,6 +255,7 @@ function normalizeModels(input: unknown, source: ModelConfig['source'] = 'manual
     if (reasoning) model.reasoning = reasoning
     const providerOverride = sanitizeModelProviderOverride(item.providerOverride)
     if (providerOverride) model.providerOverride = providerOverride
+    fillModelAutoMetadata(model, { fillName: !rawName })
     applyInferredModelMetadata(model)
     models.push(model)
   }
@@ -532,6 +534,10 @@ app.post('/api/providers/:id/fetch-models', async (c) => {
   const provider = requireProvider(c.req.param('id'))
   const body = await readJson(c).catch(() => ({}))
   const result = await fetchProviderModels(withDraftCredentials(provider, body))
+  // Enrich upstream model lists with bundled catalog metadata when the upstream only returns IDs.
+  result.models = result.models.map((model) =>
+    fillModelAutoMetadata(model, { fillName: !model.name || model.name === model.id })
+  )
   return c.json(result)
 })
 
