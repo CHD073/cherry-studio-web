@@ -1,10 +1,12 @@
 import { useRefreshOnRouteActive } from '../hooks/useRefreshOnRouteActive'
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
+  Check,
   ChevronRight,
   CircleAlert,
   Clock,
+  GripVertical,
   Layers,
   Pencil,
   Plus,
@@ -13,6 +15,7 @@ import {
   Settings2,
   ShieldCheck,
   Trash2,
+  X,
   Zap
 } from 'lucide-react'
 import type {
@@ -729,7 +732,7 @@ function ConfigTab({ group }: { group: ModelGroupView }) {
       <div>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-ink">成员模型（{group.members.length}）</h3>
-          <span className="text-[11px] text-ink-3">成员可来自任意已启用供应商（不要求开启对外显示）；按优先级从小到大尝试，同优先级按权重从高到低</span>
+          <span className="text-[11px] text-ink-3">成员可来自任意已启用供应商（不要求开启对外显示）；弹窗中拖动成员调整优先级（1 起自动编号），按优先级从小到大尝试，同优先级按权重从高到低</span>
         </div>
         <div className="overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[560px] border-collapse text-left text-xs">
@@ -904,6 +907,41 @@ const DEFAULT_FORM: GroupFormState = {
   members: []
 }
 
+function renumberMembers(members: MemberDraft[]): MemberDraft[] {
+  let changed = false
+  const next = members.map((member, index) => {
+    const priority = String(index + 1)
+    if (member.priority === priority) return member
+    changed = true
+    return { ...member, priority }
+  })
+  return changed ? next : members
+}
+
+function reorderMembers(members: MemberDraft[], from: number, to: number): MemberDraft[] {
+  if (from === to || from < 0 || to < 0 || from >= members.length || to >= members.length) return members
+  const next = [...members]
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  return renumberMembers(next)
+}
+
+function normalizeMemberOrder(members: MemberDraft[], strategy: ModelGroupStrategy, roundRobinEnabled: boolean): MemberDraft[] {
+  if (strategy === 'round_robin' && roundRobinEnabled) return renumberMembers(members)
+  return renumberMembers(
+    members
+      .map((member, index) => ({ member, index }))
+      .sort((a, b) => {
+        const priorityDiff = (Number(a.member.priority) || 0) - (Number(b.member.priority) || 0)
+        if (priorityDiff !== 0) return priorityDiff
+        const weightDiff = (Number(b.member.weight) || 0) - (Number(a.member.weight) || 0)
+        if (weightDiff !== 0) return weightDiff
+        return a.index - b.index
+      })
+      .map((item) => item.member)
+  )
+}
+
 function formFromGroup(group: ModelGroup): GroupFormState {
   return {
     name: group.name,
@@ -927,13 +965,17 @@ function formFromGroup(group: ModelGroup): GroupFormState {
     hcTimeout: String(group.healthCheck.timeoutMs),
     hcThreshold: String(group.healthCheck.failureThreshold),
     hcPrompt: group.healthCheck.prompt || 'ping',
-    members: group.members.map((member) => ({
-      id: member.id,
-      model: member.model,
-      priority: String(member.priority),
-      weight: String(member.weight),
-      enabled: member.enabled
-    }))
+    members: normalizeMemberOrder(
+      group.members.map((member) => ({
+        id: member.id,
+        model: member.model,
+        priority: String(member.priority),
+        weight: String(member.weight),
+        enabled: member.enabled
+      })),
+      group.strategy,
+      group.roundRobin.enabled
+    )
   }
 }
 
@@ -956,14 +998,25 @@ function GroupModal({
   const [modalTab, setModalTab] = useState<'basic' | 'resilience'>('basic')
   const [form, setForm] = useState<GroupFormState>(DEFAULT_FORM)
   const [pickModel, setPickModel] = useState('')
+  const [modelQuery, setModelQuery] = useState('')
+  const [modelMenuOpen, setModelMenuOpen] = useState(false)
+  const [activeModelIndex, setActiveModelIndex] = useState(0)
+  const [dragState, setDragState] = useState<{ from: number; to: number } | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const modelPickerRef = useRef<HTMLDivElement | null>(null)
+  const memberRowsRef = useRef<HTMLDivElement | null>(null)
+  const dragRef = useRef<{ pointerId: number; from: number; to: number } | null>(null)
 
   useEffect(() => {
     if (!open) return
     setModalTab('basic')
     setForm(editing ? formFromGroup(editing) : { ...DEFAULT_FORM, members: [] })
     setPickModel('')
+    setModelQuery('')
+    setModelMenuOpen(false)
+    setActiveModelIndex(0)
+    setDragState(null)
     setError('')
   }, [open, editing])
 
@@ -972,9 +1025,108 @@ function GroupModal({
 
   useEffect(() => {
     if (!open) return
-    if (pickModel && !usedModels.has(pickModel)) return
+    if (pickModel && !usedModels.has(pickModel) && addableModels.some((model) => model.target === pickModel)) return
     setPickModel(addableModels[0]?.target || '')
   }, [open, pickModel, usedModels, addableModels])
+
+  const selectedModel = useMemo(() => addableModels.find((model) => model.target === pickModel) || null, [addableModels, pickModel])
+  const filteredAddable = useMemo(() => {
+    const tokens = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return addableModels
+    return addableModels.filter((model) => {
+      const haystack = `${memberOptionLabel(model)} ${model.providerName} ${model.modelId} ${model.target}`.toLowerCase()
+      return tokens.every((token) => haystack.includes(token))
+    })
+  }, [addableModels, modelQuery])
+  const activeIndex = filteredAddable.length === 0 ? 0 : Math.min(activeModelIndex, filteredAddable.length - 1)
+  const effectivePick = modelMenuOpen ? filteredAddable[activeIndex] || null : selectedModel
+
+  const openModelPicker = () => {
+    if (addableModels.length === 0 || form.members.length >= 20) return
+    setModelQuery('')
+    setModelMenuOpen(true)
+    const selectedIndex = addableModels.findIndex((model) => model.target === pickModel)
+    setActiveModelIndex(selectedIndex >= 0 ? selectedIndex : 0)
+  }
+
+  const selectPickModel = (target: string) => {
+    setPickModel(target)
+    setModelQuery('')
+    setModelMenuOpen(false)
+  }
+
+  useEffect(() => {
+    if (!modelMenuOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      if (modelPickerRef.current && !modelPickerRef.current.contains(event.target as Node)) {
+        setModelMenuOpen(false)
+        setModelQuery('')
+      }
+    }
+    window.addEventListener('pointerdown', handlePointerDown)
+    return () => window.removeEventListener('pointerdown', handlePointerDown)
+  }, [modelMenuOpen])
+
+  const moveMember = useCallback((from: number, to: number) => {
+    setForm((prev) => ({ ...prev, members: reorderMembers(prev.members, from, to) }))
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    const handlePointerMove = (event: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag || event.pointerId !== drag.pointerId) return
+      const container = memberRowsRef.current
+      if (!container) return
+      const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-member-row]'))
+      if (rows.length === 0) return
+      let target = -1
+      for (let i = 0; i < rows.length; i++) {
+        const rect = rows[i].getBoundingClientRect()
+        if (event.clientY >= rect.top && event.clientY <= rect.bottom) {
+          target = i
+          break
+        }
+      }
+      if (target < 0) {
+        if (event.clientY < rows[0].getBoundingClientRect().top) target = 0
+        else if (event.clientY > rows[rows.length - 1].getBoundingClientRect().bottom) target = rows.length - 1
+      }
+      if (target >= 0 && target !== drag.to) {
+        drag.to = target
+        setDragState({ from: drag.from, to: target })
+      }
+    }
+    const finishDrag = (event: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag || event.pointerId !== drag.pointerId) return
+      dragRef.current = null
+      setDragState(null)
+      if (drag.from !== drag.to) moveMember(drag.from, drag.to)
+    }
+    const cancelDrag = (event: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag || event.pointerId !== drag.pointerId) return
+      dragRef.current = null
+      setDragState(null)
+    }
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', finishDrag)
+    window.addEventListener('pointercancel', cancelDrag)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', finishDrag)
+      window.removeEventListener('pointercancel', cancelDrag)
+      dragRef.current = null
+      setDragState(null)
+    }
+  }, [open, moveMember])
+
+  const focusDragHandle = (index: number) => {
+    requestAnimationFrame(() => {
+      memberRowsRef.current?.querySelector<HTMLButtonElement>(`[data-drag-handle="${index}"]`)?.focus()
+    })
+  }
 
   const patch = (partial: Partial<GroupFormState>) => setForm((prev) => ({ ...prev, ...partial }))
 
@@ -987,11 +1139,11 @@ function GroupModal({
   }
 
   const addMember = () => {
-    const model = pickModel || addableModels[0]?.target
-    if (!model) return
+    const model = effectivePick?.target
+    if (!model || form.members.length >= 20) return
     setForm((prev) => ({
       ...prev,
-      members: [
+      members: renumberMembers([
         ...prev.members,
         {
           model,
@@ -999,8 +1151,12 @@ function GroupModal({
           weight: '1',
           enabled: true
         }
-      ]
+      ])
     }))
+    setPickModel('')
+    setModelQuery('')
+    setModelMenuOpen(false)
+    setActiveModelIndex(0)
   }
 
   const updateMember = (index: number, partial: Partial<MemberDraft>) => {
@@ -1008,7 +1164,7 @@ function GroupModal({
   }
 
   const removeMember = (index: number) => {
-    setForm((prev) => ({ ...prev, members: prev.members.filter((_, i) => i !== index) }))
+    setForm((prev) => ({ ...prev, members: renumberMembers(prev.members.filter((_, i) => i !== index)) }))
   }
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -1052,10 +1208,10 @@ function GroupModal({
           failureThreshold: Number(form.hcThreshold),
           prompt: form.hcPrompt.trim() || 'ping'
         },
-        members: form.members.map((member) => ({
+        members: form.members.map((member, index) => ({
           ...(member.id ? { id: member.id } : {}),
           model: member.model,
-          priority: Number(member.priority),
+          priority: index + 1,
           weight: Number(member.weight),
           enabled: member.enabled
         }))
@@ -1181,37 +1337,122 @@ function GroupModal({
 
             {/* Members */}
             <div className="space-y-3 rounded-xl border border-line bg-surface-2/40 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+              <div className="flex flex-wrap items-start justify-between gap-2.5">
+                <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
                     <ShieldCheck className="h-4 w-4 text-ok" />
                     成员模型（{form.members.length}）
                   </div>
-                  <div className="mt-0.5 text-xs text-ink-3">优先级 1–100（越小越优先）· 权重 1–100 · 最多 20 个成员（含未对外显示模型）</div>
+                  <div className="mt-0.5 text-xs text-ink-3">拖动调整顺序，靠前优先（优先级自动 1–N）· 权重 1–100 · 最多 20 个成员（含未对外显示模型）</div>
                 </div>
-                <div className="flex min-w-0 items-center gap-2">
-                  <Select
-                    value={pickModel}
-                    onChange={(event) => setPickModel(event.target.value)}
-                    disabled={addableModels.length === 0}
-                    aria-label="选择要添加的模型"
-                    selectSize="sm"
-                    className="max-w-[280px]"
-                  >
-                    {addableModels.length === 0 && <option value="">没有可添加的模型</option>}
-                    {addableModels.map((model) => (
-                      <option key={model.target} value={model.target}>
-                        {memberOptionLabel(model)}
-                      </option>
-                    ))}
-                  </Select>
+                <div ref={modelPickerRef} className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+                  <div className="relative min-w-0 flex-1 sm:w-[280px] sm:flex-none">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
+                    <Input
+                      inputSize="sm"
+                      value={modelMenuOpen ? modelQuery : selectedModel ? memberOptionLabel(selectedModel) : ''}
+                      onChange={(event) => {
+                        setModelQuery(event.target.value)
+                        setModelMenuOpen(true)
+                        setActiveModelIndex(0)
+                      }}
+                      onFocus={openModelPicker}
+                      onClick={() => {
+                        if (!modelMenuOpen) openModelPicker()
+                      }}
+                      onBlur={(event) => {
+                        const next = event.relatedTarget as Node | null
+                        if (next && modelPickerRef.current?.contains(next)) return
+                        setModelMenuOpen(false)
+                        setModelQuery('')
+                      }}
+                      onKeyDown={(event) => {
+                        if (addableModels.length === 0 || form.members.length >= 20) return
+                        if (event.key === 'ArrowDown') {
+                          event.preventDefault()
+                          if (!modelMenuOpen) openModelPicker()
+                          else if (filteredAddable.length > 0) setActiveModelIndex((activeIndex + 1) % filteredAddable.length)
+                        } else if (event.key === 'ArrowUp') {
+                          event.preventDefault()
+                          if (!modelMenuOpen) openModelPicker()
+                          else if (filteredAddable.length > 0) setActiveModelIndex((activeIndex - 1 + filteredAddable.length) % filteredAddable.length)
+                        } else if (event.key === 'Enter') {
+                          if (modelMenuOpen && effectivePick) {
+                            event.preventDefault()
+                            selectPickModel(effectivePick.target)
+                          }
+                        } else if (event.key === 'Escape') {
+                          if (modelMenuOpen) {
+                            event.preventDefault()
+                            setModelMenuOpen(false)
+                            setModelQuery('')
+                          }
+                        }
+                      }}
+                      disabled={addableModels.length === 0 || form.members.length >= 20}
+                      placeholder={addableModels.length === 0 ? '没有可添加的模型' : '点击查看全部，输入筛选模型…'}
+                      className="pl-8 pr-7"
+                      role="combobox"
+                      aria-label="筛选并选择要添加的模型"
+                      aria-expanded={modelMenuOpen}
+                      aria-controls="mg-model-picker-list"
+                      aria-autocomplete="list"
+                      aria-activedescendant={modelMenuOpen && filteredAddable.length > 0 ? `mg-model-option-${activeIndex}` : undefined}
+                      autoComplete="off"
+                    />
+                    {modelMenuOpen && modelQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空筛选"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          setModelQuery('')
+                          setActiveModelIndex(0)
+                        }}
+                        className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-ink-3 hover:bg-surface-3 hover:text-ink"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {modelMenuOpen && (
+                      <div
+                        id="mg-model-picker-list"
+                        role="listbox"
+                        className="absolute left-0 right-0 top-full z-30 mt-1 max-h-60 overflow-y-auto rounded-lg border border-line-strong bg-surface p-1 shadow-lg"
+                      >
+                        {filteredAddable.length === 0 ? (
+                          <div className="px-2.5 py-2 text-xs text-ink-3">没有匹配的模型</div>
+                        ) : (
+                          filteredAddable.map((model, optionIndex) => (
+                            <button
+                              key={model.target}
+                              id={`mg-model-option-${optionIndex}`}
+                              type="button"
+                              role="option"
+                              aria-selected={optionIndex === activeIndex}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onMouseEnter={() => setActiveModelIndex(optionIndex)}
+                              onClick={() => selectPickModel(model.target)}
+                              className={cn(
+                                'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors',
+                                optionIndex === activeIndex ? 'bg-brand-soft text-brand' : 'text-ink-2 hover:bg-surface-2'
+                              )}
+                            >
+                              <span className="min-w-0 truncate">{memberOptionLabel(model)}</span>
+                              {model.target === pickModel && <Check className="h-3.5 w-3.5 shrink-0" />}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
                     icon={<Plus className="h-3.5 w-3.5" />}
                     onClick={addMember}
-                    disabled={addableModels.length === 0 || form.members.length >= 20}
+                    disabled={!effectivePick || form.members.length >= 20}
                   >
                     添加成员
                   </Button>
@@ -1223,63 +1464,103 @@ function GroupModal({
                   请从上方选择模型并添加；建议至少配置 2 个不同供应商的模型。关闭了「对外显示」的模型也可在此选用。
                 </div>
               ) : (
-                <div className="space-y-2">
-                  {form.members.map((member, index) => (
-                    <div key={`${member.id || 'new'}-${index}`} className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2.5">
-                      <Select
-                        value={member.model}
-                        onChange={(event) => updateMember(index, { model: event.target.value })}
-                        aria-label={`成员 ${index + 1} 模型`}
-                        selectSize="sm"
-                        wrapperClassName="min-w-[200px] flex-1"
+                <div ref={memberRowsRef} className="space-y-2">
+                  {form.members.map((member, index) => {
+                    const isDragging = dragState?.from === index
+                    const isDragTarget = dragState !== null && dragState.to === index && dragState.from !== index
+                    return (
+                      <div
+                        key={`${member.id || 'new'}-${index}`}
+                        data-member-row
+                        className={cn(
+                          'flex flex-wrap items-center gap-2 rounded-xl border bg-surface px-2.5 py-2.5 transition-[border-color,box-shadow,opacity] sm:px-3',
+                          isDragging
+                            ? 'border-brand/60 opacity-60 shadow-sm'
+                            : isDragTarget
+                              ? 'border-brand ring-2 ring-brand/25'
+                              : 'border-line'
+                        )}
                       >
-                        {!models.some((model) => model.target === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
-                        {models.map((model) => (
-                          <option key={model.target} value={model.target} disabled={usedModels.has(model.target) && model.target !== member.model}>
-                            {memberOptionLabel(model)}
-                          </option>
-                        ))}
-                      </Select>
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11.5px] text-ink-3">优先级</span>
-                        <Input
-                          id={`mg-member-priority-${index}`}
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={member.priority}
-                          onChange={(event) => updateMember(index, { priority: event.target.value })}
-                          inputSize="sm"
-                          className="w-16 font-mono"
-                          aria-label={`成员 ${index + 1} 优先级`}
+                        <button
+                          type="button"
+                          data-drag-handle={index}
+                          disabled={form.members.length <= 1}
+                          aria-label={`拖动调整成员 ${index + 1} 的顺序，或按上下方向键移动`}
+                          title={form.members.length > 1 ? '拖动调整顺序' : '只有一个成员'}
+                          onPointerDown={(event) => {
+                            if (form.members.length <= 1) return
+                            if (event.pointerType === 'mouse' && event.button !== 0) return
+                            event.preventDefault()
+                            event.currentTarget.focus()
+                            dragRef.current = { pointerId: event.pointerId, from: index, to: index }
+                            setDragState({ from: index, to: index })
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'ArrowUp' && index > 0) {
+                              event.preventDefault()
+                              moveMember(index, index - 1)
+                              focusDragHandle(index - 1)
+                            } else if (event.key === 'ArrowDown' && index < form.members.length - 1) {
+                              event.preventDefault()
+                              moveMember(index, index + 1)
+                              focusDragHandle(index + 1)
+                            }
+                          }}
+                          className="flex h-8 w-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-brand active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
+                        >
+                          <GripVertical className="h-4 w-4" />
+                        </button>
+                        <Select
+                          value={member.model}
+                          onChange={(event) => updateMember(index, { model: event.target.value })}
+                          aria-label={`成员 ${index + 1} 模型`}
+                          selectSize="sm"
+                          wrapperClassName="min-w-[200px] flex-1"
+                        >
+                          {!models.some((model) => model.target === member.model) && <option value={member.model}>{member.model}（当前配置）</option>}
+                          {models.map((model) => (
+                            <option key={model.target} value={model.target} disabled={usedModels.has(model.target) && model.target !== member.model}>
+                              {memberOptionLabel(model)}
+                            </option>
+                          ))}
+                        </Select>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11.5px] text-ink-3">优先级</span>
+                          <span
+                            className="inline-flex h-8 min-w-9 items-center justify-center rounded-lg border border-line bg-surface-2 px-2 font-mono text-xs font-semibold text-ink"
+                            aria-label={`成员 ${index + 1} 优先级 ${index + 1}`}
+                            title="拖动左侧手柄调整顺序，优先级自动编号"
+                          >
+                            {index + 1}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11.5px] text-ink-3">权重</span>
+                          <Input
+                            id={`mg-member-weight-${index}`}
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={member.weight}
+                            onChange={(event) => updateMember(index, { weight: event.target.value })}
+                            inputSize="sm"
+                            className="w-16 font-mono"
+                            aria-label={`成员 ${index + 1} 权重`}
+                          />
+                        </div>
+                        <Switch checked={member.enabled} onChange={(next) => updateMember(index, { enabled: next })} label={`启用成员 ${index + 1}`} />
+                        <Button
+                          type="button"
+                          variant="danger-ghost"
+                          size="icon-sm"
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onClick={() => removeMember(index)}
+                          title="移除成员"
+                          aria-label={`移除成员 ${index + 1}`}
                         />
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11.5px] text-ink-3">权重</span>
-                        <Input
-                          id={`mg-member-weight-${index}`}
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={member.weight}
-                          onChange={(event) => updateMember(index, { weight: event.target.value })}
-                          inputSize="sm"
-                          className="w-16 font-mono"
-                          aria-label={`成员 ${index + 1} 权重`}
-                        />
-                      </div>
-                      <Switch checked={member.enabled} onChange={(next) => updateMember(index, { enabled: next })} label={`启用成员 ${index + 1}`} />
-                      <Button
-                        type="button"
-                        variant="danger-ghost"
-                        size="icon-sm"
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                        onClick={() => removeMember(index)}
-                        title="移除成员"
-                        aria-label={`移除成员 ${index + 1}`}
-                      />
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>
