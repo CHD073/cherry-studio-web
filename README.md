@@ -726,7 +726,7 @@ curl http://127.0.0.1:8787/v1/embeddings `
 - `web_fetch` 行为：手动跟踪最多 5 次重定向（每一跳都重新做 SSRF 校验）；超时 20 秒、响应体上限 2 MB；拒绝图片 / 音频 / 视频 / PDF / 压缩包等非文本内容类型；HTML 优先提取 `<article>` / `<main>` 正文（内容足够长时），去除脚本、样式、注释与标签并解码常见 HTML 实体；按 `Content-Type` 的 charset 解码（支持 GBK 等）；正文超过 `max_chars` 时截断并标记 `truncated`
 - `web_fetch` SSRF 防护：默认拒绝 `localhost`、`*.local`、`*.internal`、回环 / 私有 / 链路本地 / CGNAT / 组播等 IPv4 与 IPv6 地址，并解析域名检查所有 A/AAAA 记录，拒绝任何解析到内网地址的域名
 - 搜索服务配置通过管理 API 读写：`GET /api/web-tools`、`PATCH /api/web-tools`（`{ enabled?, search?: { provider?, apiKey?, baseUrl? } }`）、`POST /api/web-tools/test`（可只传草稿 `search` 字段做未保存测试，也可传 `query` 指定测试关键词）；`apiKey` 与其他凭据一样 AES-256-GCM 加密写入 `db.json`
-- Tavily Proxy（MCP）：`provider = "tavily-proxy"`，默认 MCP 地址 `https://tavily.xlan.xyz/mcp`（留空 baseUrl 时使用；baseUrl 仅有域名 / 根路径时自动补 `/mcp`），API Key 填写 Bearer 令牌；调用流程为 `initialize`（记录 `Mcp-Session-Id`）→ `notifications/initialized` → `tools/call tavily-search`（`query`、`max_results`、`search_depth: "basic"`、`include_answer: false`）→ 尽力 `DELETE` 关闭会话；同时支持 `text/event-stream` SSE 与普通 JSON 响应，优先读取 `structuredContent`，回退解析 `content[0].text` JSON；HTTP 401/403/429、JSON-RPC error、工具 `isError` 均返回可读错误。`web_fetch` 仍使用本地 SSRF 防护抓取，不经过该 MCP。Docker 部署且 MCP 服务与网关在同一台主机时，如容器无法通过公网域名回环访问反向代理，可在 `docker-compose.override.yml` 中为该服务添加 `extra_hosts: ["tavily.xlan.xyz:host-gateway"]` 走宿主机网关
+- Tavily Proxy（MCP）：`provider = "tavily-proxy"`，默认 MCP 地址 `https://tavily.xlan.xyz/mcp`（留空 baseUrl 时使用；baseUrl 仅有域名 / 根路径时自动补 `/mcp`），API Key 填写 Bearer 令牌；调用流程为 `initialize`（记录 `Mcp-Session-Id`）→ `notifications/initialized` → `tools/call tavily-search`（`query`、`max_results`、`search_depth: "basic"`、`include_answer: false`）→ 尽力 `DELETE` 关闭会话；同时支持 `text/event-stream` SSE 与普通 JSON 响应，优先读取 `structuredContent`，回退解析 `content[0].text` JSON；HTTP 401/403/429、JSON-RPC error、工具 `isError` 均返回可读错误。`web_fetch` 仍使用本地 SSRF 防护抓取，不经过该 MCP。Docker 部署且 MCP 服务与网关在同一台主机时，容器常无法通过公网域名回环访问反向代理（会得到 `ECONNRESET`），`docker-compose.yml` 已默认将 `tavily.xlan.xyz` 映射到 `host-gateway` 走宿主机网关；自建时若域名不同，请把对应域名加入主 `docker-compose.yml` 的 `extra_hosts`（不要只写在 `docker-compose.override.yml`：部分面板或显式 `-f docker-compose.yml` 重建不会加载 override）
 - 调用会写入聚合网关日志（`serverId: builtin:web`，来源显示为「内置联网工具」），并计入该密钥的 MCP 调用次数；停用内置工具后统计中的「可调用工具」会同步减少
 
 ---
@@ -800,10 +800,10 @@ docker compose up -d --build
 - 容器内固定 `NODE_ENV=production`、`HOST=0.0.0.0`、`PORT=8787`、`CHERRY_WEB_DATA_DIR=/data`；Compose 将端口发布到 `${CSW_BIND}:${CSW_PORT}`，默认 `127.0.0.1:8787`（仅本机），对外开放可设 `CSW_BIND=0.0.0.0`
 - 远程部署时设置 `CHERRY_WEB_PUBLIC_URL=http://你的域名:端口`，让 Cherry Cloud OAuth 回调跳转回可访问的前端地址
 - 放在 HTTPS 反向代理后时，代理转发到容器应保留 `Host` 为公网域名并设置 `X-Forwarded-Proto https`（如 Nginx / OpenResty：`proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme;`）；容器地址属于私有网络，默认被视为受信代理，API 网关的 Base URL 会自动显示为 `https://<域名>/v1`。若代理不在私有 / 回环地址，请通过 `CHERRY_WEB_TRUSTED_PROXIES` 指定其地址
-- `docker-compose.yml` 添加了 `host.docker.internal:host-gateway`，方便容器访问宿主机上的服务（如本地 WebDAV / 代理）；Linux 上由 Docker 自动映射到宿主机网关
+- `docker-compose.yml` 使用 `network_mode: bridge`（默认网桥，网关为 `172.17.0.1`），并添加 `host.docker.internal:host-gateway` 与 `tavily.xlan.xyz:host-gateway`，方便容器访问宿主机上的服务（如本地 WebDAV / 代理）及同机反向代理后的 Tavily Proxy MCP；Linux 上由 Docker 自动映射到宿主机网关，部署后可用 `docker exec cherry-studio-web getent hosts tavily.xlan.xyz` 确认解析到宿主机网关地址
 - MCP 的 `stdio` 模板在容器内只能直接运行镜像里已有的命令（`node` / `npx`）；依赖 `uvx` / Python 的服务器需要自行扩展镜像或改用远程 HTTP / SSE MCP
 - 停止并删除容器（保留 `./data`）：`docker compose down`；连同数据一起清理需手动删除 `./data` 或使用命名卷并 `docker compose down -v`
-- 更新部署推荐使用 `bash scripts/deploy.sh`：构建前记录当前容器使用的镜像 ID，执行 `docker compose build` 与 `docker compose up -d`，等待新容器健康检查通过（默认最长 90 秒，可用 `CSW_HEALTH_TIMEOUT` 调整）后再删除旧镜像 ID；只清理本项目上一个镜像，不影响宿主机上的其它容器与镜像；若新容器不健康则保留旧镜像并退出，便于回滚
+- 更新部署推荐使用 `bash scripts/deploy.sh`：构建前记录当前容器使用的镜像 ID，执行 `docker compose build` 与 `docker compose up -d --force-recreate`（即使镜像 ID 未变也会重建容器，确保 compose / `extra_hosts` 等配置变更生效），等待新容器健康检查通过（默认最长 90 秒，可用 `CSW_HEALTH_TIMEOUT` 调整）后再删除旧镜像 ID；只清理本项目上一个镜像，不影响宿主机上的其它容器与镜像；若新容器不健康则保留旧镜像并退出，便于回滚
 
 ---
 

@@ -22,7 +22,8 @@ echo "[deploy] building..."
 docker compose build
 
 echo "[deploy] starting..."
-docker compose up -d
+# Always recreate so compose / extra_hosts changes take effect even when the image ID is unchanged.
+docker compose up -d --force-recreate
 
 has_health="$(docker inspect -f '{{if .State.Health}}yes{{else}}no{{end}}' "$CONTAINER" 2>/dev/null || echo no)"
 echo "[deploy] waiting for container health..."
