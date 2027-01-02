@@ -130,7 +130,7 @@ export function resolveRealModel(
   if (requirePublic) {
     const hiddenOnEnabledProvider = providers.some((p) => p.enabled && p.models.some((m) => m.id === wanted && !m.enabled))
     if (hiddenOnEnabledProvider) {
-      throw new GatewayError(`模型 ${wanted} 未开启对外显示，请在「模型服务」中开启，或通过「模型组」调用`, 404, 'model_not_found')
+      throw new GatewayError(`模型 ${wanted} 未开启对外显示，请在「模型服务」中开启，或通过「模型路由组」调用`, 404, 'model_not_found')
     }
   }
   const knownOnDisabledProvider = providers.some((p) => !p.enabled && p.models.some((m) => m.id === wanted))

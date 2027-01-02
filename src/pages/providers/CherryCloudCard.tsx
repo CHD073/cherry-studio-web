@@ -531,7 +531,7 @@ export function CherryCloudCard({
                 <div>
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[12px] font-medium text-ink-2">
-                      已授权模型（开启「对外显示」直接出现在 /v1/models；关闭仅隐藏单模型入口，仍可用于模型组与测试）
+                      已授权模型（开启「对外显示」直接出现在 /v1/models；关闭仅隐藏单模型入口，仍可用于模型路由组与测试）
                     </div>
                     {onOpenGateway && (
                       <button type="button" onClick={onOpenGateway} className="inline-flex items-center gap-1 text-[12px] font-medium text-brand hover:underline">
@@ -553,7 +553,7 @@ export function CherryCloudCard({
                             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                               <span className="break-words text-[13px] font-semibold leading-5 text-ink">{model.name}</span>
                               {!model.enabled && (
-                                <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
+                                <Badge tone="neutral" title="仅不对外显示，仍可作为模型路由组成员使用并测试连接">
                                   不对外显示
                                 </Badge>
                               )}
@@ -617,7 +617,7 @@ export function CherryCloudCard({
                               />
                               <div
                                 className="ml-0.5 flex items-center gap-1 rounded-lg border border-line/80 bg-surface px-1.5 py-0.5"
-                                title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型组）'}
+                                title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型路由组）'}
                               >
                                 <span className="hidden text-[10.5px] text-ink-3 sm:inline">对外</span>
                                 <Switch

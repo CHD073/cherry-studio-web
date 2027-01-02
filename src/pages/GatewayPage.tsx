@@ -754,12 +754,12 @@ function GatewayOverview({
                     前往模型服务
                   </Button>
                   <Button variant="secondary" size="xs" onClick={onOpenModelGroups}>
-                    模型组
+                    模型路由组
                   </Button>
                 </div>
               }
             >
-              当前没有对外显示的模型：请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组。
+              当前没有对外显示的模型：请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型路由组」创建模型路由组。
             </Notice>
           )}
         </div>
@@ -996,7 +996,7 @@ function ModelsCard({
       <SectionTitle
         icon={<Sparkles className="h-4 w-4" />}
         title={`可用模型（${models.length}）`}
-        subtitle="列出「模型服务」中已开启「对外显示」的单模型，以及「模型组」中已启用的模型组。"
+        subtitle="列出「模型服务」中已开启「对外显示」的单模型，以及「模型路由组」中已启用的模型路由组。"
         actions={
           models.length > 0 ? (
             <div className="relative w-full sm:w-64">
@@ -1018,13 +1018,13 @@ function ModelsCard({
           className="mt-4"
           icon={<Router className="h-5 w-5" />}
           title="网关暂时没有对外显示的模型"
-          description="在「模型服务」中打开任意模型的「对外显示」开关，或在「模型组」中创建模型组后，它们会出现在这里与 /v1/models 中。"
+          description="在「模型服务」中打开任意模型的「对外显示」开关，或在「模型路由组」中创建模型路由组后，它们会出现在这里与 /v1/models 中。"
         >
           <Button variant="primary" size="sm" onClick={onOpenProviders}>
             前往模型服务
           </Button>
           <Button variant="secondary" size="sm" onClick={onOpenModelGroups}>
-            前往模型组
+            前往模型路由组
           </Button>
         </EmptyState>
       ) : filtered.length === 0 ? (
@@ -1049,7 +1049,7 @@ function ModelsCard({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="break-all font-mono text-xs font-semibold leading-5 text-ink">{model.id}</span>
-                    {model.providerId === 'model-group' && <Badge tone="brand">模型组</Badge>}
+                    {model.providerId === 'model-group' && <Badge tone="brand">模型路由组</Badge>}
                     {isNonChatModel(model) && (
                       <Badge tone="neutral" title={`连接测试会调用 ${MODEL_KIND_ENDPOINTS[classifyModelKind(model)]}`}>
                         {MODEL_KIND_LABELS[classifyModelKind(model)]}
@@ -1581,14 +1581,14 @@ function PlaygroundPanel({
           description={
             hasNonChatModels
               ? '当前对外显示的模型均为非对话模型（向量嵌入、重排序、图像生成或语音）。请到「模型服务」点击闪电按钮测试，或使用对应的 /v1/embeddings、/v1/rerank、/v1/images/generations、/v1/audio/* 接口调用。'
-              : '请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型组」创建模型组，然后回到这里发送消息。'
+              : '请先在「模型服务」中打开模型的「对外显示」开关，或前往「模型路由组」创建模型路由组，然后回到这里发送消息。'
           }
         >
           <Button variant="primary" size="sm" onClick={onOpenProviders}>
             前往模型服务
           </Button>
           <Button variant="secondary" size="sm" onClick={onOpenModelGroups}>
-            前往模型组
+            前往模型路由组
           </Button>
         </EmptyState>
       ) : (
@@ -2084,7 +2084,7 @@ function LogsPanel({ logs, onRequestClear }: { logs: GatewayLog[]; onRequestClea
                         {log.providerName || '—'}
                         {log.protocol ? ` · ${log.protocol}` : ''}
                       </span>
-                      {log.modelGroup && <span className="rounded bg-brand-soft px-1 py-0.5 text-[10px] text-brand">模型组 {log.modelGroup.name}</span>}
+                      {log.modelGroup && <span className="rounded bg-brand-soft px-1 py-0.5 text-[10px] text-brand">模型路由组 {log.modelGroup.name}</span>}
                       {log.modelGroup?.failoverUsed && (
                         <span className="rounded bg-warn-soft px-1 py-0.5 text-[10px] text-warn">故障转移{log.modelGroup.failoverCount > 0 ? ` ×${log.modelGroup.failoverCount}` : ''}</span>
                       )}

@@ -107,7 +107,7 @@ function memberOptionLabel(model: RealModelOption): string {
 }
 
 /**
- * 模型组 page: compose multiple provider models (including models hidden from standalone public
+ * 模型路由组 page: compose multiple provider models (including models hidden from standalone public
  * display) into one high-availability gateway model with priority/weighted/round-robin routing,
  * failover, circuit breaking and optional active health checks.
  */
@@ -220,8 +220,8 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
       toast(
         action === 'toggle'
           ? nextEnabled
-            ? `模型组「${group.name}」已启用`
-            : `模型组「${group.name}」已停用`
+            ? `模型路由组「${group.name}」已启用`
+            : `模型路由组「${group.name}」已停用`
           : action === 'health'
             ? `已完成「${group.name}」的健康检查`
             : `已重置「${group.name}」的熔断与健康状态`
@@ -239,7 +239,7 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
     setDeleting(true)
     try {
       setGroupsState(await api.deleteModelGroup(deleteTarget.id))
-      toast(`已删除模型组「${deleteTarget.name}」`)
+      toast(`已删除模型路由组「${deleteTarget.name}」`)
       setDeleteTarget(null)
     } catch (error) {
       toast(errorMessage(error), 'error')
@@ -264,7 +264,7 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
     <div>
       <PageHeader
         eyebrow="模型与网关"
-        title="模型组"
+        title="模型路由组"
         description="将多个供应商的模型组合为一个高可用网关模型，支持优先级、权重随机、轮询、自动故障转移与熔断；单模型的对外显示开关位于「模型服务」。"
         actions={
           <>
@@ -279,14 +279,14 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
               刷新
             </Button>
             <Button variant="primary" size="sm" icon={<Plus className="h-4 w-4" />} onClick={openAddGroup}>
-              新建模型组
+              新建模型路由组
             </Button>
           </>
         }
       />
 
       {loading && !groupsState ? (
-        <PageState kind="loading" message="正在载入模型组…" />
+        <PageState kind="loading" message="正在载入模型路由组…" />
       ) : !groupsState && loadError ? (
         <PageState kind="error" message={loadError} onRetry={() => void load()} />
       ) : groupsState ? (
@@ -296,18 +296,18 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
               <EmptyState
                 className="border-0 bg-transparent py-0"
                 icon={<Layers className="h-6 w-6" />}
-                title="还没有模型组"
-                description="模型组可将多个供应商的模型聚合成一个对外名称（如 chat-pro），提供自动故障转移、权重分发、熔断保护与主动健康检查。即使成员模型在「模型服务」中关闭了「对外显示」，也依然可以加入模型组。"
+                title="还没有模型路由组"
+                description="模型路由组可将多个供应商的模型聚合成一个对外名称（如 chat-pro），提供自动故障转移、权重分发、熔断保护与主动健康检查。即使成员模型在「模型服务」中关闭了「对外显示」，也依然可以加入模型路由组。"
               >
                 <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openAddGroup}>
-                  新建模型组
+                  新建模型路由组
                 </Button>
               </EmptyState>
             </div>
             <div className="flex items-start gap-2 px-6 py-4 text-xs leading-relaxed text-ink-3 sm:px-10">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                模型组名称直接作为客户端 <code className="font-mono">model</code> 参数；若与已开启「对外显示」的单模型同名，已启用的模型组优先级更高。
+                模型路由组名称直接作为客户端 <code className="font-mono">model</code> 参数；若与已开启「对外显示」的单模型同名，已启用的模型路由组优先级更高。
               </span>
             </div>
           </Card>
@@ -321,7 +321,7 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
               <div className="border-b border-line px-3 pb-3 pt-3.5">
                 <div className="flex items-center justify-between gap-2 px-1">
                   <div className="flex items-center gap-1.5">
-                    <h2 className="text-[13px] font-semibold text-ink">模型组列表</h2>
+                    <h2 className="text-[13px] font-semibold text-ink">模型路由组列表</h2>
                     <Badge tone="neutral">{counts.total}</Badge>
                   </div>
                   <Button
@@ -329,8 +329,8 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
                     size="icon-sm"
                     icon={<Plus className="h-4 w-4" />}
                     onClick={openAddGroup}
-                    title="新建模型组"
-                    aria-label="新建模型组"
+                    title="新建模型路由组"
+                    aria-label="新建模型路由组"
                   />
                 </div>
                 <div className="mt-2.5 grid grid-cols-2 gap-1.5">
@@ -343,9 +343,9 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
                     inputSize="sm"
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
-                    placeholder="搜索模型组名或成员…"
+                    placeholder="搜索模型路由组名或成员…"
                     className="pl-8"
-                    aria-label="搜索模型组"
+                    aria-label="搜索模型路由组"
                   />
                 </div>
               </div>
@@ -353,7 +353,7 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
               <div className="scroll-area flex-1 space-y-1 overflow-y-auto p-2">
                 {filteredGroups.length === 0 ? (
                   <div className="px-3 py-6 text-center text-xs leading-relaxed text-ink-2">
-                    没有符合条件的模型组。
+                    没有符合条件的模型路由组。
                     <button
                       type="button"
                       className="ml-1 font-medium text-brand hover:underline"
@@ -415,7 +415,7 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
               </div>
 
               <div className="border-t border-line bg-surface-2/50 px-3.5 py-2.5 text-[11px] leading-relaxed text-ink-3">
-                模型组名即客户端 <code className="font-mono">model</code> 参数 · 监控每 5 秒自动刷新
+                模型路由组名即客户端 <code className="font-mono">model</code> 参数 · 监控每 5 秒自动刷新
               </div>
             </Card>
 
@@ -464,9 +464,9 @@ export function ModelGroupsPage({ active = true }: { active?: boolean }) {
         }}
         onConfirm={() => void confirmDelete()}
         loading={deleting}
-        title={`删除模型组「${deleteTarget?.name || ''}」？`}
-        message="删除后该模型组名称不再可用，所有成员配置、熔断状态与监控事件会被清除；使用该组名的客户端请求将返回 404（除非存在同名且开启对外显示的单模型）。指向该模型组的别名将失效。此操作不可撤销。"
-        confirmLabel="删除模型组"
+        title={`删除模型路由组「${deleteTarget?.name || ''}」？`}
+        message="删除后该模型路由组名称不再可用，所有成员配置、熔断状态与监控事件会被清除；使用该组名的客户端请求将返回 404（除非存在同名且开启对外显示的单模型）。指向该模型路由组的别名将失效。此操作不可撤销。"
+        confirmLabel="删除模型路由组"
       />
     </div>
   )
@@ -546,7 +546,7 @@ function GroupDetail({
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <div className="mr-1 flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
               <span className="text-[11.5px] font-medium text-ink-2">启用</span>
-              <Switch checked={group.enabled} onChange={onToggle} disabled={busy} label={`启用模型组 ${group.name}`} />
+              <Switch checked={group.enabled} onChange={onToggle} disabled={busy} label={`启用模型路由组 ${group.name}`} />
             </div>
             <Button
               variant="ghost"
@@ -568,22 +568,22 @@ function GroupDetail({
               size="icon-sm"
               icon={<Trash2 className="h-3.5 w-3.5" />}
               onClick={onDelete}
-              title="删除模型组"
-              aria-label={`删除模型组 ${group.name}`}
+              title="删除模型路由组"
+              aria-label={`删除模型路由组 ${group.name}`}
             />
           </div>
         </div>
 
         {conflictModelName && group.enabled && (
           <Notice tone="warn" className="mt-4 text-[12px]">
-            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：<span className="font-semibold">模型组优先</span>，客户端使用{' '}
-            <code className="font-mono">{conflictModelName}</code> 将调用本模型组；该单模型当前被覆盖。停用、改名或删除本模型组后自动恢复。
+            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：<span className="font-semibold">模型路由组优先</span>，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 将调用本模型路由组；该单模型当前被覆盖。停用、改名或删除本模型路由组后自动恢复。
           </Notice>
         )}
         {conflictModelName && !group.enabled && (
           <Notice tone="info" className="mt-4 text-[12px]">
-            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：本模型组当前已停用，客户端使用{' '}
-            <code className="font-mono">{conflictModelName}</code> 将直接调用该单模型；启用本模型组后该名称将优先调用模型组。
+            存在同名且开启了「对外显示」的单模型「<code className="font-mono">{conflictModelName}</code>」：本模型路由组当前已停用，客户端使用{' '}
+            <code className="font-mono">{conflictModelName}</code> 将直接调用该单模型；启用本模型路由组后该名称将优先调用模型路由组。
           </Notice>
         )}
 
@@ -829,7 +829,7 @@ function ConfigTab({ group }: { group: ModelGroupView }) {
       <div className="flex items-start gap-2 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3 text-xs leading-relaxed text-ink-3">
         <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>
-          调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 直接填模型组名称即可；故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
+          调用方式：<code className="font-mono">{'POST /v1/chat/completions'}</code>（以及 <code className="font-mono">/v1/messages</code>、<code className="font-mono">/v1/responses</code>、Playground、定时任务、IM 频道）的 <code className="font-mono">model</code> 直接填模型路由组名称即可；故障转移只发生在响应开始输出之前，流式响应中途断开不会重新切换。
         </span>
       </div>
     </div>
@@ -1172,7 +1172,7 @@ function GroupModal({
     if (saving) return
     if (!form.name.trim()) {
       setModalTab('basic')
-      setError('请填写模型组名称')
+      setError('请填写模型路由组名称')
       return
     }
     if (form.members.length === 0) {
@@ -1217,7 +1217,7 @@ function GroupModal({
         }))
       }
       const result = editing ? await api.updateModelGroup(editing.id, payload) : await api.createModelGroup(payload)
-      onSaved(result, editing ? `模型组「${form.name.trim()}」已更新` : `模型组「${form.name.trim()}」已创建`)
+      onSaved(result, editing ? `模型路由组「${form.name.trim()}」已更新` : `模型路由组「${form.name.trim()}」已创建`)
     } catch (err) {
       const message = errorMessage(err)
       setError(message)
@@ -1241,7 +1241,7 @@ function GroupModal({
         if (!saving) onClose()
       }}
       size="xl"
-      title={editing ? '编辑模型组' : '新建模型组'}
+      title={editing ? '编辑模型路由组' : '新建模型路由组'}
       description="将多个供应商的模型组合为一个高可用网关模型 ID，支持优先级、权重随机与轮询调度。"
       icon={
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
@@ -1251,8 +1251,8 @@ function GroupModal({
       footer={
         <>
           <div className="mr-auto flex items-center gap-2">
-            <Switch checked={form.enabled} onChange={(next) => patch({ enabled: next })} label="启用模型组" />
-            <span className="text-xs font-medium text-ink-2">{form.enabled ? '启用模型组' : '已停用'}</span>
+            <Switch checked={form.enabled} onChange={(next) => patch({ enabled: next })} label="启用模型路由组" />
+            <span className="text-xs font-medium text-ink-2">{form.enabled ? '启用模型路由组' : '已停用'}</span>
           </div>
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={saving}>
             取消
@@ -1265,7 +1265,7 @@ function GroupModal({
             loading={saving}
             disabled={!form.name.trim() || form.members.length === 0}
           >
-            {editing ? '保存修改' : '创建模型组'}
+            {editing ? '保存修改' : '创建模型路由组'}
           </Button>
         </>
       }
@@ -1284,7 +1284,7 @@ function GroupModal({
         {modalTab === 'basic' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <Field label="模型组名称（客户端 model ID）" htmlFor="mg-name" required>
+              <Field label="模型路由组名称（客户端 model ID）" htmlFor="mg-name" required>
                 <Input id="mg-name" value={form.name} onChange={(event) => patch({ name: event.target.value })} placeholder="例如：chat-pro" maxLength={80} />
               </Field>
               <Field
@@ -1566,7 +1566,7 @@ function GroupModal({
             </div>
 
             <Disclosure title="名称与优先级规则">
-              模型组名称支持中文、字母、数字、单个空格与 <code className="font-mono">. _ - / ( ) [ ] @ +</code>（≤ 80 字符，不含冒号）。可与单模型同名（同名时模型组优先），不能与别名重名。成员来自已启用的提供商，无需开启「对外显示」。
+              模型路由组名称支持中文、字母、数字、单个空格与 <code className="font-mono">. _ - / ( ) [ ] @ +</code>（≤ 80 字符，不含冒号）。可与单模型同名（同名时模型路由组优先），不能与别名重名。成员来自已启用的提供商，无需开启「对外显示」。
             </Disclosure>
           </div>
         )}

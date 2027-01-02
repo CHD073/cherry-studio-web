@@ -81,7 +81,7 @@ export function listGatewayModels(): GatewayModel[] {
       id: group.name,
       qualified: group.name,
       providerId: 'model-group',
-      providerName: '模型组',
+      providerName: '模型路由组',
       name: group.name,
       shared: false,
       kind: 'group',
@@ -130,9 +130,9 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
   const groupName = explicitGroup ? wanted.slice('group:'.length) : wanted
   const group = groupName ? state.modelGroups.find((item) => item.name === groupName) : undefined
   if (group && (group.enabled || explicitGroup)) {
-    if (!group.enabled) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
+    if (!group.enabled) throw new GatewayError(`模型路由组「${group.name}」已停用`, 404, 'model_not_found')
     throw new GatewayError(
-      `模型组「${group.name}」仅支持对话接口（/v1/chat/completions、/v1/messages、/v1/responses），不能用于 Embeddings / 图像 / 语音 / Rerank 等接口`,
+      `模型路由组「${group.name}」仅支持对话接口（/v1/chat/completions、/v1/messages、/v1/responses），不能用于 Embeddings / 图像 / 语音 / Rerank 等接口`,
       400,
       'invalid_request'
     )
@@ -141,7 +141,7 @@ export function resolveGatewayModel(requested: unknown, options: { skipAliases?:
   try {
     return resolveRealModel(wanted, { requirePublic: true })
   } catch (error) {
-    if (group) throw new GatewayError(`模型组「${group.name}」已停用`, 404, 'model_not_found')
+    if (group) throw new GatewayError(`模型路由组「${group.name}」已停用`, 404, 'model_not_found')
     throw error
   }
 }

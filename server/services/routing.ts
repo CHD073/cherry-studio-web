@@ -45,7 +45,7 @@ function assertAliasNameAvailable(alias: string, aliases: ModelAlias[], selfId?:
     throw new GatewayError(`别名「${alias}」已存在`, 409, 'already_exists')
   }
   if (getState().modelGroups.some((group) => group.name === alias)) {
-    throw new GatewayError(`名称「${alias}」已被模型组使用，请换一个别名`, 409, 'already_exists')
+    throw new GatewayError(`名称「${alias}」已被模型路由组使用，请换一个别名`, 409, 'already_exists')
   }
   if (listRealGatewayModels({ onlyPublic: true }).some((model) => model.id === alias)) {
     throw new GatewayError(`名称「${alias}」已被对外显示的模型使用，请先关闭该模型的对外显示或换一个别名`, 409, 'already_exists')
@@ -61,13 +61,13 @@ function assertAliasNameAvailable(alias: string, aliases: ModelAlias[], selfId?:
  */
 function validateAliasTarget(aliases: ModelAlias[], target: string, selfId?: string): string {
   if (aliases.some((item) => item.id !== selfId && item.alias === target)) {
-    throw new GatewayError('别名目标不能是另一个别名，请选择对外显示的模型或模型组', 400, 'invalid_input')
+    throw new GatewayError('别名目标不能是另一个别名，请选择对外显示的模型或模型路由组', 400, 'invalid_input')
   }
   const legacyGroup = target.startsWith('group:')
   const candidate = legacyGroup ? target.slice('group:'.length) : target
   const group = candidate ? getState().modelGroups.find((item) => item.name === candidate) : undefined
   if (group) {
-    if (!group.enabled) throw new GatewayError(`模型组「${group.name}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
+    if (!group.enabled) throw new GatewayError(`模型路由组「${group.name}」已停用，请先启用后再设为别名目标`, 400, 'model_not_found')
     return group.name
   }
   if (!legacyGroup) {
@@ -78,7 +78,7 @@ function validateAliasTarget(aliases: ModelAlias[], target: string, selfId?: str
       throw new GatewayError(`目标模型不可用：${error instanceof Error ? error.message : candidate}`, 400, 'model_not_found')
     }
   }
-  throw new GatewayError(`别名目标「${target}」不可用，请先在「模型服务」中开启对外显示，或创建对应「模型组」`, 400, 'model_not_found')
+  throw new GatewayError(`别名目标「${target}」不可用，请先在「模型服务」中开启对外显示，或创建对应「模型路由组」`, 400, 'model_not_found')
 }
 
 export function buildRoutingState(): RoutingState {
@@ -150,7 +150,7 @@ export function updateRoutingSettings(input: Record<string, unknown>): RoutingSt
       const ref = raw.trim()
       if (!ref) continue
       if (ref.startsWith('group:') || getState().modelGroups.some((group) => group.enabled && group.name === ref)) {
-        throw new GatewayError(`回退模型「${ref}」不能选择模型组（模型组自带故障转移）`, 400, 'invalid_input')
+        throw new GatewayError(`回退模型「${ref}」不能选择模型路由组（模型路由组自带故障转移）`, 400, 'invalid_input')
       }
       let normalizedRef: string
       try {

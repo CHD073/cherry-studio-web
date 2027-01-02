@@ -1150,7 +1150,7 @@ async function testModelDisplayAndTest(providers) {
   const gwClash = await api('GET', '/api/gateway')
   const clashModels = gwClash.json?.models || []
   check(
-    '模型组可以与对外显示单模型同名：启用组优先并覆盖单模型，只列 plain 名称',
+    '模型路由组可以与对外显示单模型同名：启用组优先并覆盖单模型，只列 plain 名称',
     groupClash.status === 201 &&
       Boolean(clashGroupId) &&
       clashModels.filter((m) => m.id === 'mock-chat').length === 1 &&
@@ -1163,7 +1163,7 @@ async function testModelDisplayAndTest(providers) {
     const delClash = await api('DELETE', `/api/model-groups/${clashGroupId}`)
     const gwRestored = await api('GET', '/api/gateway')
     check(
-      '删除同名模型组后同名单模型恢复并重新出现在网关列表',
+      '删除同名模型路由组后同名单模型恢复并重新出现在网关列表',
       delClash.status === 200 &&
         !(delClash.json?.groups || []).some((g) => g.id === clashGroupId) &&
         (gwRestored.json?.models || []).some((m) => m.id === 'mock-chat' && m.qualified === targetOf(openaiProvider, 'mock-chat') && m.kind === 'model' && m.providerId === openaiProvider.id),
@@ -1187,7 +1187,7 @@ async function testModelDisplayAndTest(providers) {
     created.modelGroups = created.modelGroups.filter((id) => id !== hiddenGroupId)
   }
   check(
-    '不对外显示的模型仍可作为模型组成员并正常通过模型组调用（且模型组可使用其同名）',
+    '不对外显示的模型仍可作为模型路由组成员并正常通过模型路由组调用（且模型路由组可使用其同名）',
     groupHiddenMember.status === 201 &&
       Boolean(hiddenGroupId) &&
       hiddenGroupPlay.status === 200 &&
@@ -1499,10 +1499,10 @@ async function testGateway(mockUrl, providers) {
   const autoGroupId = autoGroupRes.json?.groups?.find((g) => g.name === 'autofill-group')?.id
   if (autoGroupId) created.modelGroups.push(autoGroupId)
   mockUpstreamCalls.length = 0
-  const autoGroupChat = await api('POST', '/v1/chat/completions', { model: 'autofill-group', messages: [{ role: 'user', content: '模型组自动补全' }] }, auth)
+  const autoGroupChat = await api('POST', '/v1/chat/completions', { model: 'autofill-group', messages: [{ role: 'user', content: '模型路由组自动补全' }] }, auth)
   const autoCallGroup = mockUpstreamCalls[mockUpstreamCalls.length - 1]
   check(
-    '模型组按实际命中成员的最大输出自动补全',
+    '模型路由组按实际命中成员的最大输出自动补全',
     autoGroupRes.status === 201 && Boolean(autoGroupId) && autoGroupChat.status === 200 && autoCallGroup?.model === 'mock-reasoner' && autoCallGroup?.maxTokens === 4321,
     JSON.stringify(autoCallGroup).slice(0, 220)
   )
@@ -1597,12 +1597,12 @@ async function testGateway(mockUrl, providers) {
   const v1Group = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-group')
   const gwGroup = (await api('GET', '/api/gateway')).json?.models?.find((item) => item.id === 'meta-group')
   check(
-    '/v1/models 模型组取当前可用成员（首个成员）的参数，管理端 /api/gateway 一致',
+    '/v1/models 模型路由组取当前可用成员（首个成员）的参数，管理端 /api/gateway 一致',
     metaGroupRes.status === 201 &&
       Boolean(metaGroupId) &&
       v1Group?.object === 'model' &&
       v1Group?.owned_by === 'model-group' &&
-      v1Group?.provider_name === '模型组' &&
+      v1Group?.provider_name === '模型路由组' &&
       v1Group?.contextWindow === 111000 &&
       v1Group?.maxOutputTokens === 12345 &&
       v1Group?.inputModalities?.join(',') === 'text,image' &&
@@ -1623,7 +1623,7 @@ async function testGateway(mockUrl, providers) {
   }
   const v1GroupNext = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-group')
   check(
-    '模型组首选成员停用后改用下一个可用成员的参数',
+    '模型路由组首选成员停用后改用下一个可用成员的参数',
     v1GroupNext?.contextWindow === 222000 &&
       v1GroupNext?.maxOutputTokens === 4321 &&
       v1GroupNext?.capabilities?.join(',') === 'reasoning' &&
@@ -1655,7 +1655,7 @@ async function testGateway(mockUrl, providers) {
   if (orphanProviderId) await api('DELETE', `/api/providers/${orphanProviderId}`)
   const orphanAfter = (await api('GET', '/v1/models', undefined, auth)).json?.data?.find((item) => item.id === 'meta-orphan-group')
   check(
-    '模型组没有可用成员（成员模型不可解析）时仅返回基础字段',
+    '模型路由组没有可用成员（成员模型不可解析）时仅返回基础字段',
     orphanBefore?.contextWindow === 333000 &&
       orphanBefore?.maxOutputTokens === 777 &&
       Boolean(orphanAfter) &&
@@ -1674,7 +1674,7 @@ async function testGateway(mockUrl, providers) {
   const anthChat = (v1Anthropic.json?.data || []).find((item) => item.id === 'mock-chat')
   const anthGroup = (v1Anthropic.json?.data || []).find((item) => item.id === 'meta-group')
   check(
-    'Anthropic 格式 /v1/models 同样附带模型参数（单模型与模型组）',
+    'Anthropic 格式 /v1/models 同样附带模型参数（单模型与模型路由组）',
     v1Anthropic.status === 200 &&
       anthChat?.type === 'model' &&
       anthChat?.contextWindow === 111000 &&
@@ -5552,7 +5552,7 @@ async function testCherryCloud(gatewayKey, cloud) {
 // ---------------------------------------------------------------------------
 
 async function testModelGroups(key, mockUrl, groupMode) {
-  section('模型组与自动故障切换')
+  section('模型路由组与自动故障切换')
   const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms))
   const modelIds = ['grp-ok', 'grp-fail', 'grp-slow', 'grp-429', 'grp-auth', 'grp-404', 'grp-400', 'grp-flaky', 'grp-health']
   const makeProvider = async (label) =>
@@ -5589,7 +5589,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const badName = await api('POST', '/api/model-groups', { name: 'bad  name', members: [{ model: refA('grp-ok') }] })
   const badNameColon = await api('POST', '/api/model-groups', { name: 'bad:name', members: [{ model: refA('grp-ok') }] })
   check(
-    '模型组名包含连续空格或冒号返回 400',
+    '模型路由组名包含连续空格或冒号返回 400',
     badName.status === 400 && badName.json?.error === 'invalid_input' && badNameColon.status === 400 && badNameColon.json?.error === 'invalid_input',
     JSON.stringify({ doubleSpace: badName.json, colon: badNameColon.json }).slice(0, 260)
   )
@@ -5599,12 +5599,12 @@ async function testModelGroups(key, mockUrl, groupMode) {
   check('重复成员返回 400', dupMember.status === 400 && dupMember.json?.error === 'invalid_input', JSON.stringify(dupMember.json).slice(0, 200))
 
   // Chinese + single-space group name: listed by /v1/models and callable through the gateway.
-  const cnGroupName = `备用 模型组 ${SUFFIX}`
+  const cnGroupName = `备用 模型路由组 ${SUFFIX}`
   const cnGroup = await createGroup({ name: cnGroupName, strategy: 'priority', circuitBreaker: { enabled: false }, healthCheck: { enabled: false }, members: [{ model: refA('grp-ok'), priority: 1, weight: 1 }] })
   const cnGroupModels = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
   const cnGroupChat = await chat(cnGroupName, '中文组名测试')
   check(
-    '模型组名支持中文与单个空格：出现在 /v1/models 并可正常调用',
+    '模型路由组名支持中文与单个空格：出现在 /v1/models 并可正常调用',
     cnGroup.res.status === 201 && Boolean(cnGroup.group?.id) && cnGroupModels.includes(cnGroupName) && cnGroupChat.status === 200 && cnGroupChat.json?.choices?.[0]?.message?.content?.includes('Mock 回复'),
     JSON.stringify({ status: cnGroup.res.status, id: cnGroup.group?.id, listed: cnGroupModels.includes(cnGroupName), chat: cnGroupChat.status }).slice(0, 280)
   )
@@ -5631,7 +5631,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   })
   const g1 = c1.group
   check(
-    'POST /api/model-groups 创建优先级模型组（跨供应商）',
+    'POST /api/model-groups 创建优先级模型路由组（跨供应商）',
     c1.res.status === 201 && /^mg_/.test(g1?.id || '') && /^mgm_/.test(g1?.members?.[0]?.id || '') && g1?.members?.length === 2 && g1?.strategy === 'priority' && g1?.members?.[0]?.model === refA('grp-fail') && g1?.runtime?.stats?.requests === 0,
     JSON.stringify({ status: c1.res.status, group: g1 && { id: g1.id, members: g1.members, error: c1.res.json?.message } }).slice(0, 360)
   )
@@ -5640,7 +5640,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const v1Models = await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })
   const v1Ids = (v1Models.json?.data || []).map((item) => item.id)
   check(
-    '模型组出现在网关模型列表与 /v1/models（只列 plain 组名，不含 group:）',
+    '模型路由组出现在网关模型列表与 /v1/models（只列 plain 组名，不含 group:）',
     gwModels.some((model) => model.qualified === failoverName && model.providerId === 'model-group' && model.id === failoverName) &&
       !gwModels.some((model) => model.qualified.startsWith('group:')) &&
       v1Ids.filter((id) => id === failoverName).length === 1 &&
@@ -5659,7 +5659,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const legacyLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
   const unknownPrefix = await chat(`group:no-such-${SUFFIX}`, 'unknown legacy prefix')
   check(
-    '模型组与对外单模型同名：启用组优先，plain 名称调用模型组；旧 group:<组名> 静默兼容；列表不含 group:',
+    '模型路由组与对外单模型同名：启用组优先，plain 名称调用模型路由组；旧 group:<组名> 静默兼容；列表不含 group:',
     cCollide.res.status === 201 &&
       Boolean(collideGroupId) &&
       v1Collide.filter((id) => id === collideName).length === 1 &&
@@ -5683,7 +5683,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const singleBack = await chat(collideName, 'plain name should hit single after group disabled')
   const singleBackLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
   check(
-    '停用同名模型组后同名单模型自动恢复（列表只列一次、plain 名称路由到单模型）',
+    '停用同名模型路由组后同名单模型自动恢复（列表只列一次、plain 名称路由到单模型）',
     disableCollide.status === 200 &&
       v1Released.filter((id) => id === collideName).length === 1 &&
       !v1Released.some((id) => id.startsWith('group:')) &&
@@ -5694,7 +5694,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
     JSON.stringify({ v1: v1Released.filter((id) => id.includes(collideName)), back: { status: singleBack.status, resolved: singleBackLog?.modelResolved, group: Boolean(singleBackLog?.modelGroup) } }).slice(0, 360)
   )
   const reenableCollide = await api('PATCH', `/api/model-groups/${collideGroupId}`, { enabled: true })
-  check('重新启用同名模型组后恢复模型组优先', reenableCollide.status === 200 && (reenableCollide.json?.groups || []).find((g) => g.id === collideGroupId)?.enabled === true)
+  check('重新启用同名模型路由组后恢复模型路由组优先', reenableCollide.status === 200 && (reenableCollide.json?.groups || []).find((g) => g.id === collideGroupId)?.enabled === true)
 
   const collideAlias = `alias-collide-${SUFFIX}`
   const addCollideAlias = await api('POST', '/api/aliases', { alias: collideAlias, target: collideName })
@@ -5703,7 +5703,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const aliasCall = addCollideAlias.status === 201 ? await chat(collideAlias, 'alias to same-name group') : null
   const aliasLog = (await api('GET', '/api/gateway')).json?.logs?.[0]
   check(
-    '别名以普通名称指向同名模型组（优先命中模型组，目标规范化为 plain 名称）',
+    '别名以普通名称指向同名模型路由组（优先命中模型路由组，目标规范化为 plain 名称）',
     addCollideAlias.status === 201 &&
       collideAliasRec?.target === collideName &&
       aliasCall?.status === 200 &&
@@ -5765,7 +5765,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const anthropicGroupLog = logsAfterUnified.find((log) => log.api === 'anthropic' && log.modelGroup?.name === failoverName)
   const responsesGroupLog = logsAfterUnified.find((log) => log.api === 'responses' && log.modelGroup?.name === failoverName)
   check(
-    '模型组统一接口：group: 前缀、/v1/messages 与 /v1/responses 均支持故障转移',
+    '模型路由组统一接口：group: 前缀、/v1/messages 与 /v1/responses 均支持故障转移',
     prefixCall.status === 200 &&
       anthropicGroup.status === 200 &&
       JSON.stringify(anthropicGroup.json).includes('Mock 回复') &&
@@ -5779,7 +5779,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const g1After = await getGroup(g1.id)
   const g1Stats = g1After?.runtime?.stats
   check(
-    '模型组运行监控：请求 / 成功 / 故障转移 / 尝试次数统计正确',
+    '模型路由组运行监控：请求 / 成功 / 故障转移 / 尝试次数统计正确',
     g1Stats?.requests === 4 &&
       g1Stats?.successes === 4 &&
       g1Stats?.failures === 0 &&
@@ -5793,7 +5793,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   )
 
   const aliasConflict = await api('POST', '/api/aliases', { alias: failoverName, target: refA('grp-ok') })
-  check('模型别名与模型组重名返回 409', aliasConflict.status === 409 && aliasConflict.json?.error === 'already_exists', JSON.stringify(aliasConflict.json).slice(0, 180))
+  check('模型别名与模型路由组重名返回 409', aliasConflict.status === 409 && aliasConflict.json?.error === 'already_exists', JSON.stringify(aliasConflict.json).slice(0, 180))
 
   // ---- Retry same member ----
   const retryName = `grp-retry-${SUFFIX}`
@@ -6193,7 +6193,7 @@ async function testModelGroups(key, mockUrl, groupMode) {
   const deleteRes = await api('DELETE', `/api/model-groups/${cToggle.group.id}`)
   const idsDeleted = ((await api('GET', '/v1/models', undefined, { Authorization: `Bearer ${key}` })).json?.data || []).map((item) => item.id)
   check(
-    '停用 / 启用 / 删除模型组同步更新 /v1/models 与请求解析',
+    '停用 / 启用 / 删除模型路由组同步更新 /v1/models 与请求解析',
     disabledRes.status === 200 &&
       !idsDisabled.includes(toggleName) &&
       callDisabled.status === 404 &&

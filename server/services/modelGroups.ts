@@ -170,9 +170,9 @@ export function getModelGroupMinHealthIntervalMs(): number {
 
 function cleanName(value: unknown): string {
   const name = String(value ?? '').trim()
-  if (!name) throw new GatewayError('请填写模型组名称', 400, 'invalid_input')
+  if (!name) throw new GatewayError('请填写模型路由组名称', 400, 'invalid_input')
   if (!PUBLIC_MODEL_NAME_PATTERN.test(name)) {
-    throw new GatewayError(`模型组名称${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
+    throw new GatewayError(`模型路由组名称${PUBLIC_MODEL_NAME_RULE}`, 400, 'invalid_input')
   }
   return name
 }
@@ -180,12 +180,12 @@ function cleanName(value: unknown): string {
 function assertGroupNameAvailable(name: string, selfId?: string): void {
   const state = getState()
   if (state.modelGroups.some((group) => group.id !== selfId && group.name === name)) {
-    throw new GatewayError(`模型组「${name}」已存在`, 409, 'already_exists')
+    throw new GatewayError(`模型路由组「${name}」已存在`, 409, 'already_exists')
   }
   // Group names may equal an exposed single model's public name: the enabled group wins for the
   // plain name and shadows the single model (see findModelGroupForRequest).
   if (state.governance.aliases.some((alias) => alias.alias === name)) {
-    throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个模型组名称`, 409, 'already_exists')
+    throw new GatewayError(`名称「${name}」已被模型别名使用，请换一个模型路由组名称`, 409, 'already_exists')
   }
 }
 
@@ -250,8 +250,8 @@ function normalizeRoundRobin(input: unknown, existing?: ModelGroupRoundRobin): M
 
 function cleanMembers(value: unknown, existingMembers: ModelGroupMember[] = []): ModelGroupMember[] {
   if (!Array.isArray(value)) throw new GatewayError('members 必须是数组', 400, 'invalid_input')
-  if (value.length === 0) throw new GatewayError('模型组至少需要一个成员', 400, 'invalid_input')
-  if (value.length > MAX_MEMBERS_PER_GROUP) throw new GatewayError(`模型组成员数量过多（上限 ${MAX_MEMBERS_PER_GROUP} 个）`, 400, 'invalid_input')
+  if (value.length === 0) throw new GatewayError('模型路由组至少需要一个成员', 400, 'invalid_input')
+  if (value.length > MAX_MEMBERS_PER_GROUP) throw new GatewayError(`模型路由组成员数量过多（上限 ${MAX_MEMBERS_PER_GROUP} 个）`, 400, 'invalid_input')
   const state = getState()
   const existingById = new Map(existingMembers.map((member) => [member.id, member]))
   const seen = new Set<string>()
@@ -263,7 +263,7 @@ function cleanMembers(value: unknown, existingMembers: ModelGroupMember[] = []):
     if (!requested) throw new GatewayError('成员必须填写模型（providerId:modelId 或模型 ID）', 400, 'invalid_input')
     const plain = requested.startsWith('group:') ? requested.slice(6) : requested
     if (requested.startsWith('group:') || state.modelGroups.some((group) => group.name === requested || group.name === plain)) {
-      throw new GatewayError(`成员「${requested}」不能使用模型组，请选择真实模型`, 400, 'invalid_input')
+      throw new GatewayError(`成员「${requested}」不能使用模型路由组，请选择真实模型`, 400, 'invalid_input')
     }
     if (state.governance.aliases.some((alias) => alias.alias === requested)) {
       throw new GatewayError(`成员「${requested}」是模型别名，请选择真实模型（providerId:modelId）`, 400, 'invalid_input')
@@ -328,14 +328,14 @@ export function buildModelGroupsState(): ModelGroupsState {
 
 export function createModelGroup(input: Record<string, unknown>): ModelGroupsState {
   const state = getState()
-  if (state.modelGroups.length >= MAX_GROUPS) throw new GatewayError(`模型组数量已达上限（${MAX_GROUPS} 个）`, 400, 'group_limit_reached')
+  if (state.modelGroups.length >= MAX_GROUPS) throw new GatewayError(`模型路由组数量已达上限（${MAX_GROUPS} 个）`, 400, 'group_limit_reached')
   const config = buildGroupConfig(input)
   assertGroupNameAvailable(config.name)
   const now = new Date().toISOString()
   const group: ModelGroup = { id: newId('mg'), ...config, createdAt: now, updatedAt: now }
   state.modelGroups.push(group)
   state.modelGroupMonitor.groups[group.id] = emptyGroupStats()
-  addGroupEvent(group.id, 'created', `创建模型组「${group.name}」（${group.members.length} 个成员）`)
+  addGroupEvent(group.id, 'created', `创建模型路由组「${group.name}」（${group.members.length} 个成员）`)
   persist()
   rescheduleHealthCheck(group)
   return buildModelGroupsState()
@@ -343,12 +343,12 @@ export function createModelGroup(input: Record<string, unknown>): ModelGroupsSta
 
 export function updateModelGroup(id: string, input: Record<string, unknown>): ModelGroupsState {
   const group = getState().modelGroups.find((item) => item.id === id)
-  if (!group) throw new GatewayError('模型组不存在', 404, 'not_found')
+  if (!group) throw new GatewayError('模型路由组不存在', 404, 'not_found')
   const config = buildGroupConfig(input, group)
   if (config.name !== group.name) assertGroupNameAvailable(config.name, id)
   Object.assign(group, config, { updatedAt: new Date().toISOString() })
   resetRuntimeForGroup(group.id)
-  addGroupEvent(group.id, 'updated', `更新模型组「${group.name}」配置`)
+  addGroupEvent(group.id, 'updated', `更新模型路由组「${group.name}」配置`)
   persist()
   rescheduleHealthCheck(group)
   return buildModelGroupsState()
@@ -357,7 +357,7 @@ export function updateModelGroup(id: string, input: Record<string, unknown>): Mo
 export function deleteModelGroup(id: string): ModelGroupsState {
   const state = getState()
   const group = state.modelGroups.find((item) => item.id === id)
-  if (!group) throw new GatewayError('模型组不存在', 404, 'not_found')
+  if (!group) throw new GatewayError('模型路由组不存在', 404, 'not_found')
   clearHealthTimer(id)
   state.modelGroups = state.modelGroups.filter((item) => item.id !== id)
   for (const member of group.members) {
@@ -689,7 +689,7 @@ export function listModelGroupGatewayModels(): GatewayModel[] {
       id: group.name,
       qualified: group.name,
       providerId: MODEL_GROUP_PROVIDER_ID,
-      providerName: '模型组',
+      providerName: '模型路由组',
       name: group.name,
       shared: false,
       kind: 'group',
@@ -1014,7 +1014,7 @@ export async function executeModelGroupChat(
       .slice(0, 4)
       .map((item) => `${item.model}: ${item.error || item.reason || '不可用'}`)
       .join('；')
-    const message = `模型组「${group.name}」当前没有可用成员${detail ? `（${detail}）` : ''}`
+    const message = `模型路由组「${group.name}」当前没有可用成员${detail ? `（${detail}）` : ''}`
     stats.failures += 1
     stats.totalAttempts += totalAttempts
     addGroupEvent(group.id, 'unavailable', message)
@@ -1035,7 +1035,7 @@ export async function executeModelGroupChat(
     }
   }
   const failedCount = Math.max(0, attemptedMembers - 1)
-  addGroupEvent(group.id, 'exhausted', `模型组「${group.name}」全部成员调用失败（共尝试 ${totalAttempts} 次）`)
+  addGroupEvent(group.id, 'exhausted', `模型路由组「${group.name}」全部成员调用失败（共尝试 ${totalAttempts} 次）`)
   const exhausted = finalizeFailure(lastFailure.result, lastFailure.provider, lastFailure.model, lastFailure.ref, failedCount > 0 && Boolean(lastFailoverReason))
   return exhausted
 }
@@ -1136,18 +1136,18 @@ export async function runGroupHealthCheck(groupId: string, options: { manual?: b
 
 export async function triggerModelGroupHealthCheck(id: string): Promise<ModelGroupsState> {
   const group = getState().modelGroups.find((item) => item.id === id)
-  if (!group) throw new GatewayError('模型组不存在', 404, 'not_found')
+  if (!group) throw new GatewayError('模型路由组不存在', 404, 'not_found')
   await runGroupHealthCheck(id, { manual: true })
   return buildModelGroupsState()
 }
 
 export function resetModelGroupRuntime(id: string): ModelGroupsState {
   const group = getState().modelGroups.find((item) => item.id === id)
-  if (!group) throw new GatewayError('模型组不存在', 404, 'not_found')
+  if (!group) throw new GatewayError('模型路由组不存在', 404, 'not_found')
   resetRuntimeForGroup(id)
   for (const member of group.members) getMemberRuntime(id, member.id)
   roundRobinState.delete(id)
-  addGroupEvent(id, 'reset', `手动重置模型组「${group.name}」的熔断与健康状态`)
+  addGroupEvent(id, 'reset', `手动重置模型路由组「${group.name}」的熔断与健康状态`)
   persist()
   return buildModelGroupsState()
 }

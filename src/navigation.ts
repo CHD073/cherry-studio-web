@@ -93,10 +93,10 @@ export const NAV_GROUPS: NavGroup[] = [
       },
       {
         route: 'groups',
-        label: '模型组',
+        label: '模型路由组',
         description: '多供应商负载均衡、故障转移与熔断策略',
         icon: Layers,
-        keywords: ['model group', 'failover', '模型组', '熔断', '负载均衡', '对外模型']
+        keywords: ['model group', 'failover', '模型路由组', '熔断', '负载均衡', '对外模型']
       },
       {
         route: 'gateway',

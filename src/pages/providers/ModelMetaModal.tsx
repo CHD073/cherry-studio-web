@@ -644,7 +644,7 @@ export function ModelMetaModal({ providerId, model, parentProvider, isCloud = fa
             <div className="space-y-4">
               <Notice tone="neutral">
                 为此特定模型配置自定义提供商设置。未填写的字段将从父提供商
-                {parentProvider ? `（${parentProvider.name}）` : ''}继承，仅影响该模型的请求、测试与模型组成员调用。
+                {parentProvider ? `（${parentProvider.name}）` : ''}继承，仅影响该模型的请求、测试与模型路由组成员调用。
               </Notice>
 
               <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-2/50 p-4">

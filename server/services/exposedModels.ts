@@ -36,7 +36,7 @@ function assertNameAvailable(name: string, selfId?: string): void {
 function normalizeTarget(value: unknown): { target: string; defaultName: string } {
   const raw = String(value ?? '').trim()
   if (!raw) throw new GatewayError('请选择要发布的真实模型', 400, 'invalid_input')
-  if (raw.startsWith('group:')) throw new GatewayError('对外模型只能指向真实模型；模型组请在「模型组」中单独管理', 400, 'invalid_input')
+  if (raw.startsWith('group:')) throw new GatewayError('对外模型只能指向真实模型；模型路由组请在「模型路由组」中单独管理', 400, 'invalid_input')
   try {
     const resolved = resolveRealModel(raw)
     return { target: `${resolved.provider.id}:${resolved.model.id}`, defaultName: resolved.model.id }

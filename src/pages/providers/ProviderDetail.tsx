@@ -246,7 +246,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
       onUpdated(res.provider)
       const messages: Record<BulkAction, string> = {
         'enable-all': '已开启全部模型的对外显示',
-        'disable-all': '已关闭全部模型的对外显示（仍可用于模型组）',
+        'disable-all': '已关闭全部模型的对外显示（仍可用于模型路由组）',
         'remove-disabled': '已移除未对外显示的模型'
       }
       toast(messages[action])
@@ -476,7 +476,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
             <SectionTitle
               icon={<Boxes className="h-4 w-4" />}
               title="模型列表"
-              subtitle={`共 ${total} 个模型，${enabledCount} 个对外显示。开启后直接出现在 /v1/models；关闭仅不对外显示（不是停用），仍可用于模型组与连接测试。`}
+              subtitle={`共 ${total} 个模型，${enabledCount} 个对外显示。开启后直接出现在 /v1/models；关闭仅不对外显示（不是停用），仍可用于模型路由组与连接测试。`}
               actions={
             <>
               <Button variant="secondary" size="sm" icon={<Download className="h-3.5 w-3.5" />} onClick={() => setFetchOpen(true)} disabled={bulkBusy}>
@@ -599,7 +599,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                         {model.id}
                       </span>
                       {!model.enabled && (
-                        <Badge tone="neutral" title="仅不对外显示，仍可作为模型组成员使用并测试连接">
+                        <Badge tone="neutral" title="仅不对外显示，仍可作为模型路由组成员使用并测试连接">
                           不对外显示
                         </Badge>
                       )}
@@ -706,7 +706,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
                     />
                     <div
                       className="mx-0.5 flex items-center gap-1.5 rounded-lg border border-line/80 bg-surface-2/70 px-2 py-1"
-                      title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型组）'}
+                      title={model.enabled ? '对外显示：已开启（出现在 /v1/models）' : '对外显示：已关闭（不对外显示，仍可用于模型路由组）'}
                     >
                       <span className="hidden text-[11px] text-ink-3 sm:inline">对外</span>
                       <Switch

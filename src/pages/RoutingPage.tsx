@@ -267,7 +267,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                 <SectionTitle
                   icon={<Route className="h-4 w-4" />}
                   title={`模型别名（${routing.aliases.length}）`}
-                  subtitle="将客户端请求的模型名映射到已开启「对外显示」的单模型或模型组。"
+                  subtitle="将客户端请求的模型名映射到已开启「对外显示」的单模型或模型路由组。"
                 />
                 <div className="mt-4 flex flex-col gap-3 rounded-xl border border-line bg-surface-2/50 p-4 lg:flex-row lg:items-end">
                   <Field label="别名（客户端请求的 model）" htmlFor="alias-name" className="min-w-0 flex-1">
@@ -281,14 +281,14 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                       maxLength={80}
                     />
                   </Field>
-                  <Field label="目标（单模型或模型组）" htmlFor="alias-target" className="lg:w-80">
+                  <Field label="目标（单模型或模型路由组）" htmlFor="alias-target" className="lg:w-80">
                     <Select
                       id="alias-target"
                       value={aliasTarget}
                       onChange={(event) => setAliasTarget(event.target.value)}
                       disabled={aliasTargets.length === 0}
                     >
-                      {!aliasTarget && <option value="">请选择单模型或模型组</option>}
+                      {!aliasTarget && <option value="">请选择单模型或模型路由组</option>}
                       {singleModels.length > 0 && (
                         <optgroup label="对外显示模型">
                           {singleModels.map((model) => (
@@ -299,10 +299,10 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                         </optgroup>
                       )}
                       {groupModels.length > 0 && (
-                        <optgroup label="模型组">
+                        <optgroup label="模型路由组">
                           {groupModels.map((model) => (
                             <option key={model.qualified} value={model.qualified}>
-                              {model.id}（模型组）
+                              {model.id}（模型路由组）
                             </option>
                           ))}
                         </optgroup>
@@ -323,7 +323,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
 
                 {routing.aliases.length === 0 ? (
                   <p className="mt-4 text-xs text-ink-3">
-                    还没有模型别名。{aliasTargets.length === 0 ? '请先在「模型服务」中开启模型的对外显示，或创建「模型组」。' : ''}
+                    还没有模型别名。{aliasTargets.length === 0 ? '请先在「模型服务」中开启模型的对外显示，或创建「模型路由组」。' : ''}
                   </p>
                 ) : (
                   <ul className="mt-4 divide-y divide-line overflow-hidden rounded-xl border border-line">
@@ -349,7 +349,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
               </Card>
 
               <Disclosure title="别名命名与解析规则">
-                别名支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号或连续空格）。别名优先于单模型名解析，不能与模型组重名，也不能指向另一个别名。
+                别名支持中文、字母、数字与单个空格（≤ 80 字符，不含冒号或连续空格）。别名优先于单模型名解析，不能与模型路由组重名，也不能指向另一个别名。
               </Disclosure>
             </div>
           )}
@@ -382,7 +382,7 @@ export function RoutingPage({ onOpenUsage }: { onOpenUsage?: () => void } = {}) 
                     </div>
                   </div>
 
-                  <Field label="回退顺序（点击选择或取消）" hint="模型组自带成员故障转移，这里仅列出已开启「对外显示」的单模型。">
+                  <Field label="回退顺序（点击选择或取消）" hint="模型路由组自带成员故障转移，这里仅列出已开启「对外显示」的单模型。">
                     {singleModels.length === 0 ? (
                       <p className="text-xs text-ink-3">当前没有对外显示的单模型，请先在「模型服务」中打开模型的「对外显示」开关。</p>
                     ) : (
