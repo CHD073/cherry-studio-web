@@ -23,7 +23,9 @@ import {
   sanitizeReasoning
 } from './modelMeta'
 import { resolveRequestOrigin } from './requestOrigin'
+import { QUOTA_MULTIPLIER_MAX, QUOTA_MULTIPLIER_MIN, quotaMultiplierOrDefault } from '../shared/quota'
 import { sanitizeModelProviderOverride, validateModelProviderOverride } from './providerOverride'
+import { clearProviderQuota, getProviderQuotaConfigOrDefault, getProviderQuotaView, saveProviderQuota } from './services/providerQuota'
 import { adminAuthEnabled, DATA_DIR, decryptSecret, encryptSecret, generateGatewayKey, newId, sha256, verifyAdminToken } from './security'
 import {
   autoConnectEnabledMcpServers,
@@ -275,6 +277,8 @@ function normalizeModels(input: unknown, source: ModelConfig['source'] = 'manual
     if (reasoning) model.reasoning = reasoning
     const providerOverride = sanitizeModelProviderOverride(item.providerOverride)
     if (providerOverride) model.providerOverride = providerOverride
+    const quotaMultiplier = quotaMultiplierOrDefault(item.quotaMultiplier)
+    if (quotaMultiplier !== 1) model.quotaMultiplier = quotaMultiplier
     fillModelAutoMetadata(model, { fillName: !rawName })
     applyInferredModelMetadata(model)
     models.push(model)
@@ -473,6 +477,24 @@ app.get('/api/providers/:id', (c) => {
   return c.json({ provider })
 })
 
+function requireQuotaProvider(id: string): void {
+  if (id === CHERRY_CLOUD_PROVIDER_ID) return
+  requireProvider(id)
+}
+
+app.get('/api/providers/:id/quota', (c) => {
+  const id = c.req.param('id')
+  requireQuotaProvider(id)
+  return c.json({ quota: getProviderQuotaConfigOrDefault(id), status: getProviderQuotaView(id) })
+})
+
+app.put('/api/providers/:id/quota', async (c) => {
+  const id = c.req.param('id')
+  requireQuotaProvider(id)
+  const body = await readJson(c)
+  return c.json(saveProviderQuota(id, body))
+})
+
 app.patch('/api/providers/:id', async (c) => {
   const provider = requireProvider(c.req.param('id'))
   const body = await readJson(c)
@@ -497,6 +519,7 @@ app.delete('/api/providers/:id', (c) => {
   const provider = requireProvider(c.req.param('id'))
   const state = getState()
   state.providers = state.providers.filter((p) => p.id !== provider.id)
+  clearProviderQuota(provider.id)
   persist()
   return c.json({ ok: true })
 })
@@ -686,6 +709,19 @@ function applyModelMetadataPatch(model: ModelConfig, body: Record<string, any>):
     const override = validateModelProviderOverride(body.providerOverride)
     if (override) model.providerOverride = override
     else delete model.providerOverride
+  }
+  if (body.quotaMultiplier !== undefined) {
+    if (body.quotaMultiplier === null || body.quotaMultiplier === '') {
+      delete model.quotaMultiplier
+    } else {
+      const multiplier = Number(body.quotaMultiplier)
+      if (!Number.isFinite(multiplier) || multiplier < QUOTA_MULTIPLIER_MIN || multiplier > QUOTA_MULTIPLIER_MAX) {
+        throw new GatewayError(`模型倍率需为 ${QUOTA_MULTIPLIER_MIN}–${QUOTA_MULTIPLIER_MAX} 之间的数字`, 400, 'invalid_input')
+      }
+      const rounded = Math.round(multiplier * 100) / 100
+      if (rounded === 1) delete model.quotaMultiplier
+      else model.quotaMultiplier = rounded
+    }
   }
 }
 

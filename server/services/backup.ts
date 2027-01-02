@@ -23,6 +23,7 @@ import type {
   SkillRecord,
   WebToolsConfig
 } from '../../shared/types'
+import { normalizeProviderQuotaConfig, quotaMultiplierOrDefault, sanitizeProviderQuotaUsage } from '../../shared/quota'
 import { storedModelMeta } from '../modelMeta'
 import { sanitizeModelProviderOverride } from '../providerOverride'
 import { getState, persist, type GatewayKeyRecord, type RuntimeState } from '../store'
@@ -36,6 +37,8 @@ export interface BackupSnapshot {
   exportedAt: string
   data: {
     providers: ProviderConfig[]
+    providerQuotas: RuntimeState['providerQuotas']
+    providerQuotaUsage: RuntimeState['providerQuotaUsage']
     gateway: { enabled: boolean; keys: GatewayKeyRecord[]; logs: GatewayLog[] }
     mcpServers: McpServerConfig[]
     mcpGateway: { enabled: boolean }
@@ -77,6 +80,8 @@ function buildSnapshot(): BackupSnapshot {
     exportedAt: new Date().toISOString(),
     data: {
       providers: state.providers,
+      providerQuotas: state.providerQuotas,
+      providerQuotaUsage: state.providerQuotaUsage,
       gateway: { enabled: state.gateway.enabled, keys: state.gateway.keys, logs: state.logs },
       mcpServers: state.mcpServers,
       mcpGateway: { enabled: state.mcpGateway.enabled },
@@ -144,18 +149,32 @@ export function applyBackupSnapshot(input: unknown): RestoreStats {
         .filter((model) => model && typeof model.id === 'string')
         .map((model) => {
           const providerOverride = sanitizeModelProviderOverride(model.providerOverride)
+          const quotaMultiplier = quotaMultiplierOrDefault(model.quotaMultiplier)
           return {
             id: String(model.id),
             name: String(model.name || model.id),
             enabled: model.enabled !== false,
             ...storedModelMeta(model),
             ...(providerOverride ? { providerOverride } : {}),
+            ...(quotaMultiplier !== 1 ? { quotaMultiplier } : {}),
             ...(model.source ? { source: model.source } : {})
           }
         }),
       createdAt: item.createdAt || now,
       updatedAt: item.updatedAt || now
     }))
+  state.providerQuotas = {}
+  const storedQuotas = obj(data.providerQuotas)
+  for (const [providerId, rawQuota] of Object.entries(storedQuotas)) {
+    if (!providerId) continue
+    state.providerQuotas[providerId] = normalizeProviderQuotaConfig(rawQuota)
+  }
+  state.providerQuotaUsage = {}
+  const storedQuotaUsage = obj(data.providerQuotaUsage)
+  for (const [providerId, rawUsage] of Object.entries(storedQuotaUsage)) {
+    if (!providerId) continue
+    state.providerQuotaUsage[providerId] = sanitizeProviderQuotaUsage(rawUsage)
+  }
 
   const gateway = obj(data.gateway)
   state.gateway = {

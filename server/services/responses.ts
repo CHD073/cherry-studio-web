@@ -8,7 +8,8 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { GatewayLog } from '../../shared/types'
-import { addLog, persist } from '../store'
+import { persist } from '../store'
+import { recordGatewayLog } from './providerQuota'
 import { makeLog, openaiError, resolveGatewayModel, type ChatHandlerOptions, type ChatHandlerResult } from './gateway'
 import { GatewayError, type Tracker } from './llm'
 import { runRoutedChat } from './routing'
@@ -513,7 +514,7 @@ export async function handleResponsesRequest(options: ChatHandlerOptions): Promi
         durationMs: Date.now() - started,
         ...partial
       })
-      addLog(entry)
+      recordGatewayLog(entry)
       if (key) {
         key.requestCount = (key.requestCount || 0) + 1
         key.lastUsedAt = entry.ts

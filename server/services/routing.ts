@@ -24,6 +24,7 @@ import { newId } from '../security'
 import { withDefaultMaxTokens } from '../modelMeta'
 import { getState, localDayKey, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
+import { getProviderQuotaBlock } from './providerQuota'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { executeModelGroupChat, findModelGroupForRequest } from './modelGroups'
 import { listRealGatewayModels } from './realModels'
@@ -593,6 +594,19 @@ export async function runRoutedChat(
           errors,
           ...(alias ? { alias } : {})
         }
+      }
+      const quotaBlocked = getProviderQuotaBlock(candidate.provider.id)
+      if (quotaBlocked) {
+        const blockedResult: AdapterResult = {
+          ok: false,
+          status: 429,
+          error: quotaBlocked.message,
+          code: 'provider_quota_exceeded'
+        }
+        attempts += 1
+        errors.push(`${candidate.provider.name}/${candidate.model.id}：${quotaBlocked.message}`)
+        last = { result: blockedResult, candidate }
+        break
       }
       const result = await createChatCompletion(
         candidate.provider,

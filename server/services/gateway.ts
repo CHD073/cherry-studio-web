@@ -1,8 +1,9 @@
 import type { GatewayKeyInfo, GatewayLog, GatewayModel, ModelAlias, ModelConfig, ProviderConfig } from '../../shared/types'
 import { modelMetaPayload } from '../modelMeta'
 import { newId, sha256 } from '../security'
-import { addLog, getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
+import { getKeyUsage, getState, persist, type GatewayKeyRecord } from '../store'
 import { resolveModelGroupAdvertisedMeta } from './modelGroups'
+import { getProviderQuotaBlock, recordGatewayLog } from './providerQuota'
 import { listRealGatewayModels, resolveRealModel } from './realModels'
 import {
   callOpenAIJson,
@@ -221,7 +222,7 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
         durationMs: Date.now() - started,
         ...partial
       })
-      addLog(entry)
+      recordGatewayLog(entry)
       if (key) {
         key.requestCount = (key.requestCount || 0) + 1
         key.lastUsedAt = entry.ts
@@ -269,7 +270,8 @@ export async function handleChatRequest(options: ChatHandlerOptions): Promise<Ch
     const upstreamStatus = result.status
     const status = upstreamStatus === 400 || upstreamStatus === 404 || upstreamStatus === 413 || upstreamStatus === 422 ? 400 : upstreamStatus === 429 ? 429 : 502
     const errorText = routed.errors.length > 1 ? routed.errors.slice(-6).join('；').slice(0, 800) : result.error
-    const failure = openaiError(errorText || '上游服务请求失败', status, upstreamStatus === 429 ? 'rate_limit_exceeded' : 'upstream_error')
+    const failureCode = result.code === 'provider_quota_exceeded' ? 'provider_quota_exceeded' : upstreamStatus === 429 ? 'rate_limit_exceeded' : 'upstream_error'
+    const failure = openaiError(errorText || '上游服务请求失败', status, failureCode)
     finalizeLog({ ...baseLog, status: 'error', httpStatus: status, error: errorText })
     return failure
   }
@@ -406,7 +408,7 @@ export async function handleEmbeddingsRequest(options: EmbeddingsHandlerOptions)
       durationMs: Date.now() - started,
       ...partial
     })
-    addLog(entry)
+    recordGatewayLog(entry)
     if (key) {
       key.requestCount = (key.requestCount || 0) + 1
       key.lastUsedAt = entry.ts
@@ -447,6 +449,21 @@ export async function handleEmbeddingsRequest(options: EmbeddingsHandlerOptions)
     const failure = errorBody(error)
     finalizeLog({ status: 'error', httpStatus: failure.status, error: failure.json?.error?.message })
     return { status: failure.status, json: failure.json }
+  }
+
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) {
+    const failure = openaiError(quotaBlocked.message, 429, 'provider_quota_exceeded')
+    finalizeLog({
+      providerId: provider.id,
+      providerName: provider.name,
+      protocol: provider.protocol,
+      modelResolved: model.id,
+      status: 'error',
+      httpStatus: 429,
+      error: quotaBlocked.message
+    })
+    return { status: 429, json: failure.json }
   }
 
   const result = await createEmbeddings(provider, model.id, inputs, { signal })
@@ -524,7 +541,7 @@ function makeSimpleLogFinalizer(modelRef: string, key: GatewayKeyRecord | undefi
       durationMs: Date.now() - started,
       ...partial
     })
-    addLog(entry)
+    recordGatewayLog(entry)
     if (key) {
       key.requestCount = (key.requestCount || 0) + 1
       key.lastUsedAt = entry.ts
@@ -566,6 +583,12 @@ export async function handleImageGenerationRequest(options: SimpleHandlerOptions
   } catch (error) {
     const failure = errorBody(error)
     finalizeLog({ status: 'error', httpStatus: failure.status, error: failure.json?.error?.message })
+    return failure
+  }
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) {
+    const failure = openaiError(quotaBlocked.message, 429, 'provider_quota_exceeded')
+    finalizeLog({ providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id, status: 'error', httpStatus: 429, error: quotaBlocked.message })
     return failure
   }
   const result = await callOpenAIJson(provider, model.id, '/images/generations', { ...body }, { signal })
@@ -611,6 +634,12 @@ export async function handleSpeechRequest(options: SimpleHandlerOptions): Promis
     finalizeLog({ status: 'error', httpStatus: failure.status, error: failure.json?.error?.message })
     return failure
   }
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) {
+    const failure = openaiError(quotaBlocked.message, 429, 'provider_quota_exceeded')
+    finalizeLog({ providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id, status: 'error', httpStatus: 429, error: quotaBlocked.message })
+    return failure
+  }
   const result = await callOpenAISpeech(provider, model.id, { ...body }, { signal })
   const baseLog = { providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id }
   if (!result.ok) {
@@ -648,6 +677,12 @@ export async function handleTranscriptionRequest(options: SimpleHandlerOptions):
   const fields: Record<string, string> = {}
   for (const name of ['language', 'prompt', 'response_format', 'temperature']) {
     if (typeof form[name] === 'string') fields[name] = form[name]
+  }
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) {
+    const failure = openaiError(quotaBlocked.message, 429, 'provider_quota_exceeded')
+    finalizeLog({ providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id, status: 'error', httpStatus: 429, error: quotaBlocked.message })
+    return failure
   }
   const result = await callOpenAITranscription(provider, model.id, file as File, fields, { signal })
   const baseLog = { providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id }
@@ -709,6 +744,12 @@ export async function handleRerankRequest(options: SimpleHandlerOptions): Promis
   } catch (error) {
     const failure = errorBody(error)
     finalizeLog({ status: 'error', httpStatus: failure.status, error: failure.json?.error?.message })
+    return failure
+  }
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) {
+    const failure = openaiError(quotaBlocked.message, 429, 'provider_quota_exceeded')
+    finalizeLog({ providerId: provider.id, providerName: provider.name, protocol: provider.protocol, modelResolved: model.id, status: 'error', httpStatus: 429, error: quotaBlocked.message })
     return failure
   }
   const result = await callOpenAIJson(

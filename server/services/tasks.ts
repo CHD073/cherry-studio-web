@@ -9,6 +9,7 @@ import { getState, persist } from '../store'
 import { GatewayError } from '../errors'
 import { resolveChatTarget } from './modelGroups'
 import { runRoutedChat } from './routing'
+import { chargeProviderQuota } from './providerQuota'
 
 const MAX_TASKS = 50
 const MAX_TASK_LOGS = 100
@@ -430,9 +431,13 @@ async function executeTask(
       } else if (routed.result.json) {
         const text = routed.result.json?.choices?.[0]?.message?.content
         output = typeof text === 'string' ? text : routed.result.tracker?.preview || ''
-        promptTokens = routed.result.tracker?.usage.promptTokens || 0
-        completionTokens = routed.result.tracker?.usage.completionTokens || 0
-        cachedTokens = routed.result.tracker?.usage.cachedTokens || 0
+        const usage = routed.result.tracker?.usage
+        promptTokens = usage?.promptTokens || 0
+        completionTokens = usage?.completionTokens || 0
+        cachedTokens = usage?.cachedTokens || 0
+        if (routed.provider && routed.model) {
+          chargeProviderQuota(routed.provider.id, routed.model.id, usage?.totalTokens || promptTokens + completionTokens)
+        }
         status = 'success'
       } else {
         error = '上游未返回内容'

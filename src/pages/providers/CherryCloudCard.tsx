@@ -29,6 +29,7 @@ import {
   useToast
 } from '../../components/ui'
 import { ModelMetaModal } from './ModelMetaModal'
+import { ProviderQuotaPanel } from './ProviderQuotaPanel'
 
 type BusyAction = 'login' | 'cancel' | 'refresh' | 'logout' | 'toggle' | 'complete' | ''
 
@@ -648,6 +649,12 @@ export function CherryCloudCard({
                   </div>
                 </div>
               )}
+
+              <ProviderQuotaPanel
+                providerId={CHERRY_CLOUD_PROVIDER_ID}
+                models={status.models}
+                onSaved={() => void load(true)}
+              />
 
               <Notice tone="neutral" className="text-[11.5px]">
                 模型调用通过 Cherry Cloud 的 <code className="font-mono">/v1/chat/completions</code> 接口发出，并携带设备签名与 Bearer accessToken；accessToken 过期时会自动使用 refreshToken 刷新。退出登录只会清除本服务端的会话，不会退出 Cherry Studio 桌面端。

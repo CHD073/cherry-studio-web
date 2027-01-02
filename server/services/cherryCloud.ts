@@ -713,10 +713,11 @@ export async function syncCherryCloudModels(): Promise<ModelConfig[]> {
         ...(outputModalities ? { outputModalities } : {}),
         ...(reasoning ? { reasoning } : {}),
         ...(previous?.providerOverride ? { providerOverride: previous.providerOverride } : {}),
+        ...(previous?.quotaMultiplier && previous.quotaMultiplier !== 1 ? { quotaMultiplier: previous.quotaMultiplier } : {}),
         source: 'fetched'
       }
       // Every sync restores the catalog's automatic values (manual edits only last until the next sync).
-      // The enabled flag and per-model provider override are the per-model states kept across sync.
+      // The enabled flag, per-model provider override and quota multiplier are kept across sync.
       models.push(auto)
     }
     const planSource = activeEntitlements.find((item) => item.is_free === false) || activeEntitlements[0]

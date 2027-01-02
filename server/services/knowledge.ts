@@ -19,6 +19,7 @@ import { newId } from '../security'
 import { getState, persist } from '../store'
 import { listGatewayModels, resolveGatewayModel } from './gateway'
 import { createEmbeddings, GatewayError } from './llm'
+import { chargeProviderQuota, getProviderQuotaBlock } from './providerQuota'
 
 const MAX_DOC_CHARS = 120_000
 const CHUNK_SIZE = 800
@@ -97,6 +98,8 @@ function resolveEmbeddingModel(modelRef: string): ReturnType<typeof resolveGatew
 /** Embed texts in batches of 32 using the given embedding model reference; throws GatewayError on failure. */
 export async function embedTexts(modelRef: string, texts: string[], signal?: AbortSignal): Promise<number[][]> {
   const { provider, model } = resolveEmbeddingModel(modelRef)
+  const quotaBlocked = getProviderQuotaBlock(provider.id)
+  if (quotaBlocked) throw new GatewayError(quotaBlocked.message, 429, 'provider_quota_exceeded')
   const vectors: number[][] = []
   for (let offset = 0; offset < texts.length; offset += EMBED_BATCH_SIZE) {
     const batch = texts.slice(offset, offset + EMBED_BATCH_SIZE)
@@ -105,6 +108,7 @@ export async function embedTexts(modelRef: string, texts: string[], signal?: Abo
       const status = result.status === 429 ? 429 : result.status === 400 || result.status === 422 ? 400 : 502
       throw new GatewayError(`生成向量失败：${result.error || '上游未返回向量'}`, status, 'embedding_failed')
     }
+    if (result.usage?.totalTokens) chargeProviderQuota(provider.id, model.id, result.usage.totalTokens)
     for (const item of result.data || []) vectors.push(item.embedding)
   }
   if (vectors.length !== texts.length) {

@@ -39,6 +39,7 @@ import { getState, persist } from '../store'
 import { createChatCompletion, GatewayError, type AdapterResult } from './llm'
 import { findAliasForRequest, resolveGatewayModel } from './gateway'
 import { listRealModelOptions, resolveRealModel } from './realModels'
+import { getProviderQuotaBlock } from './providerQuota'
 import type { RoutedChatResult } from './routing'
 
 export const MODEL_GROUP_PROVIDER_ID = 'model-group'
@@ -76,7 +77,7 @@ interface ResolvedMember {
 
 interface Candidate extends ResolvedMember {
   available: boolean
-  skipReason?: 'member_unavailable' | 'health_unhealthy' | 'circuit_open' | 'half_open_limit'
+  skipReason?: 'member_unavailable' | 'health_unhealthy' | 'circuit_open' | 'half_open_limit' | 'provider_quota_exhausted'
 }
 
 interface RoundRobinState {
@@ -89,6 +90,7 @@ const roundRobinState = new Map<string, RoundRobinState>()
 const healthTimers = new Map<string, NodeJS.Timeout>()
 const healthNextRun = new Map<string, number>()
 const healthRunning = new Set<string>()
+const quotaSkipNotified = new Set<string>()
 
 function runtimeKey(groupId: string, memberId: string): string {
   return `${groupId}:${memberId}`
@@ -443,6 +445,7 @@ function resolveMemberModel(member: ModelGroupMember): { provider: ProviderConfi
 function availabilityOf(group: ModelGroup, candidate: ResolvedMember, runtime: MemberRuntime, now = Date.now()): { available: boolean; skipReason?: Candidate['skipReason'] } {
   refreshCircuitState(group, candidate.member, runtime, now)
   if (!resolveMemberModel(candidate.member)) return { available: false, skipReason: 'member_unavailable' }
+  if (getProviderQuotaBlock(candidate.provider.id, now)) return { available: false, skipReason: 'provider_quota_exhausted' }
   if (runtime.health === 'unhealthy') return { available: false, skipReason: 'health_unhealthy' }
   const cb = group.circuitBreaker
   if (cb.enabled) {
@@ -590,6 +593,7 @@ function buildMemberRuntimeView(group: ModelGroup, member: ModelGroupMember): Mo
   const resolved = resolveMemberModel(member)
   refreshCircuitState(group, member, runtime, Date.now())
   const availability = member.enabled && resolved ? availabilityOf(group, { member, ...resolved, index: 0 }, runtime, Date.now()) : { available: false }
+  const quotaBlock = resolved ? getProviderQuotaBlock(resolved.provider.id) : null
   return {
     memberId: member.id,
     model: member.model,
@@ -599,6 +603,7 @@ function buildMemberRuntimeView(group: ModelGroup, member: ModelGroupMember): Mo
     health: runtime.health,
     circuit: runtime.circuit,
     circuitOpenUntil: runtime.circuitOpenUntil,
+    ...(quotaBlock ? { quotaExhausted: true, quotaTier: quotaBlock.tier, quotaResetAt: quotaBlock.nextResetAt, quotaMessage: quotaBlock.message } : {}),
     consecutiveFailures: runtime.consecutiveFailures,
     lastError: runtime.lastError,
     lastFailureReason: runtime.lastFailureReason,
@@ -658,6 +663,7 @@ export function resolveModelGroupAdvertisedMeta(group: ModelGroup): ModelMetaSou
     if (!member.enabled) continue
     const resolved = resolveMemberModel(member)
     if (!resolved) continue
+    if (getProviderQuotaBlock(resolved.provider.id, now)) continue
     const runtime = memberRuntime.get(runtimeKey(group.id, member.id))
     if (runtime) {
       if (runtime.health === 'unhealthy') continue
@@ -806,19 +812,30 @@ export async function executeModelGroupChat(
     refreshCircuitState(group, member, runtime, now)
     const cb = group.circuitBreaker
     let skipReason: Candidate['skipReason'] | null = null
+    const quotaBlock = candidate.provider ? getProviderQuotaBlock(candidate.provider.id, now) : null
     if (!resolveMemberModel(member)) skipReason = 'member_unavailable'
+    else if (quotaBlock) skipReason = 'provider_quota_exhausted'
     else if (runtime.health === 'unhealthy') skipReason = 'health_unhealthy'
     else if (cb.enabled && runtime.circuit === 'open') skipReason = 'circuit_open'
     else if (cb.enabled && runtime.circuit === 'half_open' && runtime.halfOpenInFlight >= cb.halfOpenMaxAttempts) skipReason = 'half_open_limit'
     if (skipReason || !candidate.provider) {
       const message =
-        skipReason === 'circuit_open'
-          ? `成员处于熔断状态，剩余冷却 ${Math.max(0, Math.ceil(((runtime.circuitOpenUntil || now) - now) / 1000))} 秒`
-          : skipReason === 'health_unhealthy'
-            ? '成员健康检查不通过'
-            : skipReason === 'half_open_limit'
-              ? '成员处于半开探测且并发探测已达上限'
-              : '成员模型或供应商当前不可用'
+        skipReason === 'provider_quota_exhausted'
+          ? quotaBlock?.message || '提供商额度已用完，等待额度重置后恢复'
+          : skipReason === 'circuit_open'
+            ? `成员处于熔断状态，剩余冷却 ${Math.max(0, Math.ceil(((runtime.circuitOpenUntil || now) - now) / 1000))} 秒`
+            : skipReason === 'health_unhealthy'
+              ? '成员健康检查不通过'
+              : skipReason === 'half_open_limit'
+                ? '成员处于半开探测且并发探测已达上限'
+                : '成员模型或供应商当前不可用'
+      if (skipReason === 'provider_quota_exhausted' && quotaBlock && candidate.provider) {
+        const noticeKey = `${group.id}:${member.id}:${quotaBlock.tier}:${quotaBlock.nextResetAt}`
+        if (!quotaSkipNotified.has(noticeKey)) {
+          quotaSkipNotified.add(noticeKey)
+          addGroupEvent(group.id, 'quota_exhausted', `成员 ${candidate.ref} 因${quotaBlock.tierLabel}额度用尽自动熔断，将在额度重置后恢复`, member)
+        }
+      }
       attemptsLog.push(skippedAttempt(group, candidate, skipReason || 'member_unavailable', message))
       continue
     }
@@ -1092,6 +1109,7 @@ export async function runGroupHealthCheck(groupId: string, options: { manual?: b
     const worker = async () => {
       while (cursor < members.length) {
         const resolved = members[cursor++]
+        if (getProviderQuotaBlock(resolved.provider.id)) continue
         const runtime = getMemberRuntime(group.id, resolved.member.id)
         const previousHealth = runtime.health
         const previousCircuit = runtime.circuit

@@ -80,6 +80,50 @@ export interface ProviderPreset {
   suggestedModels: SuggestedModel[]
 }
 
+export type ProviderQuotaTierKey = 'hourly' | 'weekly' | 'monthly'
+
+/** One nested token quota tier (hourly ⊂ weekly ⊂ monthly). */
+export interface ProviderQuotaTierConfig {
+  enabled: boolean
+  /** Token limit (0 when disabled). */
+  limitTokens: number
+  /** ISO timestamp of the next reset for this tier. */
+  nextResetAt: string
+}
+
+/** Provider-level custom token quota configuration. */
+export interface ProviderQuotaConfig {
+  enabled: boolean
+  hourly: ProviderQuotaTierConfig
+  weekly: ProviderQuotaTierConfig
+  monthly: ProviderQuotaTierConfig
+}
+
+export interface ProviderQuotaTierView extends ProviderQuotaTierConfig {
+  key: ProviderQuotaTierKey
+  usedTokens: number
+  remainingTokens: number
+  percent: number
+  exhausted: boolean
+}
+
+export interface ProviderQuotaView {
+  providerId: string
+  enabled: boolean
+  exhausted: boolean
+  exhaustedTiers: ProviderQuotaTierKey[]
+  tiers: {
+    hourly: ProviderQuotaTierView
+    weekly: ProviderQuotaTierView
+    monthly: ProviderQuotaTierView
+  }
+}
+
+export interface ProviderQuotaResponse {
+  quota: ProviderQuotaConfig
+  status: ProviderQuotaView
+}
+
 /** Per-model provider override: inherit blank fields from the parent provider. */
 export interface ModelProviderOverride {
   enabled: boolean
@@ -109,6 +153,8 @@ export interface ModelConfig {
   manualFields?: ModelManualField[]
   /** Optional per-model provider rewrite (protocol / credentials / base URL / path / headers / body). */
   providerOverride?: ModelProviderOverride
+  /** Multiplier applied to actual token usage when charging the provider's custom quota (default 1). */
+  quotaMultiplier?: number
   source?: 'preset' | 'manual' | 'fetched'
 }
 
@@ -683,7 +729,7 @@ export interface ModelGroupAttempt {
   httpStatus?: number
   durationMs: number
   timedOut?: boolean
-  reason?: ModelGroupFailureReason | 'circuit_open' | 'health_unhealthy' | 'member_disabled' | 'member_unavailable' | 'half_open_limit'
+  reason?: ModelGroupFailureReason | 'circuit_open' | 'health_unhealthy' | 'member_disabled' | 'member_unavailable' | 'half_open_limit' | 'provider_quota_exhausted'
   error?: string
 }
 
@@ -743,6 +789,11 @@ export interface ModelGroupMemberRuntimeView {
   health: ModelGroupHealthState
   circuit: ModelGroupCircuitState
   circuitOpenUntil: number | null
+  /** True when the member's provider has exhausted a custom quota tier (auto quota break). */
+  quotaExhausted?: boolean
+  quotaTier?: ProviderQuotaTierKey | null
+  quotaResetAt?: string | null
+  quotaMessage?: string | null
   consecutiveFailures: number
   lastError: string | null
   lastFailureReason: ModelGroupFailureReason | null

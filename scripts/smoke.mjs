@@ -4796,6 +4796,183 @@ async function testNewFeatures(key, mockUrl) {
   )
 }
 
+async function testProviderQuota(key, mockUrl) {
+  section('模型提供商自定义额度 / 模型倍率 / 模型路由组额度熔断')
+  const auth = { Authorization: `Bearer ${key}` }
+  const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms))
+  const makeProvider = async (label) => {
+    const res = await api('POST', '/api/providers', {
+      name: `Quota ${label} ${SUFFIX}`,
+      protocol: 'openai',
+      baseUrl: `${mockUrl}/v1`,
+      apiKey: 'test-key',
+      models: [{ id: 'mock-chat', name: 'Mock Chat' }]
+    })
+    const id = res.json?.provider?.id
+    if (id) created.providers.push(id)
+    return { res, id }
+  }
+  const limited = await makeProvider('Limited')
+  const fallback = await makeProvider('Fallback')
+  const pid = limited.id
+  const fbId = fallback.id
+  const resetHour = new Date(Date.now() + 3600_000).toISOString()
+  const resetWeek = new Date(Date.now() + 7 * 86400_000).toISOString()
+  const resetMonth = new Date(Date.now() + 30 * 86400_000).toISOString()
+
+  const q0 = await api('GET', `/api/providers/${pid}/quota`)
+  check(
+    'GET /api/providers/:id/quota 默认未启用自定义额度',
+    q0.status === 200 && q0.json?.quota?.enabled === false && q0.json?.status?.enabled === false && q0.json?.status?.exhausted === false,
+    JSON.stringify(q0.json).slice(0, 260)
+  )
+
+  const badNested = await api('PUT', `/api/providers/${pid}/quota`, {
+    enabled: true,
+    hourly: { enabled: true, limitTokens: 500, nextResetAt: resetHour },
+    weekly: { enabled: true, limitTokens: 400, nextResetAt: resetWeek },
+    monthly: { enabled: false, limitTokens: 0, nextResetAt: resetMonth }
+  })
+  check(
+    '嵌套额度校验：周额度不能小于小时额度',
+    badNested.status === 400 && badNested.json?.error === 'invalid_input' && String(badNested.json?.message || '').includes('周额度上限不能小于小时额度上限'),
+    JSON.stringify(badNested.json).slice(0, 260)
+  )
+
+  const q1 = await api('PUT', `/api/providers/${pid}/quota`, {
+    enabled: true,
+    hourly: { enabled: true, limitTokens: 100000, nextResetAt: resetHour },
+    weekly: { enabled: true, limitTokens: 300000, nextResetAt: resetWeek },
+    monthly: { enabled: true, limitTokens: 1000000, nextResetAt: resetMonth }
+  })
+  check(
+    'PUT /api/providers/:id/quota 保存小时 / 周 / 月三层额度与重置时间',
+    q1.status === 200 &&
+      q1.json?.quota?.enabled === true &&
+      q1.json?.quota?.hourly?.limitTokens === 100000 &&
+      q1.json?.quota?.weekly?.limitTokens === 300000 &&
+      q1.json?.quota?.monthly?.limitTokens === 1000000 &&
+      q1.json?.status?.tiers?.hourly?.enabled === true &&
+      q1.json?.status?.tiers?.weekly?.enabled === true &&
+      q1.json?.status?.tiers?.monthly?.enabled === true,
+    JSON.stringify(q1.json).slice(0, 320)
+  )
+
+  const mult = await api('PATCH', `/api/providers/${pid}/models`, { modelId: 'mock-chat', quotaMultiplier: 2 })
+  const multBad = await api('PATCH', `/api/providers/${pid}/models`, { modelId: 'mock-chat', quotaMultiplier: 0 })
+  check(
+    '模型倍率可保存（0.01–1000）并拒绝非法值',
+    mult.status === 200 && mult.json?.model?.quotaMultiplier === 2 && multBad.status === 400 && multBad.json?.error === 'invalid_input',
+    JSON.stringify({ mult: mult.status, value: mult.json?.model?.quotaMultiplier, bad: multBad.status }).slice(0, 260)
+  )
+
+  const chat1 = await api('POST', '/v1/chat/completions', { model: `${pid}:mock-chat`, messages: [{ role: 'user', content: 'quota usage test' }] }, auth)
+  const total1 = Number(chat1.json?.usage?.total_tokens) || 0
+  const qAfter = await api('GET', `/api/providers/${pid}/quota`)
+  const usedH = qAfter.json?.status?.tiers?.hourly?.usedTokens
+  const usedW = qAfter.json?.status?.tiers?.weekly?.usedTokens
+  const usedM = qAfter.json?.status?.tiers?.monthly?.usedTokens
+  const expectedWeighted = Math.round(total1 * 2 * 100) / 100
+  check(
+    '成功调用按「总 Token × 模型倍率」同时计入小时 / 周 / 月嵌套额度',
+    chat1.status === 200 && total1 > 0 && usedH === expectedWeighted && usedW === expectedWeighted && usedM === expectedWeighted,
+    JSON.stringify({ chat: chat1.status, total1, expectedWeighted, usedH, usedW, usedM }).slice(0, 300)
+  )
+
+  const qLow = await api('PUT', `/api/providers/${pid}/quota`, {
+    enabled: true,
+    hourly: { enabled: true, limitTokens: 1, nextResetAt: resetHour },
+    weekly: { enabled: true, limitTokens: 1, nextResetAt: resetWeek },
+    monthly: { enabled: true, limitTokens: 1, nextResetAt: resetMonth }
+  })
+  check(
+    '已用额度超过上限时立即标记额度用尽',
+    qLow.status === 200 && qLow.json?.status?.exhausted === true && qLow.json?.status?.exhaustedTiers?.length === 3,
+    JSON.stringify(qLow.json?.status).slice(0, 300)
+  )
+
+  const blocked = await api('POST', '/v1/chat/completions', { model: `${pid}:mock-chat`, messages: [{ role: 'user', content: 'should be blocked' }] }, auth)
+  check(
+    '额度耗尽时直连模型返回 429 provider_quota_exceeded',
+    blocked.status === 429 && blocked.json?.error?.code === 'provider_quota_exceeded' && String(blocked.json?.error?.message || '').includes('额度已用完'),
+    JSON.stringify(blocked.json).slice(0, 300)
+  )
+
+  const groupName = `quota-group-${SUFFIX}`
+  const gRes = await api('POST', '/api/model-groups', {
+    name: groupName,
+    strategy: 'priority',
+    circuitBreaker: { enabled: false },
+    healthCheck: { enabled: false },
+    members: [
+      { model: `${pid}:mock-chat`, priority: 1, weight: 1 },
+      { model: `${fbId}:mock-chat`, priority: 2, weight: 1 }
+    ]
+  })
+  const group = gRes.json?.groups?.find((item) => item.name === groupName)
+  if (group?.id) created.modelGroups.push(group.id)
+  const gChat = await api('POST', '/v1/chat/completions', { model: groupName, messages: [{ role: 'user', content: 'group quota failover' }] }, auth)
+  const gwLogs = await api('GET', '/api/gateway')
+  const groupLog = (gwLogs.json?.logs || []).find((log) => log.modelRequested === groupName)
+  const groupState = (await api('GET', '/api/model-groups')).json?.groups?.find((item) => item.id === group?.id)
+  const limitedRuntime = groupState?.runtime?.members?.find((member) => member.model === `${pid}:mock-chat`)
+  check(
+    '模型路由组中额度耗尽的成员自动熔断并被跳过，故障转移到下一成员',
+    gChat.status === 200 &&
+      groupLog?.modelGroup?.attempts?.[0]?.status === 'skipped' &&
+      groupLog?.modelGroup?.attempts?.[0]?.reason === 'provider_quota_exhausted' &&
+      groupLog?.modelGroup?.selectedMember === `${fbId}:mock-chat` &&
+      limitedRuntime?.quotaExhausted === true &&
+      limitedRuntime?.available === false,
+    JSON.stringify({ status: gChat.status, attempts: groupLog?.modelGroup?.attempts?.slice(0, 2), selected: groupLog?.modelGroup?.selectedMember, runtime: limitedRuntime && { quotaExhausted: limitedRuntime.quotaExhausted, available: limitedRuntime.available } }).slice(0, 600)
+  )
+
+  const hourlyResetAt = new Date(Date.now() + 1200).toISOString()
+  await api('PUT', `/api/providers/${pid}/quota`, {
+    enabled: true,
+    hourly: { enabled: true, limitTokens: 1, nextResetAt: hourlyResetAt },
+    weekly: { enabled: true, limitTokens: 1, nextResetAt: resetWeek },
+    monthly: { enabled: true, limitTokens: 1, nextResetAt: resetMonth }
+  })
+  await wait(1500)
+  const qAfterHourly = await api('GET', `/api/providers/${pid}/quota`)
+  const stillBlocked = await api('POST', '/v1/chat/completions', { model: `${pid}:mock-chat`, messages: [{ role: 'user', content: 'still weekly monthly blocked' }] }, auth)
+  check(
+    '小时重置后周 / 月已用量保留且仍因上层额度耗尽被拦截',
+    qAfterHourly.json?.status?.tiers?.hourly?.usedTokens === 0 &&
+      qAfterHourly.json?.status?.tiers?.hourly?.nextResetAt !== hourlyResetAt &&
+      qAfterHourly.json?.status?.tiers?.weekly?.usedTokens === expectedWeighted &&
+      qAfterHourly.json?.status?.tiers?.monthly?.usedTokens === expectedWeighted &&
+      qAfterHourly.json?.status?.exhausted === true &&
+      stillBlocked.status === 429,
+    JSON.stringify({ hourly: qAfterHourly.json?.status?.tiers?.hourly, weeklyUsed: qAfterHourly.json?.status?.tiers?.weekly?.usedTokens, blocked: stillBlocked.status }).slice(0, 360)
+  )
+
+  const weeklyResetAt = new Date(Date.now() + 900).toISOString()
+  const monthlyResetAt = new Date(Date.now() + 900).toISOString()
+  await api('PUT', `/api/providers/${pid}/quota`, {
+    enabled: true,
+    hourly: { enabled: true, limitTokens: 1, nextResetAt: resetHour },
+    weekly: { enabled: true, limitTokens: 1, nextResetAt: weeklyResetAt },
+    monthly: { enabled: true, limitTokens: 1, nextResetAt: monthlyResetAt }
+  })
+  await wait(1200)
+  const qAfterAllReset = await api('GET', `/api/providers/${pid}/quota`)
+  const groupAfterReset = (await api('GET', '/api/model-groups')).json?.groups?.find((item) => item.id === group?.id)
+  const limitedAfterReset = groupAfterReset?.runtime?.members?.find((member) => member.model === `${pid}:mock-chat`)
+  check(
+    '周 / 月额度到点自动清零并推进下次重置时间，模型路由组成员自动恢复可用',
+    qAfterAllReset.json?.status?.exhausted === false &&
+      qAfterAllReset.json?.status?.tiers?.weekly?.usedTokens === 0 &&
+      qAfterAllReset.json?.status?.tiers?.monthly?.usedTokens === 0 &&
+      qAfterAllReset.json?.status?.tiers?.weekly?.nextResetAt !== weeklyResetAt &&
+      qAfterAllReset.json?.status?.tiers?.monthly?.nextResetAt !== monthlyResetAt &&
+      limitedAfterReset?.quotaExhausted !== true &&
+      limitedAfterReset?.available === true,
+    JSON.stringify({ status: qAfterAllReset.json?.status, runtime: limitedAfterReset && { quotaExhausted: limitedAfterReset.quotaExhausted, available: limitedAfterReset.available } }).slice(0, 450)
+  )
+}
+
 async function testBackup(mockUrl) {
   section('备份 / 恢复与 WebDAV')
   const b0 = await api('GET', '/api/backup')
@@ -6290,6 +6467,7 @@ async function main() {
     await testModelGroups(gatewayKeys.key, mockUrl, groupMode)
     await testBackup(mockUrl)
     await testNewFeatures(gatewayKeys.key, mockUrl)
+    await testProviderQuota(gatewayKeys.key, mockUrl)
     if (cloudMock) await testCherryCloud(gatewayKeys.key, cloudMock)
   } catch (error) {
     failed++

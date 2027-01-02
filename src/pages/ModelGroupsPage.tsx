@@ -76,6 +76,7 @@ const EVENT_TONE: Record<string, 'ok' | 'err' | 'warn' | 'brand' | 'neutral'> = 
   timeout: 'warn',
   rate_limit: 'warn',
   circuit_open: 'err',
+  quota_exhausted: 'err',
   half_open: 'warn',
   health_ok: 'ok',
   health_fail: 'err',
@@ -686,14 +687,21 @@ function MemberRuntimeRow({
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-[13px] font-semibold text-ink">{runtime.providerName || '未知供应商'}</span>
         {!member.enabled && <Badge tone="neutral">成员已停用</Badge>}
+        {runtime.quotaExhausted && <Badge tone="err">额度熔断</Badge>}
         <Badge tone={runtime.health === 'healthy' ? 'ok' : runtime.health === 'unhealthy' ? 'err' : 'neutral'}>
           {runtime.health === 'healthy' ? '健康' : runtime.health === 'unhealthy' ? '健康检查不通过' : '健康未知'}
         </Badge>
         <Badge tone={runtime.circuit === 'closed' ? 'ok' : runtime.circuit === 'half_open' ? 'warn' : 'err'}>
           {runtime.circuit === 'closed' ? '熔断关闭' : runtime.circuit === 'half_open' ? '半开探测' : `熔断打开${cooldown > 0 ? `（${cooldown}s）` : ''}`}
         </Badge>
-        {runtime.available ? <Badge tone="ok">可用</Badge> : <Badge tone="err">当前跳过</Badge>}
+        {runtime.available ? <Badge tone="ok">可用</Badge> : <Badge tone="err">{runtime.quotaExhausted ? '额度用尽' : '当前跳过'}</Badge>}
       </div>
+      {runtime.quotaExhausted && runtime.quotaMessage && (
+        <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-err-soft px-2.5 py-1.5 text-[11.5px] leading-relaxed text-err">
+          <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="break-words">{runtime.quotaMessage}；额度重置后自动恢复。</span>
+        </div>
+      )}
       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
         <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">{member.model}</code>
         <span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[10.5px]">P{member.priority}</span>

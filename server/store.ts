@@ -29,6 +29,8 @@ import type {
   PromptTemplate,
   Protocol,
   ProviderConfig,
+  ProviderQuotaConfig,
+  ProviderQuotaTierKey,
   RoutingSettings,
   ScheduledTask,
   SkillRecord,
@@ -39,6 +41,7 @@ import type {
   WebSearchProvider,
   WebToolsConfig
 } from '../shared/types'
+import { normalizeProviderQuotaConfig, quotaMultiplierOrDefault, sanitizeProviderQuotaUsage } from '../shared/quota'
 import { DATA_DIR, decryptSecret, encryptSecret } from './security'
 
 export interface GatewayKeyRecord {
@@ -81,6 +84,10 @@ export interface GovernanceState {
 
 export interface RuntimeState {
   providers: ProviderConfig[]
+  /** Provider-level custom token quota configs keyed by provider id. */
+  providerQuotas: Record<string, ProviderQuotaConfig>
+  /** Current token usage per provider and quota tier (weighted by model multiplier). */
+  providerQuotaUsage: Record<string, Record<ProviderQuotaTierKey, number>>
   gateway: {
     enabled: boolean
     keys: GatewayKeyRecord[]
@@ -182,6 +189,8 @@ interface StoredMcpServer extends Omit<McpServerConfig, 'env' | 'headers'> {
 interface StoredState {
   version: 1
   providers: StoredProvider[]
+  providerQuotas?: Record<string, ProviderQuotaConfig>
+  providerQuotaUsage?: Record<string, Record<ProviderQuotaTierKey, number>>
   gateway: { enabled: boolean; keys: GatewayKeyRecord[] }
   logs: GatewayLog[]
   mcpServers: StoredMcpServer[]
@@ -333,6 +342,8 @@ export function localMonthKey(date = new Date()): string {
 
 const state: RuntimeState = {
   providers: [],
+  providerQuotas: {},
+  providerQuotaUsage: {},
   gateway: { enabled: true, keys: [] },
   logs: [],
   mcpServers: [],
@@ -402,6 +413,8 @@ function toStored(): StoredState {
       models: stripModelOverrideForStorage(rest.models),
       apiKeyEnc: encryptSecret(apiKey || '')
     })),
+    providerQuotas: state.providerQuotas,
+    providerQuotaUsage: state.providerQuotaUsage,
     gateway: { enabled: state.gateway.enabled, keys: state.gateway.keys },
     logs: state.logs,
     mcpServers: state.mcpServers.map(({ env, headers, ...rest }) => ({
@@ -529,12 +542,14 @@ function parseProvider(raw: any): ProviderConfig | null {
           .filter((m: any) => m && typeof m.id === 'string' && m.id.trim())
           .map((m: any): ModelConfig => {
             const providerOverride = readStoredModelOverride(m)
+            const quotaMultiplier = quotaMultiplierOrDefault(m.quotaMultiplier)
             return {
               id: m.id,
               name: typeof m.name === 'string' && m.name.trim() ? m.name : m.id,
               enabled: m.enabled !== false,
               ...storedModelMeta(m),
               ...(providerOverride ? { providerOverride } : {}),
+              ...(quotaMultiplier !== 1 ? { quotaMultiplier } : {}),
               source: m.source
             }
           })
@@ -743,6 +758,8 @@ function parseStoredQuotaPools(raw: any): CherryCloudQuotaPool[] {
 
 export function loadState(): RuntimeState {
   state.providers = []
+  state.providerQuotas = {}
+  state.providerQuotaUsage = {}
   state.gateway = { enabled: true, keys: [] }
   state.logs = []
   state.mcpServers = []
@@ -776,6 +793,16 @@ export function loadState(): RuntimeState {
   try {
     const parsed = JSON.parse(readFileSync(DB_FILE, 'utf8')) as Partial<StoredState>
     state.providers = (parsed.providers || []).map(parseProvider).filter(Boolean) as ProviderConfig[]
+    if (parsed.providerQuotas && typeof parsed.providerQuotas === 'object' && !Array.isArray(parsed.providerQuotas)) {
+      for (const [providerId, raw] of Object.entries(parsed.providerQuotas)) {
+        state.providerQuotas[providerId] = normalizeProviderQuotaConfig(raw)
+      }
+    }
+    if (parsed.providerQuotaUsage && typeof parsed.providerQuotaUsage === 'object' && !Array.isArray(parsed.providerQuotaUsage)) {
+      for (const [providerId, raw] of Object.entries(parsed.providerQuotaUsage)) {
+        state.providerQuotaUsage[providerId] = sanitizeProviderQuotaUsage(raw)
+      }
+    }
     state.gateway.enabled = parsed.gateway?.enabled !== false
     state.gateway.keys = Array.isArray(parsed.gateway?.keys)
       ? (parsed.gateway!.keys as GatewayKeyRecord[]).map((key) => ({
@@ -1032,12 +1059,14 @@ export function loadState(): RuntimeState {
           .filter((model) => model && typeof model.id === 'string')
           .map((model): ModelConfig => {
             const providerOverride = readStoredModelOverride(model)
+            const quotaMultiplier = quotaMultiplierOrDefault(model.quotaMultiplier)
             return {
               id: String(model.id),
               name: String(model.name || model.id),
               enabled: model.enabled !== false,
               ...storedModelMeta(model),
               ...(providerOverride ? { providerOverride } : {}),
+              ...(quotaMultiplier !== 1 ? { quotaMultiplier } : {}),
               source: 'fetched'
             }
           })

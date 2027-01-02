@@ -6,6 +6,7 @@ import {
   CheckCheck,
   CircleSlash,
   Download,
+  Gauge,
   Globe,
   Info,
   KeyRound,
@@ -22,6 +23,7 @@ import { classifyModelKind, MODEL_KIND_ENDPOINTS, MODEL_KIND_LABELS } from '../.
 import { api, errorMessage } from '../../api'
 import { capabilityLabel, modelMetaSummary } from '../../modelMeta'
 import { ModelMetaModal } from './ModelMetaModal'
+import { ProviderQuotaPanel } from './ProviderQuotaPanel'
 import { cn, formatDuration, formatTime, protocolLabel } from '../../utils'
 import { SecretInput } from '../../components/SecretInput'
 import {
@@ -74,7 +76,7 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl)
   const [apiKey, setApiKey] = useState(provider.apiKey)
   const [protocol, setProtocol] = useState<Protocol>(provider.protocol)
-  const [tab, setTab] = useState<'models' | 'connection'>(() => (provider.models.length === 0 ? 'connection' : 'models'))
+  const [tab, setTab] = useState<'models' | 'quota' | 'connection'>(() => (provider.models.length === 0 ? 'connection' : 'models'))
 
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -344,16 +346,29 @@ export function ProviderDetail({ provider, onUpdated, onDeleted, onOpenGateway }
           </div>
         </div>
 
-        <Tabs<'models' | 'connection'>
+        <Tabs<'models' | 'quota' | 'connection'>
           className="mt-4"
           value={tab}
           onChange={setTab}
           options={[
             { value: 'models', label: '模型管理', icon: <Boxes className="h-3.5 w-3.5" />, count: total },
+            { value: 'quota', label: '额度与倍率', icon: <Gauge className="h-3.5 w-3.5" /> },
             { value: 'connection', label: '连接设置', icon: <Settings2 className="h-3.5 w-3.5" />, dot: dirty }
           ]}
-          extra={tab === 'models' ? `${enabledCount} 个对外显示` : dirty ? '有未保存的修改' : '修改后点击保存生效'}
+          extra={
+            tab === 'models'
+              ? `${enabledCount} 个对外显示`
+              : tab === 'quota'
+                ? '自定义小时 / 周 / 月额度与模型倍率'
+                : dirty
+                  ? '有未保存的修改'
+                  : '修改后点击保存生效'
+          }
         />
+
+        {tab === 'quota' && (
+          <ProviderQuotaPanel providerId={provider.id} models={provider.models} onProviderUpdated={onUpdated} />
+        )}
 
         {tab === 'connection' && (
           <div className="pt-4">

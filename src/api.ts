@@ -32,6 +32,8 @@ import type {
   ModelProviderOverride,
   ProviderConfig,
   ProviderPreset,
+  ProviderQuotaConfig,
+  ProviderQuotaResponse,
   TestResult,
   TasksState,
   TaskRun,
@@ -148,6 +150,10 @@ export const api = {
   createProvider: (payload: Record<string, unknown>) => request<{ provider: ProviderConfig }>('POST', '/api/providers', payload),
   updateProvider: (id: string, payload: Record<string, unknown>) =>
     request<{ provider: ProviderConfig }>('PATCH', `/api/providers/${encodeURIComponent(id)}`, payload),
+  getProviderQuota: (id: string) =>
+    request<ProviderQuotaResponse>('GET', `/api/providers/${encodeURIComponent(id)}/quota`),
+  updateProviderQuota: (id: string, payload: ProviderQuotaConfig) =>
+    request<ProviderQuotaResponse>('PUT', `/api/providers/${encodeURIComponent(id)}/quota`, payload),
   deleteProvider: (id: string) => request<{ ok: true }>('DELETE', `/api/providers/${encodeURIComponent(id)}`),
   testProvider: (id: string, draft: { baseUrl?: string; apiKey?: string }) =>
     request<TestResult>('POST', `/api/providers/${encodeURIComponent(id)}/test`, draft),
@@ -159,7 +165,7 @@ export const api = {
     request<{ provider: ProviderConfig; added: number }>('POST', `/api/providers/${encodeURIComponent(id)}/models`, { models, source }),
   updateModel: (
     id: string,
-    payload: { modelId: string; enabled?: boolean; name?: string; restoreAuto?: boolean; providerOverride?: ModelProviderOverride | null } & ModelMetadataInput
+    payload: { modelId: string; enabled?: boolean; name?: string; restoreAuto?: boolean; providerOverride?: ModelProviderOverride | null; quotaMultiplier?: number | null } & ModelMetadataInput
   ) =>
     request<{ provider: ProviderConfig | null; model?: ModelConfig | null }>('PATCH', `/api/providers/${encodeURIComponent(id)}/models`, payload),
   deleteModel: (id: string, modelId: string) =>
